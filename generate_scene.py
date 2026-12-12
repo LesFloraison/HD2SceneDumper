@@ -79,12 +79,13 @@ def session_path(started, hf):
     return run
 
 
-def request(folder, run, seed, delay_ms, drop):
+def request(folder, run, seed, delay_ms, drop, trace_layout=False):
     info = (run / "session.log").read_text(encoding="utf-8-sig", errors="replace")
     if "multiplayer off" not in info or f"game build {BUILD}" not in info or "Local PlayFab on" not in info:
         raise RuntimeError("Unconfirmed offline build or multiplayer settings")
     temp = folder / "request.tmp"
-    temp.write_text(f"{run.name}\n{seed}\n{delay_ms} {drop[0]:.8f} {drop[1]:.8f}\n", encoding="ascii")
+    extra = "layout\n" if trace_layout else ""
+    temp.write_text(f"{run.name}\n{seed}\n{delay_ms} {drop[0]:.8f} {drop[1]:.8f}\n{extra}", encoding="ascii")
     temp.rename(folder / "request.txt")
 
 
@@ -132,7 +133,7 @@ def check_scene(scene, run):
         capture.raster(name, dtype, prefix)
 
 
-def generate(hf, folder, seed, delay_ms, drop, timeout):
+def generate(hf, folder, seed, delay_ms, drop, timeout, trace_layout=False):
     """Only this process's fresh CLI run can consume the temporary mod request."""
     cli = hf / "app/cli/HellForge.Cli.exe"
     processes = subprocess.check_output(["tasklist", "/FI", "IMAGENAME eq helldivers2.exe"])
@@ -169,7 +170,7 @@ def generate(hf, folder, seed, delay_ms, drop, timeout):
                     raise RuntimeError(f"HellForge did not load the temporary generator. See {run}")
             if log.exists():
                 if not (folder / "request.txt").exists():
-                    request(folder, run, seed, delay_ms, drop)
+                    request(folder, run, seed, delay_ms, drop, trace_layout)
                 messages = log.read_text(encoding="utf-8", errors="replace")
                 if "Generation failed:" in messages:
                     raise RuntimeError(messages.split("Generation failed:")[-1].splitlines()[0])
@@ -264,6 +265,8 @@ def main():
     inputs.add_argument("--capture", type=Path, help="Resolve the input from this capture's session logs")
     parser.add_argument("--reference", type=Path, help="Compare after generation (default: --capture)")
     parser.add_argument("--raw-only", action="store_true", help="Skip UE import")
+    parser.add_argument("--trace-layout", action="store_true",
+                        help="Export read-only source settings before generation and sample layout for validation")
     parser.add_argument("--delay-ms", type=int, default=2500, help="Wait in Mission before collecting the world")
     parser.add_argument("--drop", nargs=2, type=float, default=(0., 0.), metavar=("X", "Y"))
     parser.add_argument("--timeout", type=int, default=360, help="Offline game timeout in seconds")
@@ -283,7 +286,7 @@ def main():
     game_dll = hf / "game/data/game/game.dll"
     save(folder / "input.json", dict(source, fields=fields, delay_ms=args.delay_ms, drop=args.drop,
                                      build=BUILD, game_sha256=hashlib.sha256(game_dll.read_bytes()).hexdigest()))
-    scene, run = generate(hf, folder, seed, args.delay_ms, args.drop, args.timeout)
+    scene, run = generate(hf, folder, seed, args.delay_ms, args.drop, args.timeout, args.trace_layout)
     report = evidence(run, folder, seed)
     print("Raw scene", scene, "random states verified", report["random_states_match"],
           "objectives matched", report["objectives_match"], flush=True)

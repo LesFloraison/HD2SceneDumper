@@ -12,6 +12,7 @@ struct Run {
     unsigned delay_ms = 0;
     std::vector<std::string> attempts;
     std::vector<uint32_t> objectives;
+    bool diagnostics = false;
 };
 static Run run;
 
@@ -22,6 +23,10 @@ template<class T> static T read(const HfApi *api, uintptr_t address) {
 }
 
 #include "generation_grid.h"
+#include "trace_voronoi.h"
+#include "trace_layout.h"
+#include "trace_height_grid.h"
+#include "trace_subregions.h"
 
 // Reject a changed entry point before invoking any private build-specific function.
 template<class F> static F entry(const HfApi *api, uintptr_t offset, uint64_t signature) {
@@ -69,6 +74,8 @@ static bool arm(HfMod *mod) {
     run.base = api->module_base("game.dll", &size);
     if (!run.base || size != 0x4744000 || !api->session)
         throw std::runtime_error("Expected build 25480438 with solo session API");
+    std::string extra;
+    if (request >> extra) run.diagnostics = (extra == "layout");
     api->log(mod, "Generation armed for %s", id.c_str());
     run.armed = true;
     return true;
@@ -182,6 +189,12 @@ static void update(HfMod *mod) {
         const bool ready = state == HF_STATE_MISSION && elapsed >= run.delay_ms;
         const auto lg = reinterpret_cast<uintptr_t>(game->level);
         trace(api, lg, ready);
+        if (state == HF_STATE_PREPARE_MISSION && run.diagnostics) {
+            observe_voronoi(api, lg, run.output);
+            observe_layout(api, lg, run.output);
+            observe_height_grid(api, lg, run.output);
+            observe_subregions(api, lg, run.output);
+        }
         if (state == HF_STATE_PREPARE_MISSION) observe_grid(api, lg, run.output);
         if (ready) {
             run.finished = true;
@@ -205,6 +218,7 @@ static void update(HfMod *mod) {
             enter(title);
         }
     } else if (state == HF_STATE_SHIP && elapsed >= 11000 && read<uint32_t>(api, user + 0x166dc) == 2) {
+        if (run.diagnostics) export_generation_config(api, run.output / "config");
         launch(mod, user);
     }
 }
