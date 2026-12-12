@@ -9,8 +9,8 @@ from generation_passes import pass_seed
 
 
 class _Stream:
-    def __init__(self, seed):
-        self.state = pass_seed(seed, "generate_routes")
+    def __init__(self, seed, name="generate_routes"):
+        self.state = pass_seed(seed, name)
         self.draws = 0
 
     def draw(self):
@@ -55,20 +55,28 @@ def _distance2(a, b):
     return x * x + y * y
 
 
-def _poisson(rng, spacing, lo, hi):
+def poisson_rectangle(rng, spacing, bounds, *, grid_limit=64):
     # +F2D370. The engine floors the grid dimensions and clamps partial
     # cells on the high side. An occupied cell is always ineligible.
+    left, bottom, right, top = map(f32, bounds)
+    width, height = right - left, top - bottom
+    if not spacing > 0 or width <= 0 or height <= 0:
+        raise ValueError("Invalid Poisson bounds or spacing")
     cell = spacing / np.sqrt(f32(2))
-    side = hi - lo
-    count = int(side / cell)
-    if not 1 <= count <= 64:
+    cols, rows = int(width / cell), int(height / cell)
+    if not cols or not rows:
+        return []
+    if max(cols, rows) > grid_limit:
         raise ValueError("Unsupported route cell grid size")
 
-    def index(x):
-        return min(count - 1, max(0, int((x - lo) / cell)))
+    def ix(x):
+        return min(cols - 1, max(0, int((x - left) / cell)))
 
-    first = (lo + rng.fraction() * side, lo + rng.fraction() * side)
-    grid = {(index(first[0]), index(first[1])): first}
+    def iy(y):
+        return min(rows - 1, max(0, int((y - bottom) / cell)))
+
+    first = (left + rng.fraction() * width, bottom + rng.fraction() * height)
+    grid = {(ix(first[0]), iy(first[1])): first}
     points = [first]
     active = [first]
     limit = spacing * spacing
@@ -78,13 +86,13 @@ def _poisson(rng, spacing, lo, hi):
         for _ in range(30):
             candidate = _candidate(parent, spacing, rng)
             x, y = candidate
-            if not (lo < x < hi and lo < y < hi) or _distance2(parent, candidate) < limit:
+            if not (left < x < right and bottom < y < top) or _distance2(parent, candidate) < limit:
                 continue
-            key = (index(x), index(y))
+            key = ix(x), iy(y)
             if key in grid:
                 continue
-            xs = range(index(x - spacing), index(x + spacing) + 1)
-            ys = range(index(y - spacing), index(y + spacing) + 1)
+            xs = range(ix(x - spacing), ix(x + spacing) + 1)
+            ys = range(iy(y - spacing), iy(y + spacing) + 1)
             if any((u, v) in grid and _distance2(grid[u, v], candidate) < limit
                    for u in xs for v in ys):
                 continue
@@ -113,7 +121,9 @@ def predict_routes(seed, *, mission_fraction, margin, world=2048, spacing=40, fr
     if not (1 <= spacing <= world and 0 < mission_fraction <= 1 and 0 <= margin <= world):
         raise ValueError("Invalid route generation settings")
     inner_fraction = (center * mission_fraction + margin) / center  # +F41EC5
-    points = _poisson(rng, spacing, lo, hi)
+    points = poisson_rectangle(rng, spacing, (lo, lo, hi, hi))
+    if not points:
+        raise ValueError("Unsupported route cell grid size")
     original_count = len(points)
     # +F36230..F3630F. Separate sweeps are important: tail swaps affect
     # which point gets which draw. Keep all inner points and ~20% outside.
