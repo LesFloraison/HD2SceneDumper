@@ -15,7 +15,7 @@ def _advance(state):
 
 
 def mission_seed(operation_seed: int, mission_index: int) -> int:
-    """Three-mission operations with one placement draw for each later mission."""
+    """Three-mission operations with one kind draw for each later mission."""
     if type(mission_index) is not int or mission_index not in (0, 1, 2):
         raise ValueError("Only operation mission indices 0..2 have been checked")
     if type(operation_seed) is not int or not -(1 << 31) <= operation_seed < 1 << 32:
@@ -162,17 +162,76 @@ _BUDGETS = ((0, 0, 2), (1, 0, 2), (1, 1, 2), (2, 1, 3), (2, 1, 3),
             (3, 1, 3), (3, 1, 4), (4, 1, 4), (4, 1, 4), (4, 1, 5))
 
 
-def _pick(pool, state):
+def _pick(weights, state):
     total = 0.0
-    for item in pool:
-        total = _f32(total + _f32(item.weight))
+    for weight in weights:
+        total = _f32(total + _f32(weight))
     cut = _f32(_fraction(state) * total)
     cumulative = 0.0
-    for i, item in enumerate(pool):
-        cumulative = _f32(cumulative + _f32(item.weight))
+    for i, weight in enumerate(weights):
+        cumulative = _f32(cumulative + _f32(weight))
         if cumulative >= cut:
             return i
-    raise ValueError("Empty or invalid objective pool")
+    raise ValueError("Empty or invalid weighted pool")
+
+
+# Operation settings at +32FEF10, stride 0x490. Projected to difficulties
+# 5..8, available planet map types {1, 2}, default enable flags. Kind order
+# follows first encounter in the candidate list, not the quota table.
+# (kind, weight, maximum selections, ordered mission IDs of equal weight)
+_OPERATIONS = {
+    0xA7508E58: (
+        (1, 1., 2, (0xC8859069, 0xFC3E2092, 0x2EB0A566, 0x19E3E290, 0xE7A328AC,
+                    0x867A4377, 0x78298D39, 0xFBEDADBB, 0x2EF80B86, 0xB1423C35,
+                    0xB891BC91, 0x66973339, 0x485A673C, 0x2AE58458, 0x3742151C)),
+        (2, .4, 1, (0x6E079048, 0xDDD086E1)),
+        (6, .4, 1, (0xA41D64AC, 0x8B411340)),
+    ),
+    0x8C136427: (
+        (1, 1., 2, (0x8EC2C315, 0x81B2E179, 0x8E5F365D, 0xC4E5F4E1, 0x23CDB47A,
+                    0x9EFB40B4, 0x11670381, 0x0CA9FFC6, 0xF625A59B, 0xE31043D3,
+                    0xF1A8DA3F)),
+        (2, .4, 1, (0x11A97E22,)),
+        (6, .4, 1, (0xB616AB38,)),
+    ),
+    0xA6B6B774: (
+        (6, 1., 1, (0x55D4F6E4,)),
+        (1, 1., 3, (0xC3D63B66, 0x9DE370F0, 0x890DA150, 0x33C4A88B, 0xD9D547BA, 0x6E7FDB62)),
+        (2, 1., 1, (0x937B735F,)),
+    ),
+}
+_LAST_DIFFICULTY = {0xFBEDADBB: 6, 0x81B2E179: 5, 0xE31043D3: 5}
+
+
+def operation_mission_id(operation_settings_id, difficulty, operation_seed, mission_index):
+    """Select a mission from the operation, including preceding choices."""
+    if type(operation_settings_id) is not int or operation_settings_id not in _OPERATIONS:
+        raise ValueError("Unsupported operation settings ID")
+    if type(difficulty) is not int or not 5 <= difficulty <= 8:
+        raise ValueError("Operation selection requires difficulty 5..8")
+    mission_seed(operation_seed, mission_index)  # Validate before stepping.
+    state = operation_seed & 0xffffffff
+    kinds = _OPERATIONS[operation_settings_id]
+    chosen = []
+    counts = {kind: 0 for kind, *_ in kinds}
+    for index in range(mission_index + 1):
+        # +11E5100. Each supported operation requires a regular mission
+        # first. At least two kinds remain for each subsequent choice.
+        if index == 0:
+            kind, _, _, candidates = next(row for row in kinds if row[0] == 1)
+        else:
+            pool = [row for row in kinds if counts[row[0]] < row[2]]
+            state = _advance(state)
+            kind, _, _, candidates = pool[_pick([row[1] for row in pool], state)]
+        counts[kind] += 1
+        state = _advance(state)
+        # +11E6340. Unused candidates have the minimum use count in all
+        # supported pools. Fork the draw from the wrapped sum of two u32s.
+        eligible = [k for k in candidates if k not in chosen and
+                    difficulty <= _LAST_DIFFICULTY.get(k, 8)]
+        fork = _advance(((state >> 32) + operation_seed) & 0xffffffff)
+        chosen.append(eligible[_pick([1.] * len(eligible), fork)])
+    return chosen[-1]
 
 
 def mission_fields(mission_id: int, difficulty: int, seed: int) -> dict:
@@ -198,7 +257,7 @@ def mission_fields(mission_id: int, difficulty: int, seed: int) -> dict:
     for _ in range(min(cap, int(target + 0.5)) - lo):
         pool = [item for item in row.main if counts[item] < item.maximum]
         state = _advance(state)
-        counts[pool[_pick(pool, state)]] += 1
+        counts[pool[_pick([item.weight for item in pool], state)]] += 1
     ids = [item.id for item, count in counts.items() for _ in range(count)]
     # +1757870. Class 3 precedes class 2. Capped entries are removed by
     # swapping in the last active element, which changes subsequent rolls.
@@ -208,7 +267,7 @@ def mission_fields(mission_id: int, difficulty: int, seed: int) -> dict:
             if not pool:
                 break
             state = _advance(state)
-            index = _pick(pool, state)
+            index = _pick([item.weight for item in pool], state)
             item = pool[index]
             ids.append(item.id)
             if ids.count(item.id) >= item.maximum:

@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from generation_seed import decode_seed, derive_fields, encode_seed, extract_seed, load_seed
-from mission_objectives import mission_fields, mission_roll, mission_seed
+from mission_objectives import mission_fields, mission_roll, mission_seed, operation_mission_id
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "seeds"
@@ -46,9 +46,38 @@ class GenerationSeedTests(unittest.TestCase):
                 self.assertNotIn("seed", recipe)
                 self.assertNotIn("objective_ids", recipe)
                 self.assertNotIn("mission_seed", recipe)
+                self.assertNotIn("mission_id", recipe)
+                self.assertIn("operation_settings_id", recipe)
                 self.assertNotIn("planet_name_id", recipe)
                 self.assertEqual(load_seed(example), expected)
                 self.assertEqual(encode_seed(decode_seed(expected.upper())), expected)
+
+    def test_operation_previews(self):
+        # Additional minimap previews for the same backend operations.
+        previews = {
+            "20261212_193633_479": {0: 0x2EB0A566},
+            "20261212_212823_395": {0: 0xC4E5F4E1, 2: 0x11A97E22},
+            "20261212_231025_223": {0: 0x8EC2C315, 1: 0x11670381},
+            "20261212_232744_197": {1: 0x937B735F, 2: 0x6E7FDB62},
+            "20261213_015401_222": {0: 0xE7A328AC, 2: 0x6E079048},
+            "20261213_020622_348": {0: 0x66973339},
+        }
+        for name, expected in previews.items():
+            recipe = json.loads((EXAMPLES / (name + ".json")).read_text())
+            for index, mission_id in expected.items():
+                with self.subTest(capture=name, index=index):
+                    self.assertEqual(operation_mission_id(
+                        recipe["operation_settings_id"], recipe["difficulty"],
+                        recipe["operation_seed"], index), mission_id)
+
+    def test_explicit_mission_and_legacy_planet_field(self):
+        recipe = json.loads((EXAMPLES / "20261213_020622_348.json").read_text())
+        del recipe["operation_settings_id"]
+        recipe.update(mission_id=0xE7A328AC, planet_seed=0x15D0F65A)
+        fields = derive_fields(recipe)
+        self.assertEqual(encode_seed(fields), DURGEN)
+        fields["planet_seed"] = fields.pop("planet_name_id")
+        self.assertEqual(encode_seed(fields), DURGEN)
 
     def test_fields_and_order(self):
         data = decode_seed(DURGEN)
@@ -66,11 +95,12 @@ class GenerationSeedTests(unittest.TestCase):
         self.assertEqual(mission_seed(0xA5347800, 1), 0xC2A15C95)
         self.assertEqual(mission_roll(0x2392A894), 94)
         recipe = json.loads((EXAMPLES / "20261213_020622_348.json").read_text())
-        for change in (dict(operation_seed=1343994927), dict(mission_index=1), dict(difficulty=6)):
+        for change in (dict(operation_seed=1343994928), dict(mission_index=1), dict(difficulty=6)):
             derived = derive_fields(recipe | change)
             self.assertNotEqual(derived["objective_ids"], decode_seed(DURGEN)["objective_ids"])
         for change in (dict(mission_index=-1), dict(difficulty=11), dict(planet_name_id=1),
-                       dict(mission_id=0), dict(objective_ids=[1]), dict(flag_c5=2)):
+                       dict(mission_id=0), dict(operation_settings_id=0), dict(difficulty=4),
+                       dict(objective_ids=[1]), dict(flag_c5=2)):
             with self.assertRaises(ValueError):
                 derive_fields(recipe | change)
 
@@ -129,12 +159,16 @@ class SeedLogTests(unittest.TestCase):
         bodies.mkdir(parents=True)
         sta = dict(planetIndex=152, warId=801, operationId=2, missionIndex=2, participants=["private"])
         (bodies / self.start).write_text(json.dumps(sta))
-        op = dict(seed=1343994926, id=2, difficulty=8, race=3, planetIndex=152, warId=801)
+        op = dict(seed=1343994926, id=2, difficulty=8, race=3, planetIndex=152, warId=801,
+                  operationSettingsId=2807074392)
         (bodies / "123-Operation_Create.json").write_text(json.dumps({"operations": [op]}))
         path = engine / "example.txt"
         path.write_text(self.log)
         report = extract_seed(self.capture, self.hf)
         self.assertTrue(report["cross_checks"]["full_seed_from_recipe"])
+        self.assertTrue(report["cross_checks"]["mission_id_from_operation"])
+        self.assertNotIn("mission_id", report["recipe"])
+        self.assertEqual(report["recipe"]["operation_settings_id"], 2807074392)
         self.assertEqual(report["source"]["line"], 2)
         self.assertNotIn("private", json.dumps(report))
         path.write_text(self.log.splitlines()[0])

@@ -95,6 +95,9 @@ def decode_seed(seed: str) -> dict:
 
 def encode_seed(fields: dict) -> str:
     """Serialize structured fields, recomputing counts without sorting or deduplication."""
+    if isinstance(fields, dict) and "planet_seed" in fields and "planet_name_id" not in fields:
+        fields = dict(fields)
+        fields["planet_name_id"] = fields.pop("planet_seed")
     if not isinstance(fields, dict) or set(fields) != {name for name, _, _ in _LAYOUT}:
         raise ValueError("Expected exactly the F3FB fields, see docs/generation_seed.md")
     data = bytearray(_VERSION)
@@ -117,13 +120,22 @@ def encode_seed(fields: dict) -> str:
 
 def derive_fields(recipe: dict) -> dict:
     """Recompute a normal-map descriptor from operation and scenario inputs."""
-    keys = {"operation_seed", "mission_index", "mission_id", "difficulty", "planet_settings",
+    keys = {"operation_seed", "mission_index", "difficulty", "planet_settings",
             "flag_c5", "effect_ids"}
+    if isinstance(recipe, dict) and "mission_id" in recipe:
+        keys.add("mission_id")
+    else:
+        keys.add("operation_settings_id")
     if not isinstance(recipe, dict) or set(recipe) not in (
             keys, keys | {"planet_name_id"}, keys | {"planet_seed"}):
         raise ValueError(f"Expected operation fields {sorted(keys)} and optional planet_name_id")
     seed = objectives.mission_seed(recipe["operation_seed"], recipe["mission_index"])
-    mission = objectives.mission_fields(recipe["mission_id"], recipe["difficulty"], seed)
+    mission_id = recipe.get("mission_id")
+    if "operation_settings_id" in recipe:
+        mission_id = objectives.operation_mission_id(
+            recipe["operation_settings_id"], recipe["difficulty"],
+            recipe["operation_seed"], recipe["mission_index"])
+    mission = objectives.mission_fields(mission_id, recipe["difficulty"], seed)
     # +12D28D5 fallback in these operations, then the corporation row at
     # +32A5850 (stride 0x40), byte 4. The common mission tags are row +350.
     settings = recipe["planet_settings"]
@@ -323,6 +335,16 @@ def extract_seed(capture: Path, hellforge_root: Path | None = None) -> dict:
             recipe = dict(operation_seed=op["seed"], mission_index=start["missionIndex"],
                           difficulty=op["difficulty"], **{k: fields[k] for k in (
                               "mission_id", "planet_settings", "flag_c5", "effect_ids")})
+            if "operationSettingsId" in op:
+                try:
+                    mission_id = objectives.operation_mission_id(
+                        op["operationSettingsId"], op["difficulty"], op["seed"], start["missionIndex"])
+                except ValueError as exc:
+                    result["unsupported_operation"] = str(exc)
+                else:
+                    checks["mission_id_from_operation"] = mission_id == fields["mission_id"]
+                    del recipe["mission_id"]
+                    recipe["operation_settings_id"] = op["operationSettingsId"]
             if fields["planet_settings"] not in _PLANETS:
                 recipe["planet_name_id"] = fields["planet_name_id"]
             try:
