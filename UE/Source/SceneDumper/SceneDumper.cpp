@@ -1,0 +1,112 @@
+#include "Modules/ModuleManager.h"
+#include "AssetCompilingManager.h"
+#include "Containers/Ticker.h"
+#include "Editor.h"
+#include "Engine/World.h"
+#include "ImageUtils.h"
+#include "LevelEditorViewport.h"
+#include "ShaderCompiler.h"
+#include "UnrealClient.h"
+
+// Opt-in validation only. Open the saved level in a separate offscreen editor,
+// wait for the actual perspective viewport, then capture it without saving edits.
+class FSceneDumperModule : public FDefaultGameModuleImpl
+{
+    FTSTicker::FDelegateHandle Ticker;
+    int32 Ready = 0;
+    bool Capture(float)
+    {
+        if (!GEditor || !GEditor->GetEditorWorldContext().World()) return true;
+        auto* World = GEditor->GetEditorWorldContext().World();
+        if (!World->GetPackage()->GetName().StartsWith(TEXT("/Game/Captures/"))) return true;
+        auto Remaining = FAssetCompilingManager::Get().GetNumRemainingAssets();
+        if (GShaderCompilingManager) Remaining += GShaderCompilingManager->GetNumRemainingJobs();
+        if (Remaining>0)
+        {
+            UE_LOG(LogTemp,Display,TEXT("Scene preview waiting on %d jobs"),Remaining);
+            return true;
+        }
+        for (auto* View : GEditor->GetLevelViewportClients())
+        {
+            if (!View || !View->IsPerspective() || !View->Viewport) continue;
+            auto* VP = View->Viewport;
+            auto Size = VP->GetSizeXY();
+            if (Size.X<100 || Size.Y<100) continue;
+            // Use the largest centered rectangle with the archived back-buffer
+            // ratio. Account for editor panels before computing horizontal FOV.
+            auto Frame = Size;
+            double Aspect;
+            if (FParse::Value(FCommandLine::Get(),TEXT("PreviewAspect="),Aspect) && Aspect>.25 && Aspect<8)
+            {
+                Frame.X = FMath::Min(Size.X,FMath::RoundToInt(Size.Y*Aspect));
+                Frame.Y = FMath::Min(Size.Y,FMath::RoundToInt(Size.X/Aspect));
+            }
+            if (Ready++==0)
+            {
+                FVector Position(-28500,-32500,26000);
+                FRotator Rotation(-26,48,0);
+                FParse::Value(FCommandLine::Get(),TEXT("ViewX="),Position.X);
+                FParse::Value(FCommandLine::Get(),TEXT("ViewY="),Position.Y);
+                FParse::Value(FCommandLine::Get(),TEXT("ViewZ="),Position.Z);
+                FParse::Value(FCommandLine::Get(),TEXT("ViewYaw="),Rotation.Yaw);
+                FParse::Value(FCommandLine::Get(),TEXT("ViewPitch="),Rotation.Pitch);
+                FParse::Value(FCommandLine::Get(),TEXT("ViewRoll="),Rotation.Roll);
+                View->SetViewLocation(Position);
+                View->SetViewRotation(Rotation);
+                View->SetGameView(true);
+                View->ViewFOV = 68;
+                double Vertical;
+                if (FParse::Value(FCommandLine::Get(),TEXT("VerticalFOV="),Vertical) && Vertical>0 && Vertical<175)
+                    View->ViewFOV = FMath::RadiansToDegrees(2.*FMath::Atan(
+                        FMath::Tan(FMath::DegreesToRadians(Vertical*0.5)) * double(Size.X)/Frame.Y));
+                View->SetViewMode(VMI_Lit);
+                if (FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewNoFog")))
+                {
+                    View->EngineShowFlags.SetFog(false);
+                    UE_LOG(LogTemp,Display,TEXT("Diagnostic view without height fog"));
+                }
+            }
+            View->Invalidate();
+            if (Ready<8) return true;
+            VP->Draw(false);
+            TArray<FColor> Pixels;
+            bool bOK = VP->ReadPixels(Pixels) && Pixels.Num()==Size.X*Size.Y;
+            if (bOK && Frame!=Size)
+            {
+                const auto Offset = (Size-Frame)/2;
+                for (int32 y=0;y<Frame.Y;++y)
+                    FMemory::Memmove(Pixels.GetData()+y*Frame.X,
+                        Pixels.GetData()+(y+Offset.Y)*Size.X+Offset.X,Frame.X*sizeof(FColor));
+                Pixels.SetNum(Frame.X*Frame.Y);
+            }
+            int32 NonBlack=0;
+            for (auto& P : Pixels)
+            {
+                P.A=255;
+                NonBlack += P.R>4 || P.G>4 || P.B>4;
+            }
+            const FString File = FPaths::ProjectSavedDir() / TEXT("ScenePreview.png");
+            bOK = bOK && NonBlack>Pixels.Num()/100 &&
+                FImageUtils::SaveImageByExtension(*File,FImageView(Pixels.GetData(),Frame.X,Frame.Y));
+            UE_LOG(LogTemp,Display,TEXT("Scene viewport %d x %d, frame %d x %d, nonblack %d, saved %d"),
+                Size.X,Size.Y,Frame.X,Frame.Y,NonBlack,bOK);
+            FPlatformMisc::RequestExitWithStatus(false,bOK?0:13);
+            return false;
+        }
+        return true;
+    }
+public:
+    virtual void StartupModule() override
+    {
+        if (GIsEditor && !IsRunningCommandlet() && FParse::Param(FCommandLine::Get(),TEXT("ScenePreview"))
+            && FParse::Param(FCommandLine::Get(),TEXT("RenderOffscreen"))
+            && FParse::Param(FCommandLine::Get(),TEXT("unattended")))
+            Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this,&FSceneDumperModule::Capture),1.f);
+    }
+    virtual void ShutdownModule() override
+    {
+        if (Ticker.IsValid()) FTSTicker::GetCoreTicker().RemoveTicker(Ticker);
+    }
+};
+
+IMPLEMENT_PRIMARY_GAME_MODULE(FSceneDumperModule, SceneDumper, "SceneDumper");

@@ -1,0 +1,114 @@
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+import ground_blend as gb
+
+
+class GroundBlendTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.file = self.root / "displacement.png"
+        self.file.write_bytes(b"encoded texture")
+        self.cfg = {"game": self.root, "filediver": self.root / "filediver.exe"}
+        self.layers = [dict(slot=k, tiling=.1875, tiling_verified=True, flip_v=True,
+                            nar_roughness=True, albedo="a.png", nar="n.png") for k in (1, 12)]
+        self.report = dict(build="25480438", terrain_materials={
+            str(k): dict(verified=True, shading=dict(uv_mapping_technique=int(k==12),
+                                                     displacement="0x0000000000000001",
+                                                     bomb_sharpen=10 if k == 12 else 0))
+            for k in (1,12)
+        })
+
+    def prepare(self, images):
+        with patch.object(gb,"__file__",str(self.root/"gb.py")), \
+                patch.object(gb,"_cache_version",return_value="test"), \
+                patch.object(gb,"_textures",return_value=images) as textures:
+            gb.prepare_blend(self.layers,self.cfg,self.root,self.report)
+            return textures
+
+    def test_all_layers_enabled_with_deduplicated_textures(self):
+        self.prepare({"0x0000000000000001":str(self.file)}).assert_called_once()
+        self.assertEqual([row["blend_mode"] for row in self.layers],[0,1])
+        self.assertEqual(self.layers[1]["bomb_sharpen"],10)
+        digest = hashlib.sha256(self.file.read_bytes()).hexdigest()[:32]
+        for row in self.layers:
+            self.assertEqual(Path(row["displacement"]), self.root / (digest+".png"))
+            self.assertEqual(Path(row["displacement"]).read_bytes(), self.file.read_bytes())
+        self.assertEqual(self.report["terrain_blend"]["rotated_layers"], [12])
+        self.assertFalse(self.report["terrain_blend"]["live_gpu_array_verified"])
+
+    def test_incomplete_set_preserves_all_original_layers(self):
+        copy = [dict(row) for row in self.layers]
+        self.prepare({}).assert_called_once()
+        self.assertFalse(self.report["terrain_blend"]["enabled"])
+        self.assertEqual(copy, self.layers)
+        self.report["terrain_materials"]["12"]["shading"]["uv_mapping_technique"] = 2
+        self.prepare({}).assert_not_called()
+        self.assertFalse(self.report["terrain_blend"]["enabled"])
+        self.assertEqual(copy, self.layers)
+
+    def test_arrays_preserve_semantics_resolution_and_order(self):
+        a, b, c = [str(self.root / (s + ".png")) for s in "abc"]
+        for file, size in [(a, 8), (b, 8), (c, 16)]:
+            Image.new("RGBA", (size, size)).save(file)
+        terrain = dict(layers=[dict(weight="1", albedo=a, nar=b, displacement=c),
+                               dict(weight="1", albedo=b, nar=c, displacement=c),
+                               dict(weight="2", albedo=b)])
+        report = {}
+        gb.plan_arrays(terrain, report)
+        self.assertEqual([x["files"] for x in terrain["arrays"]], [[a, b], [b], [c], [c]])
+        self.assertEqual([x["width"] for x in terrain["arrays"]], [8, 8, 16, 16])
+        self.assertEqual(report["terrain_arrays"]["resources"], 6)
+        self.assertEqual(report["terrain_arrays"]["slices"], 5)
+
+    def test_shader_compiles_in_both_windows_profiles(self):
+        """Use the actual template without starting Unreal or requiring a GPU."""
+        kits = Path(os.environ.get("ProgramFiles(x86)", "")) / "Windows Kits" / "10" / "bin"
+        sdk = next((p / "x64" for p in sorted(kits.glob("10.*"), reverse=True)
+                    if all((p / "x64" / exe).is_file() for exe in ("fxc.exe", "dxc.exe"))), None)
+        if not sdk:
+            self.skipTest("No Windows SDK with both shader compilers")
+        source = Path(gb.__file__).resolve().parent / "UE/Source/SceneDumper/GroundBlend.inl"
+        content = source.read_text(encoding="utf-8")
+        template = content.split('TEXT(R"SHADER(')[1].split(')SHADER"')[0]
+        template = template.replace("View.MaterialTextureBilinearWrapedSampler", "SharedWrap")
+        template = template.replace("HD2_GRID_DIMS", "float2(4095,4095)")
+
+        def line(name):
+            return re.search(name + r' \+= FString::Printf\(TEXT\("([^"]+)"\)', content)[1].replace("\\n", "\n")
+
+        for slots in [[1], [1,2,3,4,5,6,7,9,10,11,12,13,14,15,22,23,24], list(range(1,32))]:
+            inputs = "Texture2DArray GroundArray0, GroundArray1, GroundArray2, GroundArray3;\n"
+            inputs += "".join(f"float GroundW{i};\n" for i in slots)
+            candidates = "".join(line("Candidates") % (i,i) for i in slots)
+            cases = "".join(line("Cases") % (i,0,j,1,j,2 if j else 3,max(0,j-1),
+                                             int(i!=31),10 if i==12 else 0) for j,i in enumerate(slots))
+            body = template.replace("HD2_CANDIDATES", candidates).replace("HD2_CASES", cases)
+            shader = self.root / "ground.hlsl"
+            shader.write_text(inputs + """
+SamplerState SharedWrap;
+float3 ground(float2 GroundGrid, inout float3 GroundNormal, inout float GroundAO, inout float GroundRough) {
+""" + body + """
+}
+float4 main(float2 uv : TEXCOORD0) : SV_Target {
+    float3 n=0;
+    float a=0, r=0;
+    float3 c=ground(uv,n,a,r);
+    return float4(c*a+n,r);
+}
+""", encoding="utf-8")
+            for name, args in (("fxc.exe", ["/T","ps_5_0"]), ("dxc.exe", ["-T","ps_6_6","-HV","2021"])):
+                with self.subTest(slots=len(slots), shader_compiler=name):
+                    cp = subprocess.run([str(sdk / name), *args, "-E", "main", "-Fo",
+                                         str(shader.with_suffix(".bin")), str(shader)],
+                                        capture_output=True, timeout=30)
+                    self.assertEqual(cp.returncode, 0, cp.stderr.decode(errors="replace"))

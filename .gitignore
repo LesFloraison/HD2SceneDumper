@@ -1,0 +1,14 @@
+/.cache/
+/build/
+/captures/
+/UE/Intermediate/
+/UE/Binaries/
+/UE/Saved/
+/UE/DerivedDataCache/
+/UE/Content/
+__pycache__/
+*.pyc
+*.log
+/.vs/
+*.sln
+/settings.json

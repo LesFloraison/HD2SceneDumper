@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "id": "local.hd2-scene-dumper",
+  "name": "HD2 Scene Dumper",
+  "version": "0.2.0",
+  "description": "F9 during an offline mission saves the live scene for local UE 5.6 conversion.",
+  "gameplay": false,
+  "coop": "per-player",
+  "code": {
+    "dll": "hd2_scene_dumper.dll",
+    "sdk": 20,
+    "prebuilt": true,
+    "game": "25480438"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "5.6",
+  "Modules": [ { "Name": "SceneDumper", "Type": "Editor", "LoadingPhase": "Default" } ],
+  "Plugins": [
+    { "Name": "ModelingToolsEditorMode", "Enabled": false },
+    { "Name": "OpenImageDenoise", "Enabled": false }
+  ]
+}

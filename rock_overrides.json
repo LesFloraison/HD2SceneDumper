@@ -1,0 +1,213 @@
+{
+  "source": {
+    "build": "25480438",
+    "resource_type": "texture",
+    "placeholders": {
+      "albedo": "0x97d390d15d499b0c",
+      "normal": "0xcdf23c25ccab7a90"
+    },
+    "albedo": "triplanar_detail_albedo, three 1024 x 1024 DDS slices",
+    "normal": "triplanar_detail_data, three 2048 x 2048 DDS slices of packed material data",
+    "override_table": "Filediver v0.7.74 PlanetOverrideSettings, texture replacements by old resource ID",
+    "override_sha256": "b1663c622efebbf75a1859ad36de6cc15584e199eddd5bd5380b782347593dc3",
+    "projector_table": "Filediver v0.7.74 PlanetData, generic and specific projector IDs and ordered resource override lists",
+    "projector_sha256": "a17701ac3b0f2221bae7d85507bf97469ffa83b620f06001602737c68070d296",
+    "names": "HF_analysis/out/zones_and_planets_dump.json scatter_planet_name, with sandy_mineral separated by its specific projector",
+    "cross_check": "All 13 texture pairs also match the archived run39 generated_planet_override_settings.dl_bin. Each target texture ID and DDS array size was checked in its listed HellForge game/data package.",
+    "selection": "Specific projector takes priority. For shared projectors with distinct texture pairs, match the captured biome. moor_arid overrides moor_shared."
+  },
+  "planets": {
+    "arctic": {
+      "generic": "arctic_planet_generic_projector",
+      "specific": "arctic_planet_specific_projector",
+      "override": "glacier_shared",
+      "package": "0x78151f5325a10f04",
+      "albedo": "0xb92621aab88d6a72",
+      "normal": "0x5eaa217d8a5f4d65"
+    },
+    "arctic_coldrocky": {
+      "generic": "arctic_coldrocky_planet_generic_projector",
+      "specific": "arctic_coldrocky_planet_specific_projector",
+      "override": "glacier_shared",
+      "package": "0x78151f5325a10f04",
+      "albedo": "0xb92621aab88d6a72",
+      "normal": "0x5eaa217d8a5f4d65"
+    },
+    "bug_hiveworld": {
+      "generic": "bug_hiveworld_planet_generic_projector",
+      "specific": "bug_hiveworld_planet_specific_projector",
+      "override": "bug_hiveworld",
+      "package": "0x7cc2dbcacd8d8b45",
+      "albedo": "0xcb0c868195eab80e",
+      "normal": "0x3e422da8a4d18f60"
+    },
+    "coniferous": {
+      "generic": "deciduous_planet_generic_projector",
+      "specific": "deciduous_planet_specific_projector",
+      "override": "coniferous_shared",
+      "package": "0xf944cc11217d2a0a",
+      "albedo": "0x446f54f59e001763",
+      "normal": "0x9b1a5b248d634c3b"
+    },
+    "cyberstan": {
+      "generic": "arctic_coldrocky_planet_generic_projector",
+      "specific": "arctic_coldrocky_planet_specific_projector",
+      "override": "glacier_shared",
+      "package": "0x78151f5325a10f04",
+      "albedo": "0xb92621aab88d6a72",
+      "normal": "0x5eaa217d8a5f4d65"
+    },
+    "deciduous": {
+      "generic": "deciduous_planet_generic_projector",
+      "specific": "deciduous_planet_specific_projector",
+      "override": "deciduous_shared",
+      "package": "0x051e5063b4a977d3",
+      "albedo": "0x818290350acb662b",
+      "normal": "0xcfce5b4556acbb87"
+    },
+    "deciduous_autumn": {
+      "generic": "deciduous_planet_generic_projector",
+      "specific": "deciduous_autumn_planet_specific_projector",
+      "override": "deciduous_shared",
+      "package": "0x051e5063b4a977d3",
+      "albedo": "0x818290350acb662b",
+      "normal": "0xcfce5b4556acbb87"
+    },
+    "magma": {
+      "generic": "magma_planet_generic_projector",
+      "specific": "magma_planet_specific_projector",
+      "override": "magma_shared",
+      "package": "0x108bfa19d1a05a78",
+      "albedo": "0x1009b4a118806706",
+      "normal": "0x5ac9a5ec938a0510"
+    },
+    "moor": {
+      "generic": "moor_planet_generic_projector",
+      "specific": "moor_planet_specific_projector",
+      "override": "moor_shared",
+      "package": "0xc62cf40ae9c27599",
+      "albedo": "0x1af0775d5f1cf081",
+      "normal": "0xcdc5bd532de56417"
+    },
+    "moor_arid": {
+      "generic": "moor_arid_planet_generic_projector",
+      "specific": "moor_arid_planet_specific_projector",
+      "override": "moor_arid",
+      "package": "0x8213c292860e76ac",
+      "albedo": "0xa2953370f5260ead",
+      "normal": "0x43c58933a7603522"
+    },
+    "moor_red": {
+      "generic": "moor_planet_generic_projector",
+      "specific": "moor_red_planet_specific_projector",
+      "override": "moor_shared",
+      "package": "0xc62cf40ae9c27599",
+      "albedo": "0x1af0775d5f1cf081",
+      "normal": "0xcdc5bd532de56417"
+    },
+    "moor_tundra": {
+      "generic": "moor_planet_generic_projector",
+      "specific": "moor_tundra_planet_specific_projector",
+      "override": "moor_shared",
+      "package": "0xc62cf40ae9c27599",
+      "albedo": "0x1af0775d5f1cf081",
+      "normal": "0xcdc5bd532de56417"
+    },
+    "oasis": {
+      "generic": "sandy_planet_generic_projector",
+      "specific": "oasis_planet_specific_projector",
+      "override": "oasis_shared",
+      "package": "0x2685639469ae5090",
+      "albedo": "0xa2cf9a1a4cf8f53b",
+      "normal": "0x08fe3147da881ad3"
+    },
+    "primordial": {
+      "generic": "primordial_planet_generic_projector",
+      "specific": "primordial_planet_specific_projector",
+      "override": "primordial_shared",
+      "package": "0xd216b0b060fe8549",
+      "albedo": "0xbbddb47f548cd2ba",
+      "normal": "0x1078de90ab737298"
+    },
+    "primordial_blue": {
+      "generic": "primordial_planet_generic_projector",
+      "specific": "primordial_dead_planet_specific_projector",
+      "override": "primordial_shared",
+      "package": "0xd216b0b060fe8549",
+      "albedo": "0xbbddb47f548cd2ba",
+      "normal": "0x1078de90ab737298"
+    },
+    "primordial_dead": {
+      "generic": "primordial_planet_generic_projector",
+      "specific": "primordial_dead_planet_specific_projector",
+      "override": "primordial_shared",
+      "package": "0xd216b0b060fe8549",
+      "albedo": "0xbbddb47f548cd2ba",
+      "normal": "0x1078de90ab737298"
+    },
+    "primordial_purple": {
+      "generic": "primordial_planet_generic_projector",
+      "specific": "primordial_dead_planet_specific_projector",
+      "override": "primordial_shared",
+      "package": "0xd216b0b060fe8549",
+      "albedo": "0xbbddb47f548cd2ba",
+      "normal": "0x1078de90ab737298"
+    },
+    "rift_active": {
+      "generic": "deciduous_planet_generic_projector",
+      "specific": "deciduous_planet_specific_projector",
+      "override": "rift_shared",
+      "package": "0xb99f353adeed595a",
+      "albedo": "0x1af0775d5f1cf081",
+      "normal": "0xcdc5bd532de56417"
+    },
+    "sandy": {
+      "generic": "sandy_planet_generic_projector",
+      "specific": "sandy_planet_specific_projector",
+      "override": "sandy_shared",
+      "package": "0xedecc0b41a3cf919",
+      "albedo": "0x50bd58a1b062ed26",
+      "normal": "0xbd9ff05f8f29a41b"
+    },
+    "sandy_mineral": {
+      "generic": "sandy_mineral_planet_generic_projector",
+      "specific": "sandy_mineral_planet_specific_projector",
+      "override": "sandy_shared",
+      "package": "0xedecc0b41a3cf919",
+      "albedo": "0x50bd58a1b062ed26",
+      "normal": "0xbd9ff05f8f29a41b"
+    },
+    "sandy_moon": {
+      "generic": "sandy_planet_generic_projector",
+      "specific": "sandy_moon_planet_specific_projector",
+      "override": "sandy_shared",
+      "package": "0xedecc0b41a3cf919",
+      "albedo": "0x50bd58a1b062ed26",
+      "normal": "0xbd9ff05f8f29a41b"
+    },
+    "superearth": {
+      "generic": "moor_planet_generic_projector",
+      "specific": "super_earth_planet_specific_projector",
+      "override": "superearth",
+      "package": "0xda62db36134d2e4d",
+      "albedo": "0x9540f144d5785436",
+      "normal": "0xbdb435e0e5dd5c02"
+    },
+    "swamp": {
+      "generic": "swamp_planet_generic_projector",
+      "specific": "swamp_planet_specific_projector",
+      "override": "swamp_shared",
+      "package": "0xbf7b6bb2497fa1d4",
+      "albedo": "0x446f54f59e001763",
+      "normal": "0x9b1a5b248d634c3b"
+    },
+    "swamp_haunted": {
+      "generic": "swamp_haunted_planet_generic_projector",
+      "specific": "swamp_haunted_planet_specific_projector",
+      "override": "swamp_shared",
+      "package": "0xbf7b6bb2497fa1d4",
+      "albedo": "0x446f54f59e001763",
+      "normal": "0x9b1a5b248d634c3b"
+    }
+  }
+}

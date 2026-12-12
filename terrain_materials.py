@@ -1,0 +1,389 @@
+"""Read the actual terrain projector slot table and its packaged texture bindings."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+
+from assets import _cache_version
+
+
+_LOG = logging.getLogger(__name__)
+_PROJECTORS = "content/env_shared/assets/terrain_projectors/"
+_MISSING = "0xc91688bd05dc6ff1"  # m_missing_terrain, assigned to unused slots
+_SHADING_SCALARS = {
+    0x2c0e446c: "uv_mapping_technique",
+    0x8499a8cd: "grading_group_id",
+    0x160acf12: "grading_group_id_secondary_color",
+    0xe954a6e2: "grading_group_id_masked_details",
+    0xdf2483f0: "bomb_sharpen",
+    0x63e8fb5f: "use_trample",
+    0x7ed050fb: "subsurface_int",
+    0xcba02151: "wetness_puddles",
+}
+
+
+def _resource(name: str) -> str:
+    """Stingray IdString64 (MurmurHash64A, seed zero), or an unnamed Filediver ID."""
+    if re.fullmatch(r"0x[0-9a-fA-F]{16}", name):
+        return name.lower()
+    data = name.encode("utf-8")
+
+    def multiply(n):
+        return n * 0xc6a4a7935bd1e995 & 0xffffffffffffffff
+
+    h = multiply(len(data))
+    while len(data) >= 8:
+        k = multiply(int.from_bytes(data[:8], "little"))
+        h = multiply(h ^ multiply(k ^ (k >> 47)))
+        data = data[8:]
+    if data:
+        h = multiply(h ^ int.from_bytes(data, "little"))
+    h = multiply(h ^ (h >> 47))
+    return f"0x{h ^ (h >> 47):016x}"
+
+
+def _projector(data: bytes) -> dict[int, dict]:
+    # Unit user data contains linked key/value tables. The material shader's
+    # material_index is a different number from the layer packed in the splatmap.
+    base = struct.unpack_from("<I", data, 76)[0] + 4
+    end = base + struct.unpack_from("<I", data, base - 4)[0]
+    if not 4 < base < end <= len(data):
+        raise ValueError("Invalid unit data bounds")
+
+    def fields(node):
+        seen = set()
+        while node != 0xffffffff:
+            if node in seen or base + node + 16 > end:
+                raise ValueError("Invalid projector field")
+            seen.add(node)
+            start = base + node
+            key, node, kind, size = struct.unpack_from("<4I", data, start)
+            if start + 16 + size > end:
+                raise ValueError("Invalid projector field size")
+            yield key, kind, data[start + 16:start + 16 + size]
+
+    names = {0x84e2a9fa: "slot", 0xd26218f5: "material", 0x1c6b8264: "tile_m"}
+    layers = defaultdict(dict)
+    for key, kind, payload in fields(8):
+        if key not in names or kind != 0xffffffff:
+            continue
+        for index, value_type, raw in fields(struct.unpack("<I", payload)[0]):
+            if not index:
+                continue
+            if value_type == 2:
+                layers[index][names[key]] = struct.unpack("<f", raw)[0]
+            elif value_type == 0x6b:
+                layers[index][names[key]] = f"0x{struct.unpack('<Q', raw)[0]:016x}"
+    result = {}
+    for row in layers.values():
+        if (row.get("slot") in range(1, 32) and row.get("material") and
+                0 < row.get("tile_m", 0) < 1024):
+            result[int(row["slot"])] = dict(material=row["material"], tiling=1 / row["tile_m"])
+    return result
+
+
+def _material(data: bytes) -> dict:
+    # The material resource stores parallel ThinHash usage and IdString64 texture arrays.
+    n = struct.unpack_from("<I", data, 64)[0]
+    if 136 + 12 * n > len(data):
+        raise ValueError("Invalid material texture count")
+    usages = struct.unpack_from(f"<{n}I", data, 136)
+    ids = struct.unpack_from(f"<{n}Q", data, 136 + 4 * n)
+    names = {0xdc88db85: "albedo", 0x1d6fe607: "nar"}  # albedo_blend_tex, nar_tex
+    result = {names[k]: f"0x{v:016x}" for k, v in zip(usages, ids) if k in names and v}
+    # Older builds used this scalar for packed IDs. Keep it alongside the current
+    # user-data layer ID rather than conflating the two numbering schemes.
+    count = struct.unpack_from("<I", data, 104)[0]
+    start = 136 + 12 * n
+    values = start + 20 * count
+    if values > len(data):
+        raise ValueError("Invalid material parameter count")
+    base = struct.unpack_from("<Q", data, 24)[0]
+    shading = {"base_material": f"0x{base:016x}"}
+    for key, ref in zip(usages, ids):
+        if key == 0x09bdff27 and ref:  # displacement_tex, B/A are grading masks
+            shading["displacement"] = f"0x{ref:016x}"
+    for kind, _, key, offset, _ in struct.iter_unpack("<5I", data[start:values]):
+        if kind != 0 or (key != 0x51764e98 and key not in _SHADING_SCALARS):
+            continue
+        if values + offset + 4 > len(data):
+            raise ValueError("Invalid material scalar offset")
+        value = struct.unpack_from("<f", data, values + offset)[0]
+        if not math.isfinite(value):
+            raise ValueError("Invalid material scalar")
+        if key == 0x51764e98:  # material_index
+            if value in range(1, 32):
+                result["material_index"] = int(value)
+        else:
+            shading[_SHADING_SCALARS[key]] = int(value) if value.is_integer() else value
+    if base:
+        result["shading"] = shading
+    return result
+
+
+def _run(game: Path, fd: Path, out: Path, kind: str, pattern: str, *options: str):
+    result = subprocess.run([str(fd), "-g", str(game), "-T", kind, "-o", str(out),
+                             "-i", pattern, *options], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=900, encoding="utf-8",
+                            errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode or "[ERROR]" in result.stdout:
+        _LOG.warning("Filediver terrain %s: %s", kind, result.stdout[-600:])
+
+
+def _pattern(ids):
+    return next(iter(ids)) if len(ids) == 1 else "{" + ",".join(sorted(ids)) + "}"
+
+
+def _catalogue(game, fd, root):
+    cache = root / "projectors-v4.json"
+    if cache.exists():
+        return json.loads(cache.read_text(encoding="utf-8"))
+    projectors, materials = {}, {}
+    with TemporaryDirectory(dir=root) as folder:
+        out = Path(folder)
+        _run(game, fd, out, "unit", _PROJECTORS + "*", "--model-format", "raw")
+        for p in out.rglob("*_projector.unit.main"):
+            try:
+                rows = _projector(p.read_bytes())
+                if rows:
+                    projectors[p.name.removesuffix(".unit.main")] = rows
+            except (ValueError, struct.error) as exc:
+                _LOG.warning("Skipping projector %s: %s", p.name, exc)
+        ids = {r["material"] for table in projectors.values() for r in table.values()} - {_MISSING}
+        if not ids:
+            return {}
+        _run(game, fd, out, "material", _pattern(ids), "--material-format", "raw")
+        for p in out.rglob("*.material.main"):
+            name = p.relative_to(out).as_posix().removesuffix(".material.main")
+            try:
+                materials[_resource(name)] = dict(name=name, **_material(p.read_bytes()))
+            except (ValueError, struct.error) as exc:
+                _LOG.warning("Skipping material %s: %s", name, exc)
+        result = {}
+        for name, table in projectors.items():
+            if name.startswith("minimap_"):
+                continue
+            rows = {}
+            for slot, row in table.items():
+                if row["material"] == _MISSING:
+                    continue
+                mat = materials.get(row["material"], {})
+                # Arctic snow and ice are procedurally shaded. Their matching minimap
+                # resource can provide a baked colour, marked as an approximation.
+                baked = "albedo" not in mat
+                if baked:
+                    mini = projectors.get("minimap_" + name, {}).get(slot, {})
+                    mat = materials.get(mini.get("material"), {})
+                if "albedo" in mat:
+                    rows[str(slot)] = {**row, **mat, "baked": baked}
+            result[name] = rows
+        if result and ids <= materials.keys():
+            temp = out / "catalogue.json"
+            temp.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            temp.replace(cache)
+        return result
+
+
+def _textures(ids: set[str], game: Path, fd: Path, root: Path) -> dict[str, str]:
+    paths = {key: root / f"{key}.png" for key in ids}
+    remaining = {key for key, path in paths.items() if not path.is_file()}
+    if remaining:
+        # Decode top-mip DDS locally. Pillow's BC7 decoder matches Filediver PNG
+        # for these assets, and avoids re-encoding each source at a high compression level.
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None
+        for fmt in (["dds", "png"] if Image else ["png"]):
+            with TemporaryDirectory(dir=root) as folder:
+                out = Path(folder)
+                _run(game, fd, out, "texture", _pattern(remaining), "--texture-format", fmt)
+                for p in out.rglob("*." + fmt):
+                    key = _resource(p.relative_to(out).with_suffix("").as_posix())
+                    if key not in remaining:
+                        continue
+                    if fmt == "dds":
+                        try:
+                            with Image.open(p) as img:
+                                img.save(p.with_suffix(".png"), compress_level=1)
+                            p = p.with_suffix(".png")
+                        except (ValueError, OSError, NotImplementedError) as exc:
+                            _LOG.info("Retrying texture %s via Filediver PNG: %s", key, exc)
+                            continue
+                    p.replace(paths[key])
+                    remaining.remove(key)
+            if not remaining:
+                break
+    if remaining:
+        _LOG.warning("Terrain textures unavailable: %s", ", ".join(sorted(remaining)))
+    return {key: str(p) for key, p in paths.items() if key not in remaining}
+
+
+def _mission_planet(scene, game):
+    session, start = scene.get("session", ""), scene.get("mission_start", "")
+    if not (isinstance(session, str) and isinstance(start, str) and
+            re.fullmatch(r"[0-9a-fA-F-]+", session) and
+            re.fullmatch(r"[0-9]+-Operation_Mission_Start\.json", start)):
+        return None
+    path = game.parent / "logs" / "sessions" / session / "backend" / "mission-bodies" / start
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))["planetIndex"]
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def _biome(scene, terrain, game):
+    """Estimate missing context only. The campaign index is not a projector ID."""
+    if terrain.get("biome"):
+        return terrain["biome"]
+    analysis = game.parent.parent / "HF_analysis" / "out"
+    index = _mission_planet(scene, game)
+    hint = None
+    zones = set(terrain.get("zone_palette", []))
+    try:
+        table = json.loads((analysis / "zones_and_planets_dump.json").read_text(encoding="utf-8"))
+        # Palette entries are indices into zone_data, not the rules' name hashes.
+        zones |= {z["scatter_a8_hash"] for z in table.get("zones", [])
+                  if z["idx"] in zones and z.get("scatter_a8_hash")}
+        if index is not None:
+            for planet in table["planets"]:
+                if planet["idx"] == index:
+                    hint = planet["scatter_planet_name"]
+                    if planet["short"] == "planet_desert_sandy_mineral":
+                        hint = "sandy_mineral"
+                    break
+    except (OSError, ValueError, KeyError):
+        pass
+    observed = {sp["id"].lower() for sp in terrain.get("species", []) if sp.get("id")}
+    if len(observed) < 3:
+        return None
+    try:
+        rules = json.loads((analysis / "all_biomes_scatter_rules.json").read_text(encoding="utf-8"))
+        scores = {}
+        for name, record in rules["biomes"].items():
+            active = [zone for zone in record["zones"].values()
+                      if int(zone["zone_hash"], 16) in zones]
+            species = [sp for zone in (active or record["zones"].values()) for sp in zone["species"]]
+            expected = {sp["speedtree_id"] for sp in species}
+            native = {sp["speedtree_id"] for sp in species if any(r["filter"] == 0 for r in sp["rules"])}
+            scores[name] = max(len(s & observed) / len(s | observed) for s in (expected, native))
+        best = max(scores.values(), default=0)
+        if best < 0.85:
+            return None
+        if hint and scores.get("sandy" if hint == "sandy_mineral" else hint) == best:
+            return hint
+        winners = [name for name, score in scores.items() if best - score < 0.05]
+        return winners[0] if len(winners) == 1 else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _select(catalogue, scene, terrain, game):
+    live = {u.get("hash") for field in ("units", "unplaced") for u in scene.get(field, [])}
+    present = {name for name in catalogue if _resource(_PROJECTORS + name) in live}
+    loaded = set(terrain.get("projectors", []))
+    overrides = set(terrain.get("projector_overrides", []))
+    unknown = (loaded | overrides) - catalogue.keys()
+    if unknown:
+        _LOG.warning("Unknown terrain projectors: %s", sorted(unknown))
+    hints = set()
+    biome = _biome(scene, terrain, game)
+    if biome:
+        biome = {"primordial_blue": "primordial", "primordial_purple": "primordial",
+                 "superearth": "super_earth"}.get(biome, biome)
+        generic = {"deciduous_autumn": "deciduous", "moor_red": "moor",
+                   "moor_tundra": "moor", "primordial_dead": "primordial",
+                   "sandy_moon": "sandy"}.get(biome, biome)
+        hints.update((generic + "_planet_generic_projector", biome + "_planet_specific_projector"))
+    if terrain.get("filter") == 2:
+        hints.add("bugs_enemy_faction_projector")
+    if str(scene.get("build")) == "24826606":
+        active = set(terrain.get("active_slots", []))
+        if {11, 12, 13} <= active:
+            hints.add("bots_enemy_faction_projector")
+        if {8, 9, 10} <= active:
+            hints.add("bugs_enemy_faction_projector")
+    hints.add("default_se_faction_projector")
+
+    for group in ("planet_generic", "planet_specific", "se_faction", "enemy_faction", "scenario"):
+        allowed = {name for name in catalogue if name.endswith("_" + group + "_projector")}
+        for candidates, reason in ((overrides, "override"), (present, "world"),
+                                   (loaded, "loaded"), (hints, "inferred")):
+            matches = allowed & candidates
+            if len(matches) == 1:
+                yield matches.pop(), reason
+                break
+            if len(matches) > 1:
+                _LOG.warning("Ambiguous %s %s: %s", reason, group, sorted(matches))
+                allowed = matches
+
+
+def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
+                    cache: Path) -> dict[int, dict]:
+    """Resolve terrain layer IDs to PNGs, repeat rates and identification evidence.
+
+    'verified' refers to the projector/slot/material binding, not shader equivalence.
+    'nar' keeps the original packed normal XY, ambient occlusion and roughness.
+    """
+    game, filediver = Path(game).resolve(), Path(filediver).resolve()
+    if not (game / "data").is_dir() or not filediver.is_file():
+        _LOG.warning("Cannot read terrain material resources without game data and Filediver")
+        return {}
+    try:
+        root = Path(cache).resolve() / _cache_version(game, filediver) / "terrain"
+        root.mkdir(parents=True, exist_ok=True)
+        catalogue = _catalogue(game, filediver, root)
+        rows = {}
+        # In 25480438, all 984 native scatter rules in slots 9..16 across
+        # matching biome projectors refer to these user-data slot IDs. None
+        # match material_index. The archived run37 fixture instead paints the
+        # corresponding grass at layer 17 (23.6% weight) and bots at 11..13.
+        legacy = str(scene.get("build")) == "24826606"
+        active = set(terrain.get("active_slots", []))
+        ambiguous = set()
+        for name, reason in _select(catalogue, scene, terrain, game):
+            for slot, row in catalogue[name].items():
+                layer = row.get("material_index") if legacy else int(slot)
+                if not layer or (active and layer not in active):
+                    continue
+                if layer in rows:
+                    if rows[layer]["material"] != row["material"]:
+                        ambiguous.add(layer)
+                    continue
+                rows[layer] = dict(row, projector=name, projector_slot=int(slot), evidence=reason)
+        for layer in sorted(ambiguous):
+            _LOG.warning("Ambiguous terrain material binding for layer %d", layer)
+            del rows[layer]
+        if not rows:
+            _LOG.warning("No terrain projector bindings available")
+            return {}
+        ids = {row[k] for row in rows.values() for k in ("albedo", "nar") if k in row}
+        images = _textures(ids, game, filediver, root)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        _LOG.warning("Terrain resolution failed: %s", exc)
+        return {}
+
+    result = {}
+    for slot, row in rows.items():
+        if row["albedo"] not in images:
+            continue
+        verified = not legacy and row["evidence"] in {"loaded", "world"} and not row["baked"]
+        result[slot] = dict(albedo=images[row["albedo"]], tiling=row["tiling"],
+                            source=row["name"], material=row["material"],
+                            projector=row["projector"], evidence=row["evidence"],
+                            projector_slot=row["projector_slot"], shader_material_index=row.get("material_index"),
+                            indexing="legacy_material_index" if legacy else "projector_slot",
+                            verified=verified, tiling_verified=False, minimap=row["baked"])
+        if row.get("nar") in images:
+            result[slot]["nar"] = images[row["nar"]]
+        if row.get("shading"):
+            result[slot]["shading"] = row["shading"]
+    return result

@@ -1,0 +1,81 @@
+# HD2 Scene Dumper
+
+本机离线 HellForge 的任务场景导出工具。已适配游戏 build 25480438、HellForge SDK 20 和 Unreal Engine 5.6.1。落地后按 **F9**，外部转换器用本局数据生成可编辑的 `Scene.umap` 及依赖资源。本机已测试两个不同的沿海任务，均使用 moor 系列地表。尚未验证其他生态、全部任务组合或逐帧画面一致性。
+
+## 日常使用
+
+1. 双击 **StartOffline.cmd**。它会先启动本工作区的导出监听器，然后用本机 HellForge CLI 离线启动游戏。若已有独立监听器，则复用它。程序不会设置开机自启。
+2. 正常选择星球、任务和降落点。落地后使游戏窗口处于前台，关闭 F8 编辑器，按一次 **F9**。采集时游戏会短暂停顿。每按一次生成一个独立的时间戳目录。
+3. 看到模组提示 `Mission scene saved` 即可继续游玩或退出游戏。若出现 `incomplete` 或 `without terrain`，快照仍会保存，请检查报告。采集期间不要连续按键。UE 转换会在游戏进程外继续。首次遇到一个资源时需要从本机游戏文件解码，之后会复用缓存。
+4. 双击 **OpenLatest.cmd**。它会找到最近一次正式任务快照，等待其导入和回读检查结束，用本机 UE 5.6 直接打开该地图。首次打开会编译着色器，可能需要数分钟。地图实例量很大，建议在退出游戏之后再打开 UE。
+
+直接双击 `UE/SceneDumper.uproject` 会进入空场景。要手动打开，请在内容浏览器中进入 `Content/Captures/Mission_…/Scene`。每次导出保留独立版本。迁移至其他工程时，在 UE 内容浏览器中对 Scene 使用“资产操作 → 迁移”并带上依赖，单独复制 umap 会丢失引用。此工程使用 DX12、SM6。本机 UE 5.6.1 在编译地表深度着色器时会在裁剪未使用插值量的步骤中报错，因此本工程在 `UE/Config/DefaultEngine.ini` 设置了 `r.Shaders.RemoveUnusedInterpolators=0`。迁移时请核对目标工程的编译日志。首次修改这个设置会触发着色器重编译。
+
+### 使用已有的 HellForge 启动方式
+
+若要从 HellForge 自己的界面启动，先在本目录的 PowerShell 中运行 `./StartOffline.ps1 -WatchOnly -Hidden`。独立监听会持续到注销、重启或执行 `./StartOffline.ps1 -Stop` 为止。停止时会先处理已排队的转换。常规的 StartOffline.cmd 新建的会话监听则会在游戏退出且转换全部完成后自动结束。
+
+未运行监听器时按 F9 仍能保存原始快照。监听器只接手启动后新建的目录。可以用下面的命令转换已有快照，参数替换为实际目录。重复转换会创建新地图，不会覆盖已编辑过的关卡。
+
+```powershell
+python export_scene.py .\captures\20261212_172732_520
+.\OpenLatest.ps1 -Capture .\captures\20261212_172732_520
+```
+
+## 如何检查一次导出
+
+- `captures/watch.log` 记录监听、排队和转换结果。使用启动器时，`captures/hellforge.log` 记录离线 CLI 输出。
+- `captures/<时间戳>/scene.json` 是最后发布的快照完成标记，包含会话、相机数据、单位、资源 ID 和原始世界矩阵。时间戳取本机时间。诊断快照的 `test_only` 为真，会跳过自动导入。
+- 同目录的 `height.u16`、`material.u32`、`zone.u32`、`scatter.bin`、`terrain.json` 和 `stamps.json` 保存原始地形、混合编码、区域、散布和子关卡原点。
+- `nodes.json`、`nodes.bin` 和 `meshes.bin` 记录节点姿态、网格绑定、原始可见性掩码与镜头信息。用 `python mod/read_nodes.py captures/<时间戳>` 可核对数量、有效字段和根姿态。早期快照没有这些表，读取结果为 `null`。采集模组 0.2.0 起会在 `scene.json` 写入 `mod_version`，校验父节点编号，并为部分缺少直接图指针的静态物件补充绑定。
+- `environment.json` 和 `water.json` 记录可读的环境组件、水位与读取状态。成功取得局部水图时另有 `water_height.u16`。新版会在任务生成期间尝试预读，仅在同一世界、场景、配置和关卡签名匹配时复用。现场有效读数优先。
+- `report.json` 记录最新一次转换。正常情况下状态从 `queued`、`decoding`、`checking`、`importing`、`verifying` 进入 `verified_import`。可以用 `./OpenLatest.ps1 -Check -Wait` 只看状态。失败时查看 `export.log`、`conversion.log` 和这次转换子目录中的 `import.log`、`verify.log`。
+- `check.json` 对照原始快照和转换输入，检查实例矩阵、骨骼烘焙、地形权重、散布范围与高度。可用 `python check_capture.py .\captures\<时间戳>` 重做。第二个 UE 进程从已保存地图回读实例矩阵、原始网格的顶点、法线、UV0、三角形、材质槽和绑定、子关卡锚点、Landscape 高度、混合图、地表纹理数组、隐藏行及相机和环境参数。每个正式转换子目录另有自己版本的报告。
+- 以上两次 UE 运行使用 `-nullrhi -NoShaderCompile`。渲染检查需要额外运行下面的 `Preview.ps1`。该脚本会拒绝黑屏、着色器编译失败和报告错误的视口。旧版导入器在 20 层地表上曾超过 SM6 的 64 个资源槽限制。用新版重新转换此类快照可以生成采用纹理数组的新地图。
+- `verified_import` 只说明已准备的数据完成了存盘与回读。请同时看 `missing_capture_data`、`snapshot_check_issues`、`unmapped`、`asset_errors`、`unresolved_layers`、`unverified_layers`、`materials_without_albedo`、`approximated_materials` 以及 `uv_repairs`。材质统计按可见网格材质槽计数。未绑定底色贴图的槽也可能使用原始常量色。
+
+### 在编辑器中生成检查图
+
+如需从特定视角检查已生成的地图，可用下面的命令单独启动一个不显示窗口的 UE 编辑器。它会等待着色器编译，读取实际透视视口并退出。坐标使用 UE 轴向、单位为米，角度使用度。图片保存于这次转换的子目录，不会重新保存地图。示例位置对应本次测试的机场区域。
+
+```powershell
+.\Preview.ps1 -Capture .\captures\20261212_172732_520 -X -186 -Y -371 -Z 110 -Pitch -27 -Yaw 36 -Name Airport
+.\Preview.ps1 -Capture .\captures\20261212_172732_520 -CapturedView -Name Camera
+.\Preview.ps1 -Capture .\captures\20261212_193633_479 -CapturedView -Name Camera
+.\Preview.ps1 -Capture .\captures\20261212_193633_479 -X 0 -Y 0 -Z 2090 -Pitch -90 -Yaw 0 -NoFog -Name OverviewClear
+```
+
+有后备缓冲宽高比时，`-CapturedView` 会按该比例在编辑器视口内居中取景。`-NoFog` 只关闭检查视口的高度雾。已验证的沿海实机样例见 [本局检查报告](captures/20261212_193633_479/Mission_20261212_193633_479_202957_539822/Validation.md)。
+
+## 关卡内容与已知差异
+
+- **地形**。游戏坐标按 `(X, -Y, Z) × 100` 转成 UE 厘米。原始 16 位网格保留全部高度采样，正边为满足 Landscape 分块而补齐，并用可见性遮罩裁去。地形总宽 2048 米。UE 三角剖分、远景 LOD 与散布回调使用的双线性高度存在局部差异，实例保留采集坐标。
+- **地表**。每个纹素解出最多三路材质及权重，按槽合并为无损 RGBA 掩码，用实际装载的 projector 表寻找底色、NAR 和位移贴图。按原分辨率和贴图用途建立 Texture2DArray。对已核实的着色器，使用每米 0.1875 次平铺并翻转 V。若所有活动层均有相应资源，则用权重最高的三层、材质高度、随机旋转和原始锐化参数重建混合过渡。缺少必要资源时保留权重混合。查看 `terrain_arrays`、`terrain_blend` 和 `terrain_shading` 确认分支。原游戏的细分位移、同权层选择、远景过滤、逐帧调色仍有差异。两条北极冰面绑定只有小地图替代图。
+- **POI 与物件**。导入主世界中具有网格和有效姿态的单位，按资源、部件姿态和显隐集合生成 Instanced Static Mesh。使用世界矩阵并保留非均匀缩放。子关卡原点列在 `Stamp origins`，只用作定位。原始记录中 `unit.level` 对应 `stamps.json` 的 `world_index + 1`，0 表示没有关联。未重建游戏逻辑或全部碰撞。
+- **姿态与显隐**。部件名称、材质槽、几何和节点证据相符时，先消去磁盘绑定姿态，再应用现场世界姿态。无法确定时保留根矩阵。对有完整权重和姿态证据的单实例蒙皮部件，按现场骨骼静态烘焙并在世界坐标复核。没有完整布料模拟或运行时动画。明确读到掩码 0 且映射唯一的部件另放在 `Hidden by mission`，缺失的字节不当作 0。辅助标记、投影盒、特效载体和已识别的重复展示模型保留在 `Hidden helpers`。可在大纲中检查隐藏内容。掩码不提供最终 GPU 绘制、LOD 或所有破坏状态的证明。分别查看 `rigid_parts`、`skin_baking`、`masked_instances` 和 `preview_hidden_parts`。
+- **网格属性**。保留源顶点色和至多四套 UV。岩石保留 UV0，UE 通道 1 至 3 供局部三平面投影使用，额外的原始 UV 从通道 4 起依次存放。切线方向经正交化，副切线符号根据模型和 UV 导数推算。缺失的切线按 UV 或稳定正交轴补齐。有冲突的顶点选取面积和 UV 条件更好的相邻三角形。缺少可靠符号依据时取 +1，统计见 `tangents`。
+- **植被与散布**。按快照中的区域、地形、分布规则和物种，用该版本的原生单元格回调重算程序化实例，另读静态树。输出为静态网格实例，包含草、灌木、树和小石块。已识别的 SpeedTree 资源单独解码半八面体法线与次表面强度，透光叶片使用 UE 双面植被材质。未读取渲染器逐帧剔除、风动、踩踏、破坏和全部静态占位交互。检查种类计数时留意 `missing_species` 和 `saturated_cells`。
+- **模型材质**。保留能识别的 PBR 贴图、透明裁剪和部分固定自发光。部分 LUT、围栏、墙面等为近似。岩石根据任务投影器选择星球材质参数和三层纹理数组，在模型局部空间重建三平面投影、遮罩混合、法线、粗糙度和遮蔽。远山另混合地表和细节。已识别的殖民建筑饰面和平台按各自的材质表、表面数据和世界坐标投影。部分着色器变体、污渍和分级处理尚有差异。报告中的 `unresolved_rocks`、`short_rock_arrays` 或 `rock_array_fallbacks` 会标出缺失或回退。
+- **贴花**。转换子目录的 `decals.json` 列出按世界 XY、旋转和缩放在子关卡及嵌套预制件中匹配的材质覆盖项。使用实时 Z 坐标，保留原始投影盒在辅助物件中。能解析且有可见覆盖的底色、透明度另建为 `Decals` 文件夹中的 UE 投影贴花。原始模型局部 Y 是深度方向，局部 X、−Z 映射到贴图 U、V。查看 `decals.projected_in_ue` 核对数量。未核对运行时材质替换、角度及深度淡化、视差、表面反射和法线。
+- **建筑色表**。已支持殖民地饰面、道具及部分建筑主体的两层表面数据和八行参数。主体的 32 列调色板保留在地图中。无法核实实例选列时，预览在每行内取线性平均色，数量见 `averaged_palette_slots`。部分二次 UV 贴花、污渍及天气变化仍缺失。
+- **水域**。有局部水面高度图时按原始取样生成分区网格，保留无水区域。缺图时仅在水位与海岸范围有依据的情况下用独立的沿海水面预览。查看 `water.method` 区分 `captured_height_grid` 和 `flat_coastal_preview`。游戏深浅水色与透明度近似换算为 UE 吸收和散射参数，波纹为静态贴图。
+- **环境与镜头**。用现场主光与太阳几何交叉验证方向。证据足够时导入相对光色、太阳视直径、大气散射和动态雾层参数。绝对照度、雾的最终混合、云层、动态天气、湿润、粒子和后期仍未完整复现。Captured view 使用最近渲染姿态。唯一主相机只差不足 5 毫米和 0.1° 时，可借用其垂直视野，报告标记为 `nearby_single_camera`。地图用后备缓冲宽高比，离屏预览用实际编辑器视口宽高比。两者都未确认与游戏最终屏幕裁切完全相同。
+
+## 构建与维护
+
+本机已经安装。重新构建前退出游戏并关闭此 UE 工程。需要本机 Visual Studio C++ x64 构建工具、UE 5.6、Python 3.10 或更新版本、NumPy、Pillow，以及 Filediver v0.7.74。路径在 `Install.ps1` 中提供本机默认值，也可通过 `-HellForge`、`-Filediver`、`-Engine`、`-Python` 指定。安装只部署本工具自己的模组目录，并写出本机 `settings.json`。不要在游戏运行时修改模组目录。
+
+```powershell
+python -m pip install -r requirements.txt
+.\Install.ps1
+python -m unittest discover -s tests -v
+python smoke.py
+python -B tests/ground_arrays.py
+.\Preview.ps1 -Capture .cache/ground-arrays -Test -CapturedView
+```
+
+最后两条命令为本机 20 层地表回归测试，依赖留存的转换输入。原生采集代码在 `mod/`，外部监听在 `watch.py`，资源转换、场景生成和核查由 `export_scene.py` 等脚本处理。UE 导入器在 `UE/Source/SceneDumper/ImportSceneCommandlet.cpp`。游戏版本不匹配时模组会拒绝初始化。仅用于本机提供的离线资源。
+
+岩石配置表 `rock_params.json` 和 `rock_overrides.json` 已随项目提供。开发者可在本机用 `python -B tools/generate_rock_tables.py --check` 重新核对。该开发工具另需本机相邻分析目录，日常导出无需重新生成表。
+
+要停用时，退出离线游戏，在 HellForge 的模组界面关闭 HD2 Scene Dumper。若有独立监听器，执行 `./StartOffline.ps1 -Stop`。已有快照和地图不会被删除。

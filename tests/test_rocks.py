@@ -1,0 +1,41 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image
+from rock_materials import binding, slices
+
+
+CATALOGUE = json.loads((Path(__file__).resolve().parents[1] / "rock_overrides.json").read_text(encoding="utf-8"))
+
+
+class RockTest(unittest.TestCase):
+    def test_specific_over_generic(self):
+        def layer(s):
+            return dict(verified=True, projector=s+"_projector")
+        layers = {1:layer("moor_planet_generic"), 9:layer("moor_arid_planet_specific")}
+        self.assertEqual(binding(layers,CATALOGUE["planets"])[1]["albedo"],"0xa2953370f5260ead")
+        layers[9] = layer("moor_planet_specific")
+        self.assertEqual(binding(layers,CATALOGUE["planets"])[1]["albedo"],"0x1af0775d5f1cf081")
+
+    def test_no_basis_for_guess(self):
+        self.assertEqual(binding({},CATALOGUE["planets"]), (None,None))
+        layer = dict(verified=True,projector="deciduous_planet_specific_projector")
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(binding({9:layer},CATALOGUE["planets"]), (None,None))
+
+    def test_split_does_not_mix_texture_layers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            path = directory / "atlas.png"
+            pixels = np.arange(48, dtype="u1").reshape(6,2,4)
+            Image.fromarray(pixels).save(path)
+            cuts = slices(path,directory)
+            self.assertEqual(len(cuts),3)
+            for i, file in enumerate(cuts):
+                with Image.open(file) as layer:
+                    np.testing.assert_array_equal(np.asarray(layer),pixels[2*i:2*i+2])
+            with self.assertRaises(ValueError):
+                slices(cuts[0],directory)

@@ -1,0 +1,69 @@
+import math
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import water_preview as wp
+
+
+class WaterPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tints = dict(water_shallow_tint=[.5, .35, .08, 1.],
+                          water_deep_tint=[.1, .02, .003, 1.], water_opacity=.65)
+
+    def test_shallow_tint_is_the_target_at_reference_depth(self):
+        optical = wp.optical_preview(self.tints)
+        self.assertEqual(optical["reference_depth_cm"], 100.)
+        scatter = np.array(optical["scatter"])
+        absorb = np.array(optical["absorb"])
+        self.assertTrue(np.all(scatter > 0) and np.all(absorb > 0))
+        np.testing.assert_allclose(np.exp(-(scatter + absorb)*100.), self.tints["water_shallow_tint"][:3])
+
+    def test_local_water_changes_only_verified_material_binding(self):
+        base = "SM_unit_706528f935cde9e3"
+        mat = dict(name="water_mat 0xce2befb49cf24c0a", source="constant", key="white")
+        item = dict(key=base, parts=["Circle"], materials=[mat], instances="original.transforms")
+        evidence = dict(assets=[base], unit_ids=[7, 9])
+        job = dict(assets=[item], unit_components={base: evidence})
+        report = dict(water={}, approximated_materials=[[base, mat["name"], "constant"]])
+        wp.bind_local_water(job, report)
+        self.assertEqual(mat["key"], "white")
+        job["water"] = dict(level_m=-4.5)
+        wp.bind_local_water(job, report)
+        self.assertEqual(mat["key"], "white")
+        evidence["display_parts"] = ["0xcb22a1ad"]
+        wp.bind_local_water(job, report)
+        self.assertEqual(mat["key"], "M_WaterPreview")
+        self.assertEqual(report["water"]["local_ponds"]["units"], [7, 9])
+        self.assertEqual(report["approximated_materials"][0][2], "local_water")
+        self.assertEqual(item["instances"], "original.transforms")
+
+    def test_skip_impossible_input_and_bound_hdr(self):
+        for invalid in [dict(water_opacity=math.nan), dict(water_shallow_tint=[1.]),
+                        dict(water_deep_tint=[.2, -1., .2]), dict(water_deep_tint=[math.inf]*3)]:
+            self.assertEqual(wp.optical_preview(self.tints | invalid), {})
+        optical = wp.optical_preview(dict(water_deep_tint=[0., 1., 10.],
+                                          water_shallow_tint=[1., 10., 0.], water_opacity=0.))
+        for v in optical["absorb"] + optical["scatter"]:
+            self.assertTrue(math.isfinite(v) and v >= 0.)
+
+    @patch("water_preview.wave_texture", return_value=None)
+    @patch("water_preview.resolve_water_material")
+    @patch("water_preview.resolve_water")
+    def test_only_use_single_live_layer_at_the_correct_level(self, resolve, asset, waves):
+        asset.return_value = dict(self.tints, entity="planet", water_opacity=1.)
+        for level, enabled, copies, expected in [(-4.5, True, 1, 537), (-4.5, True, 2, "planet"),
+                                                 (-4.5, False, 1, "planet"), (-3., True, 1, "planet")]:
+            with self.subTest(level=level, enabled=enabled, copies=copies):
+                resolve.return_value = dict(enabled=True, level_m=-4.5, vista_m=None, preview_recommended=True)
+                live = dict(entity=537, values=dict(self.tints, water_z_height=level, water_enabled=enabled))
+                report = dict(environment=dict(components=dict(water_surface=[live]*copies)))
+                job = {}
+                wp.prepare_water({}, None, {}, None, job, report)
+                water = report["water"]
+                self.assertEqual(water["surface_parameters"]["entity"], expected)
+                self.assertFalse(water["optics_verified"])
+                self.assertEqual(water["preview_coefficients"], job["water"]["coefficients"])
+                if expected == 537:
+                    self.assertTrue(water["asset_tints_match"])
