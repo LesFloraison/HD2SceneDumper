@@ -1,0 +1,301 @@
+"""Standalone HD2 build 25480438 DataLibrary tables. See docs/standalone_config.md."""
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
+import re
+import struct
+
+
+def dl_hash(name):
+    """DataLibrary type names use a different hash from Stingray assets."""
+    value = 5381
+    for byte in name.encode("utf-8"):
+        value = (value * 33 + byte) & 0xffffffff
+    return (value - 5381) & 0xffffffff
+
+
+_NAMES = {dl_hash(name): name for name in (
+    "LevelGenerationSettings", "LevelGenerationPlanetData", "LevelGenerationRegion",
+    "GenerationRegionGroup", "GenerationRegionSettings", "GenerationRegionVariantSettings",
+    "GenerationRegionVariantList", "SubRegionSettings", "SubRegionSettingsOverride",
+    "LevelGenerationLocation", "LevelGenerationLocationGroup", "LocationStampInfo",
+    "LevelGenerationSatelliteGroup", "LevelGenerationSatellite", "StampGroup",
+    "StampInfo", "Stamp", "StampCircle", "StampRectangle", "StampEntry", "StampSpline",
+    "StampExtension", "StampProxy", "StampHashMap", "StampHashEntry",
+    "RouteSettings", "ScenarioSettings", "PlanetRegionSettings",
+    "ZoneSettings", "TerritoryCell", "TerritoryEdge", "SavedPlanetTerritoryGraph",
+    "SolarSystemObjectTypes", "SolarSystemSettings", "EnvironmentSettings",
+    "PackageLayerTagIndirection", "PlanetOverrideSettings", "SkySettings", "WeatherSettings",
+)}
+_NULL = 0xffffffffffffffff
+_HEADER = struct.Struct("<4s5I")
+
+
+@dataclass(frozen=True)
+class DLRecord:
+    """A bounded view within one LDLD body. Every offset argument is in bytes."""
+    data: bytes = field(repr=False)
+    type_id: int
+    offset: int
+    size: int
+    key: int | None = None
+
+    def __post_init__(self):
+        if self.offset < 0 or self.size < 0 or self.offset + self.size > len(self.data):
+            raise ValueError("Record outside its DataLibrary body")
+
+    @property
+    def type_name(self):
+        return _NAMES.get(self.type_id, f"0x{self.type_id:08x}")
+
+    def _at(self, off, size):
+        if off < 0 or size < 0 or off + size > self.size:
+            raise ValueError(f"Read outside {self.type_name} at {off:#x}")
+        return self.offset + off
+
+    def u8(self, off):
+        return self.data[self._at(off, 1)]
+
+    def u16(self, off):
+        return struct.unpack_from("<H", self.data, self._at(off, 2))[0]
+
+    def u32(self, off):
+        return struct.unpack_from("<I", self.data, self._at(off, 4))[0]
+
+    def u64(self, off):
+        return struct.unpack_from("<Q", self.data, self._at(off, 8))[0]
+
+    def f32(self, off):
+        return struct.unpack_from("<f", self.data, self._at(off, 4))[0]
+
+    def text(self, off):
+        """Resolve a UTF-8 string stored as a body-relative u64 offset."""
+        start = self.u64(off)
+        if start == _NULL:
+            return None
+        end = self.data.find(b"\0", start)
+        if end < 0:
+            raise ValueError("Invalid string pointer or missing terminator")
+        return self.data[start:end].decode("utf-8")
+
+    def inline(self, off, size, type_id=0):
+        return DLRecord(self.data, type_id, self._at(off, size), size)
+
+    def pointer(self, off, size, type_id=0):
+        start = self.u64(off)
+        if start == _NULL:
+            return None
+        return DLRecord(self.data, type_id, start, size)
+
+    def array(self, off, stride, type_id=0):
+        """Array offsets always refer to the root body, even in a nested record."""
+        self._at(off, 16)
+        start, count = self.u64(off), self.u32(off + 8)
+        if stride <= 0:
+            raise ValueError("Expected a positive array stride")
+        if not count:
+            return ()
+        if start + stride * count > len(self.data):
+            raise ValueError(f"Array outside {self.type_name} body")
+        return tuple(DLRecord(self.data, type_id, start + i * stride, stride) for i in range(count))
+
+
+def read_records(path):
+    """Read an unrelocated generated_*.dl_bin with 64-bit offsets."""
+    path = Path(path)
+    data = path.read_bytes()
+    start = {"generated_stamp_settings.dl_bin": 0, "generated_zone_data.dl_bin": 8}.get(path.name, 4)
+    if data[start:start+4] != b"LDLD":
+        raise ValueError(f"{path.name} needs an unpacked LDLD file, see docs/standalone_config.md")
+    pos = 4 if start == 8 else 0
+    result = []
+    for _ in range(2 if path.name == "generated_region_settings.dl_bin" else 1):
+        count = 1
+        if start:
+            if pos + 4 > len(data):
+                raise ValueError(f"Missing record count in {path.name}")
+            count = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+        for _ in range(count):
+            if pos + _HEADER.size > len(data):
+                raise ValueError(f"Truncated record header in {path.name}")
+            magic, version, type_id, size, wide, reserved = _HEADER.unpack_from(data, pos)
+            if magic != b"LDLD" or version != 1 or wide != 1 or reserved or not size:
+                raise ValueError(f"Unsupported record header at {pos:#x} in {path.name}")
+            pos += _HEADER.size
+            result.append(DLRecord(data[pos:pos+size], type_id, 0, size))
+            pos += size
+    if path.name in ("generated_planet_data.dl_bin", "generated_planet_region_settings.dl_bin",
+                     "generated_route_settings.dl_bin"):
+        if len(data) - pos != 8 * len(result):
+            raise ValueError(f"Expected one trailing key per record in {path.name}")
+        keys = struct.iter_unpack("<Q", data[pos:])
+        return tuple(DLRecord(row.data, row.type_id, 0, row.size, key)
+                     for row, (key,) in zip(result, keys))
+    if start == 8:
+        if struct.unpack_from("<I", data)[0] != 3:
+            raise ValueError("Unsupported zone data version")
+        # Two trailing arrays. The second contains four bytes per item.
+        for width in (1, 4):
+            if pos + 4 > len(data):
+                raise ValueError("Truncated zone data")
+            pos += 4 + width * struct.unpack_from("<I", data, pos)[0]
+    if pos != len(data):
+        raise ValueError(f"Trailing data in {path.name}")
+    return tuple(result)
+
+
+def _f32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _choose(seed, weights):
+    # +1758E5F and +175920B. Use the whole u64 modulo the weight sum.
+    units = [int(_f32(weight * 1000)) for weight in weights]
+    if not sum(units) or min(units) < 0:
+        raise ValueError("No eligible region or map mode")
+    draw = ((seed * 0x5851f42d4c957f2d + 0x14057b7ef767814f) & 0xffffffffffffffff) % sum(units)
+    for index, weight in enumerate(units):
+        draw -= weight
+        if weight and draw <= 0:
+            return index
+    raise ValueError("Invalid region weights")
+
+
+# Mission table +0x368. Preserve the per-mission allowed region flags.
+_FLAGS = {k: flags for flags, keys in (
+    ((1,), (0x6E079048, 0xDDD086E1, 0xE7A328AC, 0xB1423C35, 0x66973339, 0x485A673C,
+            0xC4E5F4E1, 0x11A97E22, 0x81B2E179, 0x18C5639C, 0x937B735F)),
+    ((1, 2), (0xA41D64AC, 0x2EB0A566, 0x867A4377, 0x8EC2C315, 0x23CDB47A, 0x11670381, 0x6E7FDB62)),
+    ((1, 2, 4), (0x8E5F365D, 0xB616AB38)),
+    ((1, 4), (0x0CA9FFC6,)),
+    ((2,), (0x33C4A88B,)),
+) for k in keys}
+
+
+def _modes(region):
+    """Region loader +FBC800. Build the map mode views after legacy overrides."""
+    entries = [region.inline(0x93c + i * 0x11c, 0x11c) for i in range(8)]
+    if (region.u8(0x121c) or region.u8(0x121d) != 1 or region.f32(0x1224) != 1.
+            or not any(item.f32(4) for item in entries)):
+        data = bytearray(region.data)
+        at = entries[0].offset
+        struct.pack_into("<f", data, at + 4, 1.)
+        struct.pack_into("<BB", data, at + 0x1c, region.u8(0x121d), region.u8(0x121c))
+        data[at+0xf0:at+0x108] = data[region.offset+0x1224:region.offset+0x123c]
+        return [DLRecord(bytes(data), 0, at, entries[0].size)]
+    return [item for item in entries if item.f32(4) > 0]
+
+
+class GenerationConfig:
+    """Read source resources lazily. No gameplay state or scene data is needed."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self._tables = {}
+
+    def records(self, table):
+        if not re.fullmatch("[a-z0-9_]+", table):
+            raise ValueError("Expected table name without generated_ prefix or .dl_bin suffix")
+        if table not in self._tables:
+            self._tables[table] = read_records(self.directory / f"generated_{table}.dl_bin")
+        return self._tables[table]
+
+    @cached_property
+    def stamps(self):
+        """u64 asset ID -> Stamp. Empty hash buckets have key 0."""
+        root, = self.records("stamp_settings")
+        return {r.u64(0): r.inline(8, 0x68, dl_hash("Stamp"))
+                for r in root.array(0, 0x70) if r.u64(0)}
+
+    @cached_property
+    def locations(self):
+        """u32 location-category ID -> LevelGenerationLocation."""
+        return {r.u32(0): r for r in self.records("location_groups")}
+
+    @cached_property
+    def planets(self):
+        return {r.key >> 32: r for r in self.records("planet_data")}
+
+    def planet(self, settings):
+        try:
+            return self.planets[settings]
+        except KeyError as exc:
+            raise ValueError("Unknown planet settings ID") from exc
+
+    def territory(self, settings, index):
+        """Use the backend territoryIndex to locate the original planet cell."""
+        layout = self.planet(settings).u32(0x18)
+        for row in self.records("planet_territory_graphs"):
+            if row.u32(0) == layout:
+                cells = row.array(8, 0x88, dl_hash("TerritoryCell"))
+                if type(index) is int and 0 <= index < len(cells):
+                    return cells[index]
+                break
+        raise ValueError("Unknown territory or layout")
+
+    def variants(self, settings, branch=0):
+        """Resolve a planet to its ordered (variant, region settings) pairs."""
+        if branch not in (0, 1):
+            raise ValueError("Expected lowland or highland")
+        parent = self.planet(settings).inline(0x60 + branch * 0x28, 0x28)
+        records = self.records("region_settings")
+        groups = [r for r in records if r.type_name == "GenerationRegionGroup"]
+        lists = [item for group in groups for item in group.array(0x30, 0x30)]
+        index = parent.u32(0xc)
+        if not 1 <= index <= len(lists) or lists[index-1].u32(8) != parent.u32(8):
+            raise ValueError("Unknown region list")
+        result = []
+        for variant in lists[index-1].array(0x20, 0x38, dl_hash("GenerationRegionVariantSettings")):
+            index = variant.u32(0xc)
+            if not 1 <= index <= len(records) or records[index-1].type_name != "GenerationRegionSettings":
+                raise ValueError("Invalid region reference")
+            result.append((variant, records[index-1]))
+        return tuple(result)
+
+    def selection(self, fields):
+        """Choose the original region and mode once, before any placement retries."""
+        flags = _FLAGS.get(fields["mission_id"])
+        if not flags:
+            raise ValueError("Unknown mission region flags")
+        seed = fields["mission_seed"]
+        variants = self.variants(fields["planet_settings"], fields["flag_c5"])
+        eligible = [(v, r) for v, r in variants if any(m.u8(0x1c) in flags for m in _modes(r))]
+        variant, region = eligible[_choose(seed, [v.f32(0x10) for v, r in eligible])]
+        modes = [m for m in _modes(region) if m.u8(0x1c) in flags and
+                 (not m.u32(8) or m.u32(8) in fields["effect_ids"])]
+        mode = modes[_choose(seed, [m.f32(4) for m in modes])]
+        return variant, region, mode
+
+    def region(self, fields):
+        return self.selection(fields)[1]
+
+    def mode_settings(self, fields):
+        return self.selection(fields)[2]
+
+    def parameters(self, fields, *, restarts=0):
+        """InitLevel and SetupMissionDistance. No live scenario or campaign overrides."""
+        config, = self.records("generation_settings")
+        variant, region, mode = self.selection(fields)
+        # game.dll+2150008 contains nine identical world widths.
+        world = 2048.
+        map_type = mode.u8(0x1d)
+        difficulty = fields["difficulty"]
+        kind = fields["mission_kind"]
+        if map_type not in (0, 1) or not 1 <= difficulty <= 10 or kind not in (1, 2, 6):
+            raise ValueError("Unsupported mission size settings")
+        if kind == 2:
+            mission = _f32(config.f32(0x44) / (world * .5))
+        else:
+            # Difficulty row +F0, type-indexed. Blitz loosens its cap after retries.
+            limits = ((.575, .7, .82), (.7, .8, .9))[map_type]
+            scale = _f32(limits[difficulty-1]) if difficulty <= 3 else 1.
+            if kind == 6:
+                retry = min(1., _f32(_f32(.1) * restarts))
+                base = (.75, .875)[map_type]
+                scale = _f32(scale * _f32(_f32(_f32(1 - retry) * base) + retry))
+            mission = _f32(scale * _f32(.38))
+        return dict(world=world, spacing=config.f32(0), route_spacing=config.f32(4),
+                    fraction=config.f32(0xc), mission_fraction=mission, margin=config.f32(0x48),
+                    map_type=map_type, region_flag=mode.u8(0x1c), region_id=variant.u32(0xc),
+                    region_name=variant.text(0))
