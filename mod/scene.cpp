@@ -336,6 +336,9 @@ static void capture(HfMod *mod, uint32_t state, bool test) {
                     "Mission scene saved");
 }
 
+#if defined(HD2_GENERATE)
+#include "generation.h"
+#else
 static void tick(HfMod *mod, float, void *) {
     const auto api = HF_API(mod);
     try {
@@ -373,6 +376,7 @@ static void tick(HfMod *mod, float, void *) {
         api->set_status(mod, "Scene capture failed, check mod log");
     }
 }
+#endif
 } // namespace hd2snap
 
 HF_MOD_EXPORT int hellforge_mod_init(const HfApi *api, HfMod *mod) {
@@ -399,6 +403,10 @@ HF_MOD_EXPORT int hellforge_mod_init(const HfApi *api, HfMod *mod) {
     if (!api->subscribe || hf_on_player_spawn(mod, [](HfMod *, const HfPlayerEvent *e, void *) {
         if (e->local) hd2snap::context.landed = true;
     }, nullptr, 0) != 0) api->log(mod, "Local landing event unavailable");
+#if defined(HD2_GENERATE)
+    api->set_status(mod, "Waiting for an offline generation request");
+#else
     api->set_status(mod, "F9 during an offline mission to save the scene");
+#endif
     return 0;
 }

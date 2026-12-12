@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$HellForge = 'D:\CDXrepo\HellForge',
-    [switch]$Test
+    [switch]$Test,
+    [switch]$Generation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,13 @@ Push-Location $obj
 try {
     $flags = '/nologo /std:c++17 /EHsc /utf-8 /W4 /O2 /MT /I"' + $sdk + '"'
     $setup = 'call "' + $devcmd + '" -no_logo -arch=amd64 -host_arch=amd64 && cl.exe ' + $flags
+    if ($Generation) {
+        # Separate entry point and DLL. Never install this as the regular F9 mod.
+        & $env:ComSpec /d /c "$setup /DHD2_GENERATE /LD `"$PSScriptRoot\scene.cpp`" /Fo:generate.obj /Fe:generate.dll /link user32.lib"
+        if ($LASTEXITCODE -ne 0) { throw 'Scene generator compilation failed.' }
+        Copy-Item -LiteralPath 'generate.dll' -Destination $stage -Force
+        if (!$Test) { return }
+    }
     & $env:ComSpec /d /c "$setup /LD `"$PSScriptRoot\scene.cpp`" /Fe:hd2_scene_dumper.dll /link user32.lib"
     if ($LASTEXITCODE -ne 0) { throw 'HD2 Scene Dumper compilation failed.' }
     if ($Test) {
