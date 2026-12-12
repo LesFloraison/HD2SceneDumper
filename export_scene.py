@@ -184,7 +184,8 @@ def ground(scene, source, folder, cfg, report):
             materials = {int(k): v for k, v in read(source / "terrain_materials.json").items()}
         else:
             from terrain_materials import resolve_terrain
-            materials = resolve_terrain(scene, data, cfg["game"], cfg["filediver"], ROOT/".cache"/"terrain")
+            materials = resolve_terrain(scene, data, cfg["game"], cfg["filediver"], ROOT/".cache"/"terrain",
+                                        source=source)
     except Exception as exc:
         logging.exception("Terrain texture resolution failed")
         report["terrain_resolution_error"] = str(exc)
@@ -324,11 +325,29 @@ def prepare(scene, source, folder, cfg, report, level):
     trees = {f"0x{i:016x}" for i in np.unique(scatter["hash"])}
     resolved = resolve_assets(set(units), trees, cfg["game"], cfg["filediver"], ROOT/".cache"/"models")
     report["colony_ao_ready"] = prepare_colony(ROOT, cfg, folder, resolved)
+    from illuminate_materials import prepare_illuminate
+    report["illuminate_ao_ready"] = prepare_illuminate(ROOT, cfg, folder, resolved)
     report.update(colony_instances=0, vista_instances=0, speedtree_srasm_instances=0,
-                  foliage_ss_instances=0, platform_instances=0)
+                  foliage_ss_instances=0, platform_instances=0, illuminate_instances=0)
     helpers = classify(cfg["game"], cfg["filediver"], ROOT/".cache"/"models") if units else {}
     from rock_materials import resolve_rocks
     rocks = resolve_rocks(ROOT, cfg, folder, report)
+    from arctic_weather import resolve_weathering, daylight_preview
+    weather = resolve_weathering(source, cfg, ROOT/".cache"/"terrain", report)
+    if weather and rocks:
+        rocks["weather"] = weather
+        colors = daylight_preview(components, result)
+        if colors:
+            result["sky_colors"] = report["lighting"]["sky_colors_preview"] = colors
+            result["fog"]["color"] = colors["fog_color"]
+    from speedtree_materials import prepare_snow_scatter, bind_snow_scatter
+    snow = prepare_snow_scatter(source, cfg, ROOT/".cache"/"terrain", report)
+    if snow and rocks and report.get("rock_binding", {}).get("planet") == "arctic":
+        from snow_zone import prepare_snow_zone
+        zone = prepare_snow_zone(source, folder, cfg, report)
+        rocks["snow"] = dict(**snow, zone=zone)
+        if zone and "arctic_weathering" in report:
+            report["arctic_weathering"]["rock_zone_snow_weight"] = "inferred"
     report.update(rock_overridden_instances=0, rock_parameter_instances=0, unresolved_rocks=[])
     bindings = {}
     if nodes is not None:
@@ -388,6 +407,8 @@ def prepare(scene, source, folder, cfg, report, level):
                 for asset, members, poses in batches:
                     transforms = positions(poses) if kind == "unit" else foliage(matches)
                     item = convert_model(path, kind, asset, folder, rocks, model=model, part_names=members)
+                    if kind == "speedtree" and snow:
+                        bind_snow_scatter(item, snow, count, report)
                     masked = mask_zero.get(item["parts"][0])
                     if masked and evidence:
                         item["masked_rows"] = sorted(masked)
@@ -416,6 +437,7 @@ def prepare(scene, source, folder, cfg, report, level):
                     report["unresolved_rocks"].append(dict(hash=resource, instances=count))
                 for shader, field in (("colony_trim", "colony_instances"), ("vista", "vista_instances"),
                                       ("platform_pattern", "platform_instances"),
+                                      ("illuminate_array", "illuminate_instances"),
                                       ("speedtree_srasm", "speedtree_srasm_instances")):
                     if any(m["source"] == shader for m in item["materials"]):
                         report[field] += count
@@ -476,7 +498,8 @@ def prepare(scene, source, folder, cfg, report, level):
             logging.exception("Unable to reconstruct water surface")
             report["water_error"] = str(exc)
     report["material_sources"] = dict(Counter(m["source"] for m in visible))
-    report["materials_with_constant_color"] = sum("albedo" not in m and "platform" not in m
+    report["weathered_slots"] = sum("cover" in m.get("rock", m.get("platform", {})) for m in visible)
+    report["materials_with_constant_color"] = sum(not {"albedo", "platform", "illuminate", "snow_scatter"}.intersection(m)
                                                  and m["source"] not in ("constant", "local_water") for m in visible)
     return result
 

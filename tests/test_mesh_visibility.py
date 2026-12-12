@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from mesh_visibility import POND, POD, visibility_rows, extra_display_parts
+from mesh_visibility import POND, RECT_POND, POD, visibility_rows, extra_display_parts
 from mod.read_nodes import MESH, NODE
 
 
@@ -81,6 +81,15 @@ class SurfaceHelperTest(unittest.TestCase):
                      ["0x63f5aacd", "0x88d9d34d"], ["main", "content/fac_helldivers/hellpod/hellpod/hellpod_cutter"])
         self.assertEqual(self.hidden(), {"g_black_hole"})
         self.rows["visibility_raw"] = 0
+        self.assertFalse(self.hidden())
+
+    def test_rectangular_pond_requires_the_two_matching_triangles(self):
+        self.fixture(RECT_POND, [(0xc48cc50a, 2), (0xbc734954, 3)], ["0xc48cc50a", "Plane"],
+                     ["0x18ec8ec3", "0x772fdbbf"], ["0x39cf7cb7bc93335a", "0xce2befb49cf24c0a"])
+        self.assertFalse(self.hidden())
+        self.arrays[2] = np.array([0, 1, 2, 0, 2, 3])
+        self.assertEqual(self.hidden(), {"0xc48cc50a"})
+        self.rows["visibility_raw"][1] = 0
         self.assertFalse(self.hidden())
 
 

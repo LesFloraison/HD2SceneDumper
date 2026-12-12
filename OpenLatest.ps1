@@ -64,6 +64,8 @@ if ($report.node_capture) {
 }
 if ($report.water.method -eq 'flat_coastal_preview') {
     Write-Host "Water uses a coastal preview plane. Local water heights are unavailable."
+} elseif ($report.water.method -eq 'boundary_connected_preview') {
+    Write-Host "Coastal water at $($report.water.level_m) m is inferred from terrain connected to the map edge."
 } elseif ($report.water.method -eq 'regional_base_preview') {
     Write-Host "Water uses the regional level of $($report.water.level_m) m. Local water heights are unavailable."
 } elseif ($report.water.method -eq 'pond_only_preview') {

@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from water_mesh import build_water_mesh
+from water_mesh import build_water_mesh, boundary_mask, build_boundary_mesh
 
 
 class WaterMeshTest(unittest.TestCase):
@@ -57,6 +57,35 @@ class WaterMeshTest(unittest.TestCase):
                                                   [102400, 102400], [102400, -102400]])
         np.testing.assert_array_equal(quad[:, 6:], [[0, 0], [0, 1], [1, 1], [1, 0]])
         np.testing.assert_allclose(quad[:, 2], (33000/65535.-.5)*100000.)
+
+    def test_outer_water_excludes_isolated_pools_and_keeps_exact_level(self):
+        wet = np.ones((9, 9), dtype=bool)
+        wet[1:-1, 1:-1] = False
+        wet[1:4, 2] = True
+        wet[4, 3] = True  # Only diagonally adjacent to the exterior.
+        wet[5, 5] = True
+        exterior = boundary_mask(wet)
+        self.assertEqual(int(exterior.sum()), 35)
+        self.assertFalse(exterior[4, 3])
+        self.assertFalse(exterior[5, 5])
+        mesh = build_boundary_mesh(exterior, self.folder, -1, 20000)
+        self.assertTrue(mesh["inferred_boundary"])
+        vertices = self.read(mesh)
+        self.assertTrue(np.all(vertices[:, :, 2] == -100))
+        self.assertEqual(mesh["vista_rectangles"], 4)
+        occupied = np.zeros((8, 8), dtype=int)
+        for quad in vertices[:-4]:
+            xy = (quad[:, :2]/204800.+.5)*8
+            x0, y0 = xy.min(0).astype(int)
+            x1, y1 = xy.max(0).astype(int)
+            occupied[y0:y1, x0:x1] += 1
+        expected = np.ones_like(occupied)
+        expected[1:-1, 1:-1] = 0
+        expected[1:4, 1:3] = 1
+        np.testing.assert_array_equal(occupied, expected)
+        wet[0, 3] = False
+        with self.assertRaises(ValueError):
+            boundary_mask(wet)
 
     def test_local_heights_holes_and_boundary_only_samples(self):
         # The last row/column have no interior area. Distinct levels differing

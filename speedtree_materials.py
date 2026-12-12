@@ -11,15 +11,64 @@ _SCATTER = {  # PS 0xd622685d
     "0x538664a93823ec62", "0x777989c6378ab295",  # dry branches, ground clovers
     "0xf5332944fc830c00", "0x45efda5a903e6e8e",  # red grass, primordial coral
     "0x5d9cea2ac2211853",  # bug cluster
+    "0xe5f466a93294a7af", "0x64ff7b1551df0566", "0x046e7e3888621796",  # snowy berry, pine and bark
+    "0xc102e8e1a4e4e0e2", "0x9b46d04b61985737",  # snowy branches and frozen flowers
 }
 _BUSH = {
     # PS 0xcd8099aa
     "0x1fa306b6eec6f68f", "0x1717af61077dedfd",  # heather and pine atlases
     "0xe2fe87c6bae113a1", "0x6163ebc13383a1fa",  # spore cluster, bug goo
+    "0x179805dda1288663", "0x3551065a732c93f5", "0x03de26d406621a87",  # colony plastic bush and bark
     # PS 0xa6fcf827
     "0x6a455be89d1f98b4", "0x2875c594059a0cec",  # heather and pine bark
 }
-_PEBBLE = {"0xa475eab91492a3eb", "0x2175d89f335fad99", "0x78ad54fd30d7f4ae"}  # PS 0x0802c350
+_PEBBLE = {  # PS 0x0802c350
+    "0xa475eab91492a3eb", "0x2175d89f335fad99", "0x78ad54fd30d7f4ae", "0x550d6bd70fd1c9f8",
+}
+_SNOW = "0x073c15ebb30e0ebc"  # PS 0x8ac281ea, no atlas or SRASM
+
+
+def prepare_snow_scatter(source, cfg, cache, report):
+    from snow_resources import resolve_snow
+
+    report["snow_scatter_instances"] = 0
+    snow = resolve_snow(source, cfg["game"], cfg["filediver"], cache)
+    if snow:
+        report["snow_resources"] = {k: snow[k] for k in
+                                    ("control_entity", "resource_entity", "texture", "shader")}
+    return snow
+
+
+def _snow_params(extra):
+    fields = ("snow_index", "snow_tiling", "snow_normal_intensity")
+    for key in fields:
+        v = extra.get(key)
+        if not isinstance(v, list) or len(v) != 1 or type(v[0]) not in (int, float):
+            return None
+    layer, tiling, intensity = (extra[k][0] for k in fields)
+    if layer not in range(4) or not 0 < tiling < 256 or not 0 <= intensity <= 1:
+        return None
+    return dict(layer=int(layer), tiling=tiling, intensity=intensity)
+
+
+def bind_snow_scatter(item, snow, count, report):
+    """Bind only the snow-set material, using its own shader parameters."""
+    import hashlib
+    import json
+
+    bound = False
+    for rec in item["materials"]:
+        if not snow or "snow_params" not in rec or rec.get("source") != "constant":
+            continue
+        params = rec.pop("snow_params")
+        rec.update(source="snow_scatter", approximate=True,
+                   snow_scatter=dict(**params, **snow["shader"], glints=snow["glints"],
+                                     pnrb=snow["pnrb"][params["layer"]]))
+        rec.pop("key", None)
+        rec["key"] = "M_" + hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()[:24]
+        bound = True
+    if bound:
+        report["snow_scatter_instances"] += count
 
 
 def _orm(pixels, strength):
@@ -55,10 +104,17 @@ def apply_speedtree(model, rec, extra, directory):
     from terrain_materials import _resource
 
     name = extra.get("filediver_material_name")
-    if not name or not rec.get("normal") or not rec.get("orm") or not rec.get("ao"):
+    if not name:
         return False
     material = _resource(name)
-    if material not in _SCATTER | _BUSH | _PEBBLE:
+    if material == _SNOW and rec.get("source") == "constant":
+        params = _snow_params(extra)
+        if params:
+            # The per-mission resources are resolved separately from the GLB.
+            rec["snow_params"] = params
+        return False
+    if (material not in _SCATTER | _BUSH | _PEBBLE or
+            not rec.get("normal") or not rec.get("orm") or not rec.get("ao")):
         return False
     if not all(type(extra.get(k)) is int for k in ("tex1", "tex2")):
         return False

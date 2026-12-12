@@ -99,7 +99,7 @@ def sample_scatter_float32(xy, height, meta):
 
 
 def scatter_float32(values, height, meta):
-    """Diagnostic only. Static trees can have intentional offsets and orientations."""
+    """Replay procedural samples. Static trees can have intentional offsets and orientations."""
     z_differences = up_differences = 0
     max_z = max_up = 0.
     for start in range(0, len(values), 65536):
@@ -165,6 +165,17 @@ def scatter_group(records, height, meta, procedural):
         info["species"][key] = row
     if procedural:
         info["float32_reference"] = scatter_float32(v, height, meta)
+        # A single float32 UV rounding on a steep slope can exceed 1 mm
+        # against the ideal double-precision surface. Exempt only rows for
+        # which the native callback's height AND up vector replay exactly.
+        outliers = v[np.abs(bilinear) > .001]
+        exact = 0
+        for start in range(0, len(outliers), 65536):
+            batch = outliers[start:start+65536]
+            z, up = sample_scatter_float32(batch[:, :2], height, meta)
+            exact += count((z == batch[:, 2]) & np.all(up == batch[:, 4:7], axis=1))
+        info["height_bilinear"].update(exact_float32_over_1mm=exact,
+                                       unexplained_over_1mm=len(outliers) - exact)
         # Report coverage on a common grid even when species have different cell sizes.
         info["coverage_16m"] = coverage(xy[within], 16, radius)
     return info
@@ -182,7 +193,7 @@ def scatter(source, height, meta, issues):
         for key in ("nonfinite", "outside_grid", "zero_id", "nonpositive_scale", "nonorthonormal_basis"):
             if group[key]:
                 issues.append(f"{name}.{key}")
-    if procedural["outside_radius"] or procedural["height_bilinear"].get("over_1mm", 0):
+    if procedural["outside_radius"] or procedural["height_bilinear"]["unexplained_over_1mm"]:
         issues.append("procedural bounds or height mismatch")
     declared = {}
     for row in meta.get("species", []):

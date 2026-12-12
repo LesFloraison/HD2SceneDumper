@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
 import json
 import logging
 import math
@@ -27,6 +28,18 @@ _SHADING_SCALARS = {
     0x63e8fb5f: "use_trample",
     0x7ed050fb: "subsurface_int",
     0xcba02151: "wetness_puddles",
+    0x016ba55d: "snow_index",
+    0xed8bddbe: "snow_tile",
+    0x76a3727d: "snow_tile_01",
+}
+
+# 25480438. The two snow pixel programs use different sampling coordinates.
+_SNOW_MATERIALS = {
+    9: ("0xad5816e7fe1deae3", 3),
+    12: ("0xa1783753a6a6560d", 1),
+    13: ("0x798ff6c19c7e2d4e", 2),
+    15: ("0xa1783753a6a6560d", 1),
+    16: ("0x0a2dfd0f80f9cbe4", 3),
 }
 
 
@@ -111,6 +124,8 @@ def _material(data: bytes) -> dict:
     for key, ref in zip(usages, ids):
         if key == 0x09bdff27 and ref:  # displacement_tex, B/A are grading masks
             shading["displacement"] = f"0x{ref:016x}"
+        if key in (0x213aa1e1, 0xacf10dd1) and ref:
+            shading["glints"] = f"0x{ref:016x}"
     for kind, _, key, offset, _ in struct.iter_unpack("<5I", data[start:values]):
         if kind != 0 or (key != 0x51764e98 and key not in _SHADING_SCALARS):
             continue
@@ -143,7 +158,7 @@ def _pattern(ids):
 
 
 def _catalogue(game, fd, root):
-    cache = root / "projectors-v4.json"
+    cache = root / "projectors-v5.json"
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     projectors, materials = {}, {}
@@ -176,8 +191,11 @@ def _catalogue(game, fd, root):
                 if row["material"] == _MISSING:
                     continue
                 mat = materials.get(row["material"], {})
-                # Arctic snow and ice are procedurally shaded. Their matching minimap
-                # resource can provide a baked colour, marked as an approximation.
+                if (name == "arctic_planet_specific_projector" and slot in _SNOW_MATERIALS
+                        and row["material"] == _SNOW_MATERIALS[slot][0] and mat):
+                    rows[str(slot)] = {**row, **mat, "baked": False, "snow": True}
+                    continue
+                # Use a matching minimap colour only as a marked approximation.
                 baked = "albedo" not in mat
                 if baked:
                     mini = projectors.get("minimap_" + name, {}).get(slot, {})
@@ -326,8 +344,53 @@ def _select(catalogue, scene, terrain, game):
                 allowed = matches
 
 
+def _snow_maps(pnrb, shader, root):
+    """Pack the direct diffuse term and local normals into the shared UE arrays."""
+    from PIL import Image
+
+    color, roughness = shader["snow_base_color"], shader["snow_roughness"]
+    key = hashlib.sha256(Path(pnrb).read_bytes() + json.dumps([color, roughness]).encode()).hexdigest()[:32]
+    albedo, nar = [root / f"snow-v1-{key}-{name}.png" for name in ("albedo", "nar")]
+    if not (albedo.is_file() and nar.is_file()):
+        def srgb(c):
+            return round(255 * (12.92*c if c <= .0031308 else 1.055*c**(1/2.4)-.055))
+
+        with Image.open(pnrb) as img, TemporaryDirectory(dir=root) as tmp:
+            x, y, brightness, mask = img.split()
+            # PS +18512/+18664: saturate(snow_base_color * pnrb.b + glint).
+            # Preserve pnrb.a for the two rotated samples' crossfade, not AO.
+            rgb = [brightness.point([srgb(c*i/255) for i in range(256)]) for c in color]
+            diffuse = Image.merge("RGBA", (*rgb, mask))
+            ao = Image.new("L", img.size, 255)
+            rough = Image.new("L", img.size, round(255*min(1, max(.2, roughness))))
+            normal = Image.merge("RGBA", (x, y, ao, rough))
+            for image, target in ((diffuse, albedo), (normal, nar)):
+                path = Path(tmp) / target.name
+                image.save(path, compress_level=1)
+                path.replace(target)
+    return str(albedo), str(nar)
+
+
+def _snow_layer(row, snow, root):
+    slot, data = row["projector_slot"], row.get("shading", {})
+    windswept = slot == 13
+    base = "0x856baaff700e93ce" if windswept else "0x96eb0557e68fabdc"
+    tile = data.get("snow_tile_01" if windswept else "snow_tile")
+    index = data.get("snow_index")
+    if (row["projector"] != "arctic_planet_specific_projector"
+            or _SNOW_MATERIALS.get(slot) != (row["material"], index)
+            or data.get("base_material") != base or data.get("uv_mapping_technique") != 0
+            or data.get("glints") != "0x91a1cd28100d6a82"
+            or not math.isclose(tile or 0, .2 if windswept else .75, abs_tol=1e-6)):
+        return None
+    albedo, nar = _snow_maps(snow["pnrb"][int(index)], snow["shader"], root)
+    details = {k: snow[k] for k in ("texture", "control_entity", "resource_entity", "glints", "shader")}
+    details.update(slice=index, rotated=not windswept, repeats_per_metre=tile if windswept else .1875*tile)
+    return dict(albedo=albedo, nar=nar, snow=details)
+
+
 def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
-                    cache: Path) -> dict[int, dict]:
+                    cache: Path, source: Path | None = None) -> dict[int, dict]:
     """Resolve terrain layer IDs to PNGs, repeat rates and identification evidence.
 
     'verified' refers to the projector/slot/material binding, not shader equivalence.
@@ -371,12 +434,27 @@ def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
         _LOG.warning("Terrain resolution failed: %s", exc)
         return {}
 
+    snow = None
+    if (source is not None and str(scene.get("build")) == "25480438"
+            and any(row.get("snow") for row in rows.values())):
+        from snow_resources import resolve_snow
+        snow = resolve_snow(source, game, filediver, cache)
     result = {}
     for slot, row in rows.items():
-        if row["albedo"] not in images:
-            continue
         verified = not legacy and row["evidence"] in {"loaded", "world"} and not row["baked"]
-        result[slot] = dict(albedo=images[row["albedo"]], tiling=row["tiling"],
+        if row.get("snow"):
+            try:
+                maps = _snow_layer(row, snow, root) if snow and verified else None
+            except (OSError, ValueError) as exc:
+                _LOG.warning("Snow layer %d unavailable: %s", slot, exc)
+                continue
+            if not maps:
+                continue
+        elif row["albedo"] in images:
+            maps = dict(albedo=images[row["albedo"]])
+        else:
+            continue
+        result[slot] = dict(**maps, tiling=row["tiling"],
                             source=row["name"], material=row["material"],
                             projector=row["projector"], evidence=row["evidence"],
                             projector_slot=row["projector_slot"], shader_material_index=row.get("material_index"),

@@ -11,42 +11,44 @@ import numpy as np
 from PIL import Image
 
 from terrain_materials import _resource, _run
-from water_surface import resolve_water
+from water_surface import resolve_water, arctic_boundary
 from water_material import resolve_water_material
 
 
 WAVES = "content/env_shared/assets/textures/water_normal_height"
 
 
-def _pond(job):
-    from mesh_visibility import POND
-    base = "SM_unit_" + POND[2:]
-    info = job.get("unit_components", {}).get(base, {})
-    if info.get("display_parts") != ["0xcb22a1ad"]:
-        return
-    for item in job["assets"]:
-        if (item["key"] not in info["assets"] or item.get("helper") or item["parts"] != ["Circle"]
-                or len(item["materials"]) != 1):
+def _ponds(job):
+    from mesh_visibility import POND_PARTS
+    for resource, (helper, _, name, _) in POND_PARTS.items():
+        info = job.get("unit_components", {}).get("SM_unit_" + resource[2:], {})
+        if info.get("display_parts") != [f"0x{helper:08x}"]:
             continue
-        mat = item["materials"][0]
-        if mat.get("name") != "water_mat 0xce2befb49cf24c0a" or mat.get("source") != "constant":
-            continue
-        return item, info["unit_ids"]
+        for item in job["assets"]:
+            if (item["key"] not in info["assets"] or item.get("helper") or item["parts"] != [name]
+                    or len(item["materials"]) != 1):
+                continue
+            mat = item["materials"][0]
+            if mat.get("name") == "water_mat 0xce2befb49cf24c0a" and mat.get("source") == "constant":
+                yield item, info["unit_ids"]
 
 
 def bind_local_water(job, report):
     """Keep independently placed elevated ponds at their captured height."""
-    found = _pond(job)
-    if not found or not ("water" in job or "local_water_material" in job):
+    if not ("water" in job or "local_water_material" in job):
         return
-    item, units = found
-    mat = item["materials"][0]
-    mat.update(source="local_water", approximate=True, key="M_WaterPreview")
-    for entry in report["approximated_materials"]:
-        if entry[:2] == [item["key"], mat["name"]]:
-            entry[2] = "local_water"
-    report["water"]["local_ponds"] = dict(asset=item["key"], units=units,
-        material_source="shared_surface_preview" if "water" in job else "pond_only_preview")
+    ponds = []
+    for item, units in _ponds(job):
+        mat = item["materials"][0]
+        mat.update(source="local_water", approximate=True, key="M_WaterPreview")
+        for entry in report["approximated_materials"]:
+            if entry[:2] == [item["key"], mat["name"]]:
+                entry[2] = "local_water"
+        ponds.append(dict(asset=item["key"], units=units))
+    if ponds:
+        report["water"]["local_ponds"] = dict(asset=ponds[0]["asset"], assets=ponds,
+            units=[unit for row in ponds for unit in row["units"]],
+            material_source="shared_surface_preview" if "water" in job else "pond_only_preview")
 
 
 def optical_preview(parameters):
@@ -111,6 +113,12 @@ def prepare_water(scene, source, cfg, folder, job, report):
         return
     level = data["level_m"]
     extent = 2048.
+    boundary = None
+    if not data.get("surface_recommended") and not data["preview_recommended"]:
+        try:
+            boundary = arctic_boundary(scene, source, cfg, data)
+        except (ValueError, KeyError, TypeError, IndexError, OSError, OverflowError) as exc:
+            data["boundary_error"] = str(exc)
     if data.get("surface_recommended"):
         from water_mesh import build_water_mesh
         if data["vista_m"] is not None and data["vista_m"] > -500:
@@ -121,13 +129,20 @@ def prepare_water(scene, source, cfg, folder, job, report):
         water = dict(mesh=mesh, extent_m=extent)
         data["mesh"] = {k: v for k, v in mesh.items() if k not in ("materials", "geometry")}
         data["method"] = "captured_height_grid"
+    elif boundary is not None:
+        from water_mesh import build_boundary_mesh
+        extent = vista_extent(job["assets"], extent)
+        mesh = build_boundary_mesh(boundary, folder, level, extent)
+        water = dict(mesh=mesh, extent_m=extent)
+        data["mesh"] = {k: v for k, v in mesh.items() if k not in ("materials", "geometry")}
+        data["method"] = "boundary_connected_preview"
     elif data["preview_recommended"] and level is not None:
         if data["vista_m"] is not None and abs(data["vista_m"] - level) <= 1e-5:
             extent = vista_extent(job["assets"], extent)
         water = dict(level_m=level, extent_m=extent)
         data["method"] = ("regional_base_preview" if data.get("evidence", {}).get("regional_base")
                           else "flat_coastal_preview")
-    elif data["enabled"] is True and (pond := _pond(job)):
+    elif data["enabled"] is True and (pond := next(_ponds(job), None)):
         water = dict(asset=pond[0]["key"])
         data["method"] = "pond_only_preview"
     else:

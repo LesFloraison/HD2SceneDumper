@@ -237,6 +237,9 @@ class Model:
         arrays["base"] = self.texture(extra[base], directory)
         arrays["mask"] = self.texture(extra["detail_mask_"], directory)
         arrays["tiler"] = extra.get("triplanar_detail_tiler", rec.pop("tiler"))
+        if not vista and rec.get("rock_override_material") and rocks.get("snow"):
+            from arctic_weather import bind_cover
+            bind_cover(arrays, extra, rocks["snow"])
         for param, default in (("triplanar_mask_sharpen",8),("base_normal_intensity",1),
                                ("triplanar_normal_intensity",1),("triplanar_vertex_normal_lerp",.5),
                                ("base_ao_intensity",1),("tiler_ao_intensity",1),("albedo_intensity",1)):
@@ -295,7 +298,9 @@ class Model:
         if "albedo" not in rec:
             from colony_materials import apply_colony
             from platform_materials import apply_platform
-            if not apply_colony(self, rec, extra, directory) and not apply_platform(self, rec, extra, directory):
+            from illuminate_materials import apply_illuminate
+            if (not apply_colony(self, rec, extra, directory) and not apply_platform(self, rec, extra, directory)
+                    and not apply_illuminate(self, rec, extra, directory)):
                 self._custom_surface(rec, pbr, extra, directory)
         if self.path.name.endswith(".speedtree.glb"):
             from speedtree_materials import apply_speedtree
@@ -303,8 +308,27 @@ class Model:
         else:
             from lighting import apply_sky
             apply_sky(rec, extra)
+        if "platform" in rec and rocks and rocks.get("weather"):
+            from arctic_weather import bind_cover
+            bind_cover(rec["platform"], extra, rocks["weather"], platform=True)
+        if "emissive_f_stop_10_intensity_map" in extra:
+            self._lamp(rec, extra, directory)
         rec["key"] = "M_" + hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()[:24]
         return rec
+
+    def _lamp(self, rec, extra, directory):
+        # PS 0x65fef780, linear RGB with no bit mask or projected coordinates.
+        from platform_materials import _image_id
+        from terrain_materials import _resource
+        lamps = {"0xd4f948e08d514078": "0xe1a06f51bcf1f84b", "0x7200fdc250137eef": "0x3ea31182d007bec7"}
+        key = _resource(extra.get("filediver_material_name", ""))
+        index = extra["emissive_f_stop_10_intensity_map"]
+        strength = extra.get("temporary_emissive_remap_range")
+        if (key in lamps and _image_id(self, index) == lamps[key] and extra.get("tiling") == [1, 1]
+                and extra.get("bitmask_toggle_enabled") == [0] and extra.get("use_world_space_coords") == [0]
+                and isinstance(strength, list) and len(strength) == 1 and type(strength[0]) in (float, int)
+                and 0 < strength[0] <= 1024):
+            rec.update(emissive=strength * 3, emissive_map=self.texture(index, directory), approximate=True)
 
     def parts(self, kind):
         def visit(index, parent, trail):

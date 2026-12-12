@@ -72,6 +72,19 @@ class WaterPreviewTests(unittest.TestCase):
         for v in optical["absorb"] + optical["scatter"]:
             self.assertTrue(math.isfinite(v) and v >= 0.)
 
+    def test_circular_and_rectangular_ponds_share_the_water_material(self):
+        job = dict(assets=[], unit_components={}, water=dict(mesh={}))
+        report = dict(water={}, approximated_materials=[])
+        for i, (base, helper, shape) in enumerate([
+                ("SM_unit_706528f935cde9e3", "0xcb22a1ad", "Circle"),
+                ("SM_unit_9894214b0a055659", "0xc48cc50a", "Plane")]):
+            mat = dict(name="water_mat 0xce2befb49cf24c0a", source="constant", key="white")
+            job["assets"].append(dict(key=base, parts=[shape], materials=[mat]))
+            job["unit_components"][base] = dict(display_parts=[helper], assets=[base], unit_ids=[19+i])
+        wp.bind_local_water(job, report)
+        self.assertEqual(report["water"]["local_ponds"]["units"], [19, 20])
+        self.assertEqual([row["materials"][0]["key"] for row in job["assets"]], ["M_WaterPreview"]*2)
+
     @patch("water_preview.wave_texture", return_value=None)
     @patch("water_preview.resolve_water_material")
     @patch("water_preview.resolve_water")

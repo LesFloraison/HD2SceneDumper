@@ -21,8 +21,38 @@ bool GroundBlend(UMaterial* M, const FJson& Data, UMaterialExpression* WeightUV,
     Output(TEXT("GroundNormal"),CMOT_Float3);
     Output(TEXT("GroundAO"),CMOT_Float1);
     Output(TEXT("GroundRough"),CMOT_Float1);
+    FJson Snow;
+    for (const auto& Entry : Data->GetArrayField(TEXT("layers")))
+    {
+        const FJson* Params;
+        if (Entry->AsObject()->TryGetObjectField(TEXT("snow"),Params))
+        {
+            Snow = *Params;
+            break;
+        }
+    }
+    if (Snow) Output(TEXT("GroundSpec"),CMOT_Float1);
     Expr->RebuildOutputs();
     Input(TEXT("GroundGrid"),Node<UMaterialExpressionTextureCoordinate>(M,-1050,-490));
+    if (Snow)
+    {
+        auto* Glints = Node<UMaterialExpressionTextureObject>(M,-1070,-1250);
+        Glints->SamplerType = SAMPLERTYPE_Masks;
+        Glints->Texture = Texture(Snow->GetStringField(TEXT("glints")),Glints->SamplerType);
+        if (!Glints->Texture) return false;
+        Input(TEXT("GroundGlints"),Glints);
+        auto Constant = [&](const TCHAR* Name, const FLinearColor& Color, int Y)
+        {
+            auto* V = Node<UMaterialExpressionConstant3Vector>(M,-1030,Y);
+            V->Constant = Color;
+            Input(Name,V);
+        };
+        Constant(TEXT("GroundFuzz"),LinearRGB(Snow,TEXT("snow_fuzz_color")),-990);
+        Constant(TEXT("GroundGlintParams"),FLinearColor(Snow->GetNumberField(TEXT("snow_glint_size")),
+            Snow->GetNumberField(TEXT("snow_glint_amount")),Snow->GetNumberField(TEXT("snow_glint_intensity"))),-820);
+        Constant(TEXT("GroundSurface"),FLinearColor(Snow->GetNumberField(TEXT("snow_roughness")),
+            Snow->GetNumberField(TEXT("snow_glint_roughness")),Snow->GetNumberField(TEXT("snow_specular"))),-650);
+    }
     TMap<FString,UMaterialExpressionTextureSample*> Weights;
     FString Candidates, Cases;
     int32 Row = 0;
@@ -40,7 +70,7 @@ bool GroundBlend(UMaterial* M, const FJson& Data, UMaterialExpression* WeightUV,
         const int32 Mode = Layer->GetIntegerField(TEXT("blend_mode"));
         const int32 Channel = Layer->GetIntegerField(TEXT("channel"));
         const double Sharpen = Layer->GetNumberField(TEXT("bomb_sharpen"));
-        if (Id<1 || Id>31 || Mode<0 || Mode>1 || Channel<0 || Channel>3 || !FMath::IsFinite(Sharpen))
+        if (Id<1 || Id>31 || Mode<0 || Mode>(Snow ? 3 : 1) || Channel<0 || Channel>3 || !FMath::IsFinite(Sharpen))
             return false;
         const FString Weight = Layer->GetStringField(TEXT("weight"));
         auto*& Mask = Weights.FindOrAdd(Weight);
@@ -116,15 +146,34 @@ float baseHeight = .5;
 float3 color = 0;
 float3 normal = float3(0,0,1);
 float2 surface = float2(1,.75);
+#ifdef HD2_SNOW
+// 0x96eb0557e68fabdc PS +18512 and 0x856baaff700e93ce PS +18664.
+// Snow tiling is independent of the unrotated displacement prepass.
+float3 sparkle = Texture2DSample(GroundGlints,GroundGlintsSampler,uv*(GroundGlintParams.x/.1875)).rgb*2-1;
+float3 micro = normalize(float3(sparkle.xy,.15*sqrt(abs(1-dot(sparkle.xy,sparkle.xy)))));
+float alignment = abs(dot(micro,ResolvedView.ViewForward*float3(1,-1,1)));
+float threshold = max(.0001,1-GroundGlintParams.y);
+float shine = saturate((pow(alignment,96)-threshold)/threshold);
+float3 toEye = mul(Parameters.TangentToWorld,Parameters.CameraVector);
+GroundSpec = .5;
+#endif
 // A shared wrap sampler keeps all terrain layers under the sampler limit.
 // Gradients come from unrotated world UV, including across hash boundaries.
 #define GroundSample(tex,idx,coord) tex.SampleGrad(View.MaterialTextureBilinearWrapedSampler, float3(coord,idx), gx, gy)
-#define Fetch(C,ci,D,di,N,ni,mode,sharp) { rotated = mode!=0; strength=sharp; ca=GroundSample(C,ci,rotated?ua:uv); na=GroundSample(N,ni,rotated?ua:uv); ha=GroundSample(D,di,rotated?ua:uv).r; if (rotated) { cb=GroundSample(C,ci,ub); nb=GroundSample(N,ni,ub); hb=GroundSample(D,di,ub).r; } }
+#define Fetch(C,ci,D,di,N,ni,mode,sharp) { \
+    rotated = mode==1 || mode==2; isSnow=mode>=2; strength=sharp; \
+    float scale = mode==2 ? .75 : (mode==3 ? .2/.1875 : 1); \
+    float2 coord = (rotated?ua:uv)*scale; \
+    ca=GroundSample(C,ci,coord); na=GroundSample(N,ni,coord); \
+    ha=GroundSample(D,di,mode==1?ua:uv).r; \
+    if (rotated) { cb=GroundSample(C,ci,ub*scale); nb=GroundSample(N,ni,ub*scale); } \
+    if (mode==1) hb=GroundSample(D,di,ub).r; }
 [loop] for (int s=0;s<3;s++)
 {
     uint id = ids[s];
     if (id==0u) continue;
     bool rotated = false;
+    bool isSnow = false;
     float strength = 0;
     float4 ca = 0, cb = 0, na = 0, nb = 0;
     float ha = .5, hb = .5;
@@ -138,7 +187,7 @@ float2 surface = float2(1,.75);
     if (rotated)
     {
         // Displacement and albedo rotate alike but have separate blend masks.
-        h = lerp(ha,hb,saturate(4*(ha-hb+3*t-1)));
+        if (!isSnow) h = lerp(ha,hb,saturate(4*(ha-hb+3*t-1)));
         float2 masks = saturate((float2(ca.a,cb.a)-.5)*strength+.5);
         float f = saturate(4*(masks.x-masks.y+3*t-1));
         ca = lerp(ca,cb,f);
@@ -151,8 +200,17 @@ float2 surface = float2(1,.75);
     baseHeight = lerp(baseHeight,h,alpha);
     // imp_map stores two truncated 8-bit alpha values. The first pass is opaque.
     alpha = s==0 ? 1 : floor(alpha*255)/255;
-    color = lerp(color,ca.rgb,alpha);
     float3 n = float3(na.xy, sqrt(abs(1-dot(na.xy,na.xy))));
+#ifdef HD2_SNOW
+    if (isSnow)
+    {
+        float3 direct = saturate(ca.rgb + shine*GroundGlintParams.z);
+        ca.rgb = lerp(GroundFuzz,direct,saturate(dot(n,toEye)));
+        na.w = max(.2,saturate(GroundSurface.x + sparkle.z*GroundSurface.y - shine));
+    }
+    GroundSpec = lerp(GroundSpec,isSnow?saturate(GroundSurface.z):.5,alpha);
+#endif
+    color = lerp(color,ca.rgb,alpha);
     normal = lerp(normal,n,alpha);
     surface = lerp(surface,na.zw,alpha);
 }
@@ -161,8 +219,10 @@ float2 surface = float2(1,.75);
 GroundAO = surface.x;
 GroundRough = .045 + .955*saturate(surface.y);
 GroundNormal = normalize(normal);
+#undef HD2_SNOW
 return color;
 )SHADER");
+    if (Snow) Expr->Code = FString(TEXT("#define HD2_SNOW 1\n")) + Expr->Code;
     const FString GridSize = FString::Printf(TEXT("float2(%d,%d)"),
         Data->GetIntegerField(TEXT("width"))-1,Data->GetIntegerField(TEXT("height"))-1);
     Expr->Code.ReplaceInline(TEXT("HD2_GRID_DIMS"),*GridSize);
@@ -173,5 +233,6 @@ return color;
     Ed->Normal.Connect(1,Expr);
     Ed->AmbientOcclusion.Connect(2,Expr);
     Ed->Roughness.Connect(3,Expr);
+    if (Snow) Ed->Specular.Connect(4,Expr);
     return true;
 }

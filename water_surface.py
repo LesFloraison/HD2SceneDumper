@@ -414,6 +414,139 @@ def _regional_base(scene, source, captured, match, catalog, level):
                 local_height_map_recovered=False)
 
 
+def _zone_anchors(local, levels, zones, pad, count):
+    """Bind archive zones by exclusive stamps on unmixed runtime samples."""
+    n = len(zones)
+    result = {}
+    for zone, (height, refs) in local.items():
+        unique = refs - set().union(*(s for k, (_, s) in local.items() if k != zone))
+        slots, stamps = set(), set()
+        for row in levels:
+            if int(row["hash"], 16) not in unique:
+                continue
+            x, y, _ = row["pose"][12:15]
+            i, j = round((.5-y/2048)*(n-1)), round((.5+x/2048)*(n-1))
+            if not (pad <= i < n-pad and pad <= j < n-pad):
+                return {}
+            word = int(zones[i, j])
+            a, b = (word >> 12) & 31, (word >> 7) & 31
+            for shift, weight in ((27, a), (22, b), (17, 31-a-b)):
+                if weight == 31:
+                    slots.add((word >> shift) & 31)
+                    stamps.add(row["hash"])
+        if not slots:
+            continue
+        if len(slots) != 1 or len(stamps) < 2:
+            return {}
+        slot = slots.pop()
+        if slot in result:
+            return {}
+        result[slot] = dict(zone_data_id=zone, level_m=height, stamp_types=len(stamps))
+    return result if set(result) == set(range(count)) else {}
+
+
+def arctic_boundary(scene, source, cfg, data):
+    """Prove the exterior water is disjoint from lower zones and removal planes.
+
+    A submerged border is insufficient by itself. This branch is limited
+    to the observed Arctic schema with independent matching water levels.
+    The result is a preview; it cannot establish unobserved inland water.
+    """
+    grid, evidence = data.get("connectivity"), data.get("evidence", {})
+    match = evidence.get("archive", {})
+    if (str(scene.get("build")) != "25480438" or not grid or not grid["all_edges_submerged"]
+            or data.get("surface") or data.get("enabled") is not True or "surface_error" in evidence
+            or "runtime_error" in evidence or match.get("status") != "ok"
+            or not match["regions"] or not match["distinguishing_stamps"]
+            or not all(name.startswith("region_arctic_") for name in match["regions"])
+            or grid["below_level_samples"] == grid["samples"]):
+        return None
+    from water_mesh import boundary_mask
+    source = Path(source)
+    captured = json.loads((source / "water.json").read_bytes())
+    terrain = json.loads((source / "terrain.json").read_bytes())
+    level = data["level_m"]
+    if (level != -1 or captured.get("water_cutoff_ridge_level_m") != -4
+            or any(z != level for z in (match["level_m"], match["vista_m"], data["vista_m"],
+                evidence.get("configured_level_m"), evidence.get("runtime_level_m"),
+                captured.get("cached_water_z_m"), captured.get("vista_water_level_m"),
+                captured.get("runtime_vista_water_z_m")))
+            or terrain.get("levels_complete") is not True
+            or "arctic_planet_generic_projector" not in terrain.get("projectors", [])):
+        return None
+    n, palette = terrain["width"], terrain["zone_palette"]
+    if (not 2 <= n <= 4096 or len(set(palette)) != len(palette) or not 1 < len(palette) <= 32
+            or any(terrain[key] != n for key in ("height", "zone_width", "zone_height",
+                                                  "material_width", "material_height"))
+            or (terrain["row_zero"], terrain["extent_m"], terrain["height_scale_m"],
+                terrain["height_offset_m"]) != ("+Y", 2048, 1000, -500)):
+        return None
+    def raw(name, dtype):
+        path = source / name
+        if path.stat().st_size != n*n*np.dtype(dtype).itemsize:
+            raise ValueError("Unexpected terrain grid size")
+        return np.memmap(path, dtype, mode="r", shape=(n, n))
+    heights, zones = raw("height.u16", "<u2"), raw("zone.u32", "<u4")
+    material = raw("material.u32", "<u4")
+    # Exclude only a verified clear border from zone claims. Otherwise
+    # palette slot zero can appear to blanket the entire ocean.
+    clear = (zones == 0x1f07f) & (material == 0x04000000) & (heights == heights[0, 0])
+    rows = np.flatnonzero(~clear.all(axis=1))
+    if not len(rows) or not np.array_equal(rows, np.flatnonzero(~clear.all(axis=0))):
+        return None
+    pad = int(rows[0])
+    if not pad or rows[-1] != n-1-pad or clear[pad:-pad, pad:-pad].any():
+        return None
+    levels = json.loads((source / "stamps.json").read_bytes())["levels"]
+    catalog = _catalog(cfg["filediver"])
+    slots = None
+    for name in match["regions"]:
+        local = catalog[int(match["vista_hash"], 16), name][3]
+        mapping = _zone_anchors(local, levels, zones, pad, len(palette))
+        if not mapping or (slots and mapping != slots):
+            return None
+        slots = mapping
+    wet = heights < (level+500)*65535/1000
+    boundary = boundary_mask(wet)
+    if int(boundary.sum()) != grid["boundary_connected_samples"]:
+        return None
+    # Require the complete influence of every different water level to
+    # lie inland. Also guard one water texel around the whole bounding box.
+    margin = math.ceil((n-1)/1023)
+    uncovered = boundary[pad:-pad, pad:-pad].copy()
+    for slot, row in slots.items():
+        support = _zone_support(zones[pad:-pad, pad:-pad], slot)
+        intersects = bool((uncovered & support).any())
+        if row["level_m"] > -500 and row["level_m"] != level:
+            y, x = np.flatnonzero(support.any(axis=1)), np.flatnonzero(support.any(axis=0))
+            if (not len(y) or pad < margin or
+                    boundary[y[0]+pad-margin:y[-1]+pad+margin+1, x[0]+pad-margin:x[-1]+pad+margin+1].any()):
+                return None
+        row.update(runtime_zone=palette[slot], touches_exterior=intersects)
+        uncovered[support] = False
+    if uncovered.any():
+        return None
+    removed = 0
+    for unit in scene["units"]:
+        if unit["hash"].lower() not in ("0x54464fa4ad6f15df", "0x9ae6acc3e4785a55",
+                                        "0x706528f935cde9e3", "0x9894214b0a055659"):
+            continue
+        pose = np.asarray(unit["pose"], dtype=float).reshape(4, 4)
+        centre, radius = pose[3, :2]*[1, -1], np.abs(pose[:2, :2]).sum(axis=0)
+        if (not np.isfinite(pose).all() or not np.array_equal(pose[:, 3], [0, 0, 0, 1])
+                or min(radius) <= 0 or np.any(np.abs(centre)+radius > 1024)):
+            return None
+        x0, y0 = np.floor((.5+(centre-radius)/2048)*(n-1)).astype(int) - margin
+        x1, y1 = np.ceil((.5+(centre+radius)/2048)*(n-1)).astype(int) + margin
+        if min(x0, y0) < 0 or max(x1, y1) >= n or boundary[y0:y1+1, x0:x1+1].any():
+            return None
+        removed += 1
+    evidence["arctic_boundary"] = dict(zone_bindings=slots, clear_border_pixels=pad,
+        local_and_removal_planes_checked=removed, excluded_inland_samples=grid["isolated_samples"],
+        local_height_map_recovered=False)
+    return boundary
+
+
 def resolve_water(scene, source, cfg):
     """Prefer the captured component, then its selected region, then offline evidence."""
     source = Path(source)

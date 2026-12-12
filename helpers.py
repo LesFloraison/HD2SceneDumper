@@ -17,11 +17,37 @@ _UNNAMED = {"0x8c32a3b5c1c02873", "0x1060e16f6d54705f",
             "0xbe100e137a1b7672"}  # single mesh, content/markers/m_cyborg_marker
 
 
+# Build 25480438. Only whole units whose non-collision parts exclusively
+# carry these passes. Retain them under Hidden helpers with the original
+# transforms. This suppresses opaque substitutes; it does not recreate FX.
+_PASS_ONLY = {
+    # PS 0x6f5cf829 writes saturate(water_height*.001+.5), here -500 m.
+    "0x9ae6acc3e4785a55": "content/art_shared/meshes/water_remove_plane",
+    # PS 0x8c6c2fd0 writes a single 1-texture.r mask. Other units can
+    # carry this material alongside real geometry, e.g. rubble piles.
+    "0x7bad9494107a4e9b": "inverted_scalar_mask_plane",
+    # PS 0x257be3b6 needs linear depth and the fog volume texture.
+    "0x11ee988c27bf8040": "depth_fog_plane",
+    # skydome_custom only has a selection pass and a zero-alpha constant.
+    "0x5a1af10627dab49c": "custom_sky_proxy",
+    # Both planet_disc halves use PS 0xa3aa4a45 with ring LUT and depth.
+    "0x41e8414fb249707f": "planet_ring_pass",
+    # PS 0x8e18fc24 uses animated smoke, distortion and scene depth.
+    "0x17ce3bf66798cdef": "vista_smoke_pass_01",
+    "0x603e0c4c068a8782": "vista_smoke_pass_02",
+    # Separate energy shells, not the ship or character under them. The
+    # snapshot lacks the active shield state, hit buffers and depth pass.
+    "0x84ccf61fdbd15291": "landed_ship_shield_pass",
+    "0x7ea558204d0ffc29": "champion_shield_pass",
+}
+
+
 def _helper(name: str) -> bool:
     if name in {
         "core/units/camera", "core/units/light_source", "core/units/wwise_source",
         "core/stingray_renderer/helper_units/decals/decal_box",
         "content/art_shared/meshes/water_remove_circular_plane",
+        "content/art_shared/meshes/water_remove_plane",
         "content/env_shared/assets/kill_volume/kill_volume",
         "content/env_shared/assets/hellpod_avoidance_volume/hellpod_avoidance_volume",
         "content/env_shared/assets/exploration_rewards/cache_interactable_box",
@@ -47,6 +73,7 @@ def classify(game: Path, filediver: Path, cache: Path) -> dict[str, str]:
     # contains a single primitive with a content/markers/*_marker material.
     named_markers = {"0x5bfc213facf94697", "0x412d4da144cc6f8b"}
     result = {h: h + ".unit" for h in sorted(_UNNAMED)}
+    result.update(_PASS_ONLY)
     # The sun flare pass needs the renderer's noise textures. Do not draw
     # the opaque quad over the emissive sun when those inputs are absent.
     result["0xe857e91975dbb999"] = "sun_flare_billboard"

@@ -15,6 +15,7 @@
 #include "Engine/ExponentialHeightFog.h"
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Engine/SkyLight.h"
+#include "Engine/PostProcessVolume.h"
 #include "Engine/TargetPoint.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
@@ -34,6 +35,7 @@
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionAppendVector.h"
 #include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant4Vector.h"
 #include "Materials/MaterialExpressionCustom.h"
@@ -122,6 +124,26 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
         C->MieAnisotropy = (*Sky)->GetNumberField(TEXT("mie_g"));
         C->MieAbsorptionScale = 0.f;
         C->OtherAbsorptionScale = 0.f;
+        const FJson* Colors;
+        if (Data->TryGetObjectField(TEXT("sky_colors"),Colors))
+        {
+            C->SkyLuminanceFactor = LinearRGB(*Colors,TEXT("sky"));
+            C->AerialPespectiveViewDistanceScale = (*Colors)->GetNumberField(TEXT("aerial_scale"));
+            auto* Vol = World->SpawnActor<APostProcessVolume>();
+            Vol->SetActorLabel(TEXT("Arctic daylight (preview)"));
+            Vol->bUnbound = true;
+            auto& S = Vol->Settings;
+            S.bOverride_BloomIntensity = true;
+            S.BloomIntensity = (*Colors)->GetNumberField(TEXT("bloom"));
+            S.bOverride_ColorGain = true;
+            const auto Gain = LinearRGB(*Colors,TEXT("gain"));
+            S.ColorGain = FVector4(Gain.R,Gain.G,Gain.B,1.);
+            S.bOverride_ColorSaturation = S.bOverride_ColorGamma = S.bOverride_ColorContrast = true;
+            const auto Gamma = LinearRGB(*Colors,TEXT("gamma"));
+            S.ColorGamma = FVector4(Gamma.R,Gamma.G,Gamma.B,1.);
+            S.ColorSaturation = FVector4(1.,1.,1.,(*Colors)->GetNumberField(TEXT("saturation")));
+            S.ColorContrast = FVector4(1.,1.,1.,(*Colors)->GetNumberField(TEXT("contrast")));
+        }
         C->MarkRenderStateDirty();
     }
     const FJson* Fog;
@@ -129,7 +151,8 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
     {
         const double Z = (*Fog)->GetNumberField(TEXT("actor_z_cm"));
         auto* H = World->SpawnActor<AExponentialHeightFog>(FVector(0.,0.,Z),FRotator::ZeroRotator);
-        H->SetActorLabel(TEXT("Mission fog (unblended)"));
+        H->SetActorLabel(Data->HasField(TEXT("sky_colors")) ? TEXT("Mission fog (daylight preview)")
+            : TEXT("Mission fog (unblended)"));
         auto* C = H->GetComponent();
         C->SetFogDensity((*Fog)->GetNumberField(TEXT("density")));
         C->SetFogHeightFalloff((*Fog)->GetNumberField(TEXT("height_falloff")));
@@ -139,6 +162,36 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
 
 static bool VerifyEnvironment(UWorld* World, const FJson& Data)
 {
+    const FJson* Colors;
+    if (Data->TryGetObjectField(TEXT("sky_colors"),Colors))
+    {
+        TActorIterator<ASkyAtmosphere> Atmos(World);
+        TActorIterator<ASkyLight> Light(World);
+        TActorIterator<ADirectionalLight> Sun(World);
+        TActorIterator<APostProcessVolume> Volume(World);
+        auto Match = [&](const TCHAR* Field,double Value)
+        {
+            return FMath::IsNearlyEqual((*Colors)->GetNumberField(Field),Value,1.e-5);
+        };
+        const auto Gain = LinearRGB(*Colors,TEXT("gain"));
+        const auto Gamma = LinearRGB(*Colors,TEXT("gamma"));
+        if (!Atmos || !Light || !Sun || !Volume || !Light->GetLightComponent()->bRealTimeCapture ||
+            !Volume->bUnbound || !Volume->Settings.bOverride_BloomIntensity || !Volume->Settings.bOverride_ColorGain ||
+            !Volume->Settings.ColorGain.Equals(FVector4(Gain.R,Gain.G,Gain.B,1.),1.e-5) ||
+            !Volume->Settings.bOverride_ColorSaturation || !Volume->Settings.bOverride_ColorGamma ||
+            !Volume->Settings.bOverride_ColorContrast ||
+            !Volume->Settings.ColorGamma.Equals(FVector4(Gamma.R,Gamma.G,Gamma.B,1.),1.e-5) ||
+            !Match(TEXT("saturation"),Volume->Settings.ColorSaturation.W) ||
+            !Match(TEXT("contrast"),Volume->Settings.ColorContrast.W) ||
+            !Match(TEXT("bloom"),Volume->Settings.BloomIntensity) ||
+            !Match(TEXT("aerial_scale"),Atmos->GetComponent()->AerialPespectiveViewDistanceScale) ||
+            !Match(TEXT("sky_intensity"),Light->GetLightComponent()->Intensity) ||
+            !Match(TEXT("sun_intensity"),Sun->GetLightComponent()->Intensity) ||
+            !Atmos->GetComponent()->SkyLuminanceFactor.Equals(LinearRGB(*Colors,TEXT("sky")),1.e-5f) ||
+            Light->GetLightComponent()->LightColor != LinearRGB(*Colors,TEXT("diffuse")).ToFColor(true))
+            return false;
+        UE_LOG(LogSceneDumper,Display,TEXT("Verified sky and ambient diffuse tints (preview mapping)"));
+    }
     const FJson* Sky;
     if (Data->TryGetObjectField(TEXT("atmosphere"),Sky))
     {
@@ -319,6 +372,15 @@ struct FBuilder
             return true;
         };
         auto* Ed = M->GetEditorOnlyData();
+#include "Illuminate.inl"
+        const FJson* Cover = nullptr;
+        const bool bCover = Data->TryGetObjectField(TEXT("cover"),Cover);
+        auto CoverVector = [&](const TCHAR* Name, int Row, const FLinearColor& Color)
+        {
+            auto* V = Node<UMaterialExpressionConstant3Vector>(M,-1650,150+Row*180);
+            V->Constant = Color;
+            Add(Name,V);
+        };
         if (bPlatform)
         {
             Expr->Description = TEXT("Platform triplanar surface and pattern");
@@ -330,10 +392,23 @@ struct FBuilder
             if (!MapInput(TEXT("PlatformPattern"),Data->GetStringField(TEXT("pattern")),SAMPLERTYPE_Masks,-920,-390)
                 || !MapInput(TEXT("PlatformSurface"),Data->GetStringField(TEXT("surface")),SAMPLERTYPE_Masks,-920,-120))
                 return false;
+            if (bCover)
+            {
+                const FJson& W = *Cover;
+                if (!MapInput(TEXT("CoverAlbedo"),W->GetStringField(TEXT("covering_albedo")),SAMPLERTYPE_Color,-1650,-470)
+                    || !MapInput(TEXT("CoverNAR"),W->GetStringField(TEXT("covering_normal")),SAMPLERTYPE_Masks,-1650,-180))
+                    return false;
+                CoverVector(TEXT("CoverLocal"),0,FLinearColor(W->GetNumberField(TEXT("coverage")),
+                    W->GetNumberField(TEXT("masking")),W->GetNumberField(TEXT("weathering_tile")) *
+                    W->GetNumberField(TEXT("dynamic_tiling"))));
+                CoverVector(TEXT("CoverGlobal"),1,FLinearColor(W->GetNumberField(TEXT("coverage_amount")),
+                    W->GetNumberField(TEXT("coverage_power")),W->GetNumberField(TEXT("coverage_thickness"))));
+            }
             Expr->Code =
 #include "PlatformProjection.inl"
             ;
             Expr->Code.ReplaceInline(TEXT("HD2_PLATFORM_SIDE"),Data->GetBoolField(TEXT("side")) ? TEXT("1") : TEXT("0"));
+            Expr->Code.ReplaceInline(TEXT("HD2_PLATFORM_COVER"),bCover ? TEXT("1") : TEXT("0"));
             Ed->BaseColor.Connect(0,Expr);
             Ed->Normal.Connect(1,Expr);
             Ed->AmbientOcclusion.Connect(2,Expr);
@@ -409,6 +484,11 @@ struct FBuilder
         Output(TEXT("RockNormal"),CMOT_Float3);
         Output(TEXT("RockAO"),CMOT_Float1);
         Output(TEXT("RockRough"),CMOT_Float1);
+        const FJson* Dirt = nullptr;
+        const bool bDirt = bCover && (*Cover)->TryGetObjectField(TEXT("dirt"),Dirt);
+        FString ZoneFile;
+        const bool bZone = bCover && (*Cover)->TryGetStringField(TEXT("zone"),ZoneFile);
+        if (bCover) Output(TEXT("RockSpec"),CMOT_Float1);
         Expr->RebuildOutputs();
         for (int i=0; i<4; ++i)
         {
@@ -445,6 +525,48 @@ struct FBuilder
         Constant(TEXT("RockStrength"),2,Data->GetNumberField(TEXT("base_normal_intensity")),
             Data->GetNumberField(TEXT("triplanar_normal_intensity")),Data->GetNumberField(TEXT("base_ao_intensity")));
         Constant(TEXT("RockDetailAO"),3,Data->GetNumberField(TEXT("tiler_ao_intensity")),0,0);
+        if (bCover)
+        {
+            const FJson& W = *Cover;
+            if (bVista || !MapInput(TEXT("CoverPNRB"),W->GetStringField(TEXT("pnrb")),SAMPLERTYPE_Masks,-1650,-470)
+                || !MapInput(TEXT("CoverGlints"),W->GetStringField(TEXT("glints")),SAMPLERTYPE_Masks,-1650,-180))
+                return false;
+            Add(TEXT("CoverPosition"),Node<UMaterialExpressionWorldPosition>(M,-1650,-700));
+            CoverVector(TEXT("CoverLocal"),0,FLinearColor(W->GetNumberField(TEXT("coverage")),
+                W->GetNumberField(TEXT("ao_amount")),W->GetNumberField(TEXT("ao_cutoff"))));
+            CoverVector(TEXT("CoverSurface"),1,FLinearColor(W->GetNumberField(TEXT("tiling")),
+                W->GetNumberField(TEXT("thickness")),W->GetNumberField(TEXT("snow_roughness"))));
+            CoverVector(TEXT("CoverBase"),2,LinearRGB(W,TEXT("snow_base_color")));
+            CoverVector(TEXT("CoverFuzz"),3,LinearRGB(W,TEXT("snow_fuzz_color")));
+            CoverVector(TEXT("CoverGlitter"),4,FLinearColor(W->GetNumberField(TEXT("snow_glint_size")),
+                W->GetNumberField(TEXT("snow_glint_amount")),W->GetNumberField(TEXT("snow_glint_roughness"))));
+            auto* Spec = Node<UMaterialExpressionConstant>(M,-1650,1050);
+            Spec->R = W->GetNumberField(TEXT("snow_specular"));
+            Add(TEXT("CoverSpec"),Spec);
+            if (bZone)
+            {
+                auto* Zone = Node<UMaterialExpressionTextureObject>(M,-1650,1230);
+                Zone->SamplerType = SAMPLERTYPE_LinearColor;
+                Zone->Texture = Texture(ZoneFile,SAMPLERTYPE_LinearColor,true);
+                if (!Zone->Texture) return false;
+                Add(TEXT("CoverZone"),Zone);
+                auto* Mult = Node<UMaterialExpressionConstant>(M,-1650,1510);
+                Mult->R = W->GetNumberField(TEXT("coverage_multiplier"));
+                Add(TEXT("CoverZoneMult"),Mult);
+            }
+            if (bDirt)
+            {
+                const FJson& D = *Dirt;
+                CoverVector(TEXT("DirtAO"),9,FLinearColor(D->GetNumberField(TEXT("dirt_ao")),
+                    D->GetNumberField(TEXT("dirt_ao_sharpness")),D->GetNumberField(TEXT("weathering_on_dirt_amount"))));
+                CoverVector(TEXT("DirtDetail"),10,FLinearColor(D->GetNumberField(TEXT("dirt_detail_ao")),
+                    D->GetNumberField(TEXT("dirt_detail_sharpness")),D->GetNumberField(TEXT("dirt_detail_mask"))));
+                CoverVector(TEXT("DirtTint"),11,LinearRGB(D,TEXT("color")));
+                CoverVector(TEXT("DirtFinish"),12,FLinearColor(D->GetNumberField(TEXT("dirt_roughness")),
+                    D->GetNumberField(TEXT("dirt_roughness_blend")),0));
+            }
+            Ed->Specular.Connect(4,Expr);
+        }
         if (bVista)
         {
             const auto& V = *Vista;
@@ -464,12 +586,17 @@ struct FBuilder
 #include "RockProjection.inl"
         ;
         Expr->Code.ReplaceInline(TEXT("HD2_VISTA_PASS"),bVista ? TEXT("1") : TEXT("0"));
+        Expr->Code.ReplaceInline(TEXT("HD2_ROCK_COVER"),bCover ? TEXT("1") : TEXT("0"));
+        Expr->Code.ReplaceInline(TEXT("HD2_ROCK_DIRT"),bDirt ? TEXT("1") : TEXT("0"));
+        Expr->Code.ReplaceInline(TEXT("HD2_ROCK_ZONE"),bZone ? TEXT("1") : TEXT("0"));
         Ed->BaseColor.Connect(0,Expr);
         Ed->Normal.Connect(1,Expr);
         Ed->AmbientOcclusion.Connect(2,Expr);
         Ed->Roughness.Connect(3,Expr);
         return true;
     }
+
+#include "SnowScatter.inl"
 
     UMaterial* Surface(const FJson& Data)
     {
@@ -479,9 +606,18 @@ struct FBuilder
         M->TwoSided = Data->GetBoolField(TEXT("two_sided"));
         M->bUsedWithInstancedStaticMeshes = true;
         const FJson* ProjectedData = nullptr;
+        if (Data->TryGetObjectField(TEXT("snow_scatter"),ProjectedData))
+        {
+            if (!SnowScatter(M,*ProjectedData)) return nullptr;
+            M->PostEditChange();
+            if (!Save(M)) return nullptr;
+            Materials.Add(Key,M);
+            return M;
+        }
         const bool bColony = Data->TryGetObjectField(TEXT("colony"),ProjectedData);
         const bool bPlatform = !bColony && Data->TryGetObjectField(TEXT("platform"),ProjectedData);
-        if (bColony || bPlatform || Data->TryGetObjectField(TEXT("rock"),ProjectedData))
+        if (bColony || bPlatform || Data->TryGetObjectField(TEXT("illuminate"),ProjectedData)
+            || Data->TryGetObjectField(TEXT("rock"),ProjectedData))
         {
             if (!Projected(M,*ProjectedData,bColony,bPlatform)) return nullptr;
             M->PostEditChange();
@@ -518,7 +654,17 @@ struct FBuilder
             auto* Glow = Node<UMaterialExpressionConstant3Vector>(M,-330,480);
             Glow->Constant = FLinearColor((*Emissive)[0]->AsNumber(),(*Emissive)[1]->AsNumber(),
                                           (*Emissive)[2]->AsNumber());
-            Ed->EmissiveColor.Connect(0,Glow);
+            FString Emission;
+            if (Data->TryGetStringField(TEXT("emissive_map"),Emission))
+            {
+                auto* S = Sample(M,Emission,SAMPLERTYPE_Masks,-690,630);
+                if (!S) return nullptr;
+                auto* Lit = Node<UMaterialExpressionMultiply>(M,-180,650);
+                Lit->A.Connect(0,S);
+                Lit->B.Connect(0,Glow);
+                Ed->EmissiveColor.Connect(0,Lit);
+            }
+            else Ed->EmissiveColor.Connect(0,Glow);
         }
         FString File;
         if (Data->TryGetStringField(TEXT("albedo"), File))
@@ -782,7 +928,10 @@ struct FBuilder
         auto* Plane = bGrid ? Mesh(*Grid) : LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Plane.Plane"));
         if (!Plane) return false;
         auto* A = World->SpawnActor<AStaticMeshActor>(FVector(0.,0.,Z),FRotator::ZeroRotator);
-        A->SetActorLabel(bGrid ? TEXT("Water surface (captured grid)") : TEXT("Water surface (preview)"));
+        bool bBoundary = false;
+        if (bGrid) (*Grid)->TryGetBoolField(TEXT("inferred_boundary"),bBoundary);
+        A->SetActorLabel(bBoundary ? TEXT("Water surface (boundary preview)") :
+            (bGrid ? TEXT("Water surface (captured grid)") : TEXT("Water surface (preview)")));
         A->SetFolderPath(TEXT("Water"));
         A->Tags.Add(FName(TEXT("HD2Water")));
         auto* C = A->GetStaticMeshComponent();
@@ -1511,6 +1660,15 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
     auto* Sky = World->SpawnActor<ASkyLight>();
     Sky->SetActorLabel(TEXT("Preview Sky"));
     Sky->GetLightComponent()->SetMobility(EComponentMobility::Movable);
+    const FJson* Colors;
+    if (Data->TryGetObjectField(TEXT("sky_colors"),Colors))
+    {
+        Sky->SetActorLabel(TEXT("Mission ambient tint (preview)"));
+        Sky->GetLightComponent()->SetLightColor(LinearRGB(*Colors,TEXT("diffuse")));
+        Sky->GetLightComponent()->SetIntensity((*Colors)->GetNumberField(TEXT("sky_intensity")));
+        Sun->GetLightComponent()->SetIntensity((*Colors)->GetNumberField(TEXT("sun_intensity")));
+        Sky->GetLightComponent()->SetRealTimeCapture(true);
+    }
     BuildEnvironment(World,Data);
     const TArray<TSharedPtr<FJsonValue>>* Camera;
     if (Data->TryGetArrayField(TEXT("camera"),Camera) && Camera->Num()==6)

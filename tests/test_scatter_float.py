@@ -8,6 +8,33 @@ from check_capture import RECORD, sample_scatter_float32, scatter, scatter_float
 
 
 class ScatterFloatTest(unittest.TestCase):
+    def test_steep_slope_requires_exact_callback_height_and_normal(self):
+        grid = np.tile(np.array([32000, 35000], dtype="<u2"), (4, 512))
+        records = np.zeros(2, dtype=RECORD)
+        records["id"] = 1
+        values = records["v"]
+        values[:, 0] = 6.53
+        values[:, 3] = values[:, 9] = 1
+        values[:, 2], values[:, 4:7] = sample_scatter_float32(values[:, :2], grid, {})
+        meta = dict(radius_squared=100, procedural_count=2, static_tree_count=0, scatter_count=2,
+                    species=[dict(id="0x0000000000000001", count=2)], scatter_complete=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            def check(expected):
+                issues = []
+                records.tofile(Path(tmp) / "scatter.bin")
+                report = scatter(Path(tmp), grid, meta, issues)
+                info = report["procedural"]["height_bilinear"]
+                self.assertEqual(info["over_1mm"], 2)
+                self.assertEqual(info["exact_float32_over_1mm"], 2 - expected)
+                self.assertEqual(info["unexplained_over_1mm"], expected)
+                self.assertEqual(issues, ["procedural bounds or height mismatch"] if expected else [])
+
+            check(0)
+            values[1, 2] += .1
+            check(1)
+            values[0, 4] = -values[0, 4]
+            check(2)
+
     def test_scalar_reference_near_edges_and_interior(self):
         grid = np.array([[32000, 32150, 32800, 32211, 31830],
                          [32333, 32111, 32555, 32444, 32222],

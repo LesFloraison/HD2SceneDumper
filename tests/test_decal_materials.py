@@ -99,6 +99,42 @@ class DecalMaterialTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dm._bake(dm._POM_BLEND, dict(color_map=image), params)
 
+    def test_scaled_atlas_offsets_before_scale_and_wraps_across_the_entire_image(self):
+        color = np.arange(4*4*4, dtype="u1").reshape(4, 4, 4)
+        params = dict(atlas_select=0, Atlas_size_ratio=4, selected_scale=(.5, 2),
+                      selected_offset=(1, .25))
+        rgba, notes = dm._bake(dm._SCALED_ATLAS, dict(color_map=color), params)
+        # Offset U by one then scale by 1/2, selecting the right half.
+        # Offset V by 1/4 then double, starting at row 2, repeating twice.
+        np.testing.assert_array_equal(rgba, color[[2, 3, 0, 1, 2, 3, 0, 1], 2:])
+        self.assertIn("wrapped_projection_mip_zero", notes)
+        single = dict(atlas_select=5, Atlas_size_ratio=1, selected_scale=(1, 1), selected_offset=(0, 0))
+        np.testing.assert_array_equal(dm._scaled_atlas(color, single), color[1:2, 1:2])
+        for bad in (dict(atlas_select=16), dict(Atlas_size_ratio=0), dict(selected_offset=(1, np.nan)),
+                    dict(selected_scale=(0, 1)), dict(selected_scale=(100000, 1))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                dm._scaled_atlas(color, params | bad)
+
+    def test_scaled_atlas_wrap_filters_rgb_in_linear_space_without_gamma_on_alpha(self):
+        color = np.zeros((4, 4, 4), dtype="u1")
+        color[:, 0] = [255, 255, 255, 200]
+        params = dict(atlas_select=0, Atlas_size_ratio=4, selected_scale=(1, 1),
+                      selected_offset=(.125, 0))
+        rgba = dm._scaled_atlas(color, params)
+        self.assertEqual(rgba[0, 0].tolist(), [188, 188, 188, 100])
+        self.assertEqual(rgba[0, -1].tolist(), [188, 188, 188, 100])
+        self.assertFalse(rgba[:, 1:3].any())
+
+    def test_line_uses_straight_color_and_alpha_and_rejects_unknown_variants(self):
+        color = np.array([[[198, 199, 181, 0], [198, 199, 181, 231]]], dtype="u1")
+        params = dict(use_normal_map=0, use_normal_map_alpha=0, alpha_multiplier=1)
+        rgba, notes = dm._bake(dm._LINE, dict(color_map=color), params)
+        np.testing.assert_array_equal(rgba, color)
+        self.assertIn("instance_opacity_default", notes)
+        for bad in (dict(use_normal_map=1), dict(use_normal_map_alpha=1), dict(alpha_multiplier=.5)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                dm._bake(dm._LINE, dict(color_map=color), params | bad)
+
     def test_scalar_opacity_ramps_gradient_rows_and_dryness(self):
         lut = np.zeros((2, 64, 4), dtype="u1")
         lut[0, :, 0] = 255

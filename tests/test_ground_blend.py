@@ -56,6 +56,24 @@ class GroundBlendTest(unittest.TestCase):
         self.assertFalse(self.report["terrain_blend"]["enabled"])
         self.assertEqual(copy, self.layers)
 
+    def test_missing_disturbed_height_does_not_drop_other_displacements(self):
+        self.layers.append(dict(self.layers[0], slot=9, tiling=.140625))
+        snow = dict(rotated=True, shader={"snow_roughness": .8}, glints=str(self.file))
+        shader = dict(uv_mapping_technique=0, displacement="0x5b2322082cc68f96")
+        mat = self.report["terrain_materials"]["9"] = dict(
+            verified=True, shading=shader, material="0xad5816e7fe1deae3", snow=snow)
+        self.prepare({"0x0000000000000001": str(self.file)})
+        info = self.report["terrain_blend"]
+        self.assertTrue(info["enabled"])
+        self.assertEqual(info["neutral_height_layers"], [9])
+        self.assertEqual(self.layers[2]["blend_mode"], 2)
+        with Image.open(self.layers[2]["displacement"]) as im:
+            self.assertEqual(im.getextrema()[0], (128, 128))
+        self.assertEqual(Path(self.layers[0]["displacement"]).read_bytes(), self.file.read_bytes())
+        mat["material"] = "other"
+        self.prepare({"0x0000000000000001": str(self.file)})
+        self.assertFalse(self.report["terrain_blend"]["enabled"])
+
     def test_arrays_preserve_semantics_resolution_and_order(self):
         a, b, c = [str(self.root / (s + ".png")) for s in "abc"]
         for file, size in [(a, 8), (b, 8), (c, 16)]:
@@ -86,17 +104,33 @@ class GroundBlendTest(unittest.TestCase):
         def line(name):
             return re.search(name + r' \+= FString::Printf\(TEXT\("([^"]+)"\)', content)[1].replace("\\n", "\n")
 
-        for slots in [[1], [1,2,3,4,5,6,7,9,10,11,12,13,14,15,22,23,24], list(range(1,32))]:
+        arctic = [1,3,4,5,6,7,9,12,13,16,18,19,20]
+        for slots in [[1], [1,2,3,4,5,6,7,9,10,11,12,13,14,15,22,23,24], arctic, list(range(1,32))]:
             inputs = "Texture2DArray GroundArray0, GroundArray1, GroundArray2, GroundArray3;\n"
+            modes = {}
+            if slots == arctic:
+                modes = {9: 2, 12: 2, 13: 3, 16: 2}
+                inputs += """
+#define HD2_SNOW 1
+#define Texture2DSample(T,S,uv) T.Sample(S,uv)
+Texture2D GroundGlints;
+SamplerState GroundGlintsSampler;
+float3 GroundGlintParams, GroundSurface, GroundFuzz;
+struct ViewData { float3 ViewForward; };
+struct PixelData { float3x3 TangentToWorld; float3 CameraVector; };
+ViewData ResolvedView;
+PixelData Parameters;
+"""
             inputs += "".join(f"float GroundW{i};\n" for i in slots)
             candidates = "".join(line("Candidates") % (i,i) for i in slots)
             cases = "".join(line("Cases") % (i,0,j,1,j,2 if j else 3,max(0,j-1),
-                                             int(i!=31),10 if i==12 else 0) for j,i in enumerate(slots))
+                                             modes.get(i,int(i!=31)),10 if i==12 else 0) for j,i in enumerate(slots))
             body = template.replace("HD2_CANDIDATES", candidates).replace("HD2_CASES", cases)
             shader = self.root / "ground.hlsl"
             shader.write_text(inputs + """
 SamplerState SharedWrap;
 float3 ground(float2 GroundGrid, inout float3 GroundNormal, inout float GroundAO, inout float GroundRough) {
+    float GroundSpec = 0;
 """ + body + """
 }
 float4 main(float2 uv : TEXCOORD0) : SV_Target {

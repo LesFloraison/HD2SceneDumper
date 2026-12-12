@@ -13,13 +13,17 @@ from unit_bindings import _thin
 
 
 POND = "0x706528f935cde9e3"
+RECT_POND = "0x9894214b0a055659"
+# Duplicate pass node, visible node, visible name and triangle corner count.
+POND_PARTS = {POND: (0xcb22a1ad, 0xb75e6b5f, "Circle", 90),
+              RECT_POND: (0xc48cc50a, 0xbc734954, "Plane", 6)}
 POD = "0x583ecde0d7718126"
 
 
 def _surface_helpers(model, resource, entries, nodes):
     """Separate a terrain cutter and a coincident secondary water pass."""
-    pond = resource.key == POND
-    expected = {0xcb22a1ad: 2, 0xb75e6b5f: 3} if pond else {0x55077c75: 80}
+    pond = POND_PARTS.get(resource.key)
+    expected = {pond[0]: 2, pond[1]: 3} if pond else {0x55077c75: 80}
     disk = {m.key: m for m in resource.meshes}
     if len(disk) != len(resource.meshes) or not expected.keys() <= disk.keys():
         return set()
@@ -47,14 +51,15 @@ def _surface_helpers(model, resource, entries, nodes):
                 ("0x88d9d34d", "content/fac_helldivers/hellpod/hellpod/hellpod_cutter")):
             return {"g_black_hole"}
         return set()
-    if info != {"0xcb22a1ad": ("0x18ec8ec3", "0x39cf7cb7bc93335a"),
-                "Circle": ("0x772fdbbf", "0xce2befb49cf24c0a")}:
+    helper = f"0x{pond[0]:08x}"
+    if info != {helper: ("0x18ec8ec3", "0x39cf7cb7bc93335a"),
+                pond[2]: ("0x772fdbbf", "0xce2befb49cf24c0a")}:
         return set()
     triangles = [model.array(p["attributes"]["POSITION"])[model.array(p["indices"]).ravel()]
                  for n,p,w in parts]
-    if (triangles[0].shape == (90, 3) and np.array_equal(*triangles)
+    if (triangles[0].shape == (pond[3], 3) and np.array_equal(*triangles)
             and np.array_equal(parts[0][2], parts[1][2])):
-        return {"0xcb22a1ad"}
+        return {helper}
     return set()
 
 
@@ -67,7 +72,7 @@ def extra_display_parts(model, resource, entries, nodes):
     """
     if not resource or not nodes or str(nodes.metadata.get("build")) != "25480438":
         return set()
-    if resource.key in (POD, POND):
+    if resource.key == POD or resource.key in POND_PARTS:
         return _surface_helpers(model, resource, entries, nodes)
     if resource.key not in ("0x4d1c334d294dfa97", "0x3c33cf10a26cbb3e"):
         return set()

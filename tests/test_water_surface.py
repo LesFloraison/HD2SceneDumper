@@ -199,6 +199,58 @@ class WaterTest(unittest.TestCase):
         self.assertEqual(result["vista_m"], -1.)
         self.assertEqual(result["source"], "runtime_water_surface")
 
+    def test_arctic_exterior_requires_disjoint_overrides_and_matching_zone_anchors(self):
+        n = 65
+        local = {1: (-10., {1, 2}), 2: (-501., {3, 4})}
+        catalog = {(0x101, "region_arctic_prime"): (-1., -1., {1, 2, 3, 4}, local)}
+        level = dict(version=1, status="ok", water_level_m=-1., cached_water_z_m=-1.,
+                     runtime_status="ok", runtime_water_z_m=-1., water_enabled=True,
+                     vista_water_level_m=-1., runtime_vista_water_z_m=-1., water_cutoff_ridge_level_m=-4.)
+        self.save("water", level)
+        self.save("terrain", dict(width=n, height=n, height_scale_m=1000, height_offset_m=-500,
+                  extent_m=2048, row_zero="+Y", levels_complete=True, zone_palette=[31, 35],
+                  projectors=["arctic_planet_generic_projector"], zone_width=n, zone_height=n,
+                  material_width=n, material_height=n))
+        self.save("stamps", dict(levels=[dict(hash="0x101")] + [
+            dict(hash=hex(i+1), pose=[0]*12 + [x, 0, 0, 1])
+            for i, x in enumerate([32, 64, 512, 544])]))
+        heights = np.full((n, n), 32000, dtype="<u2")
+        heights[12:-12, 12:-12] = 33000
+        heights[32, 32] = 32000
+        heights.tofile(self.root / "height.u16")
+        zones = np.full((n, n), 0x1f07f, dtype="<u4")
+        zones[3:-3, 3:-3] |= 1 << 27
+        zones[27:38, 27:38] = 0x1f07f
+        material = np.full((n, n), 0x4000000, dtype="<u4")
+        material[3:-3, 3:-3] = 0x8000000
+        material.tofile(self.root / "material.u32")
+        pose = np.eye(4)
+        scene = dict(build=25480438, units=[dict(hash="0x9ae6acc3e4785a55", pose=pose.ravel())])
+
+        def sample():
+            zones.tofile(self.root / "zone.u32")
+            with patch.object(water, "_catalog", return_value=catalog):
+                data = water.resolve_water(scene, self.root, self.cfg)
+                self.assertFalse(data["preview_recommended"])
+                boundary = water.arctic_boundary(scene, self.root, self.cfg, data)
+                json.dumps(data, allow_nan=False)
+                return boundary
+
+        exterior = sample()
+        self.assertTrue(exterior[7, 32])
+        self.assertFalse(exterior[32, 32])
+        pose[3, 1] = 700.
+        self.assertIsNone(sample())  # Removal plane now overlaps the coast.
+        pose[3, 1] = 0.
+        zones[32, 34] |= 1 << 27
+        self.assertIsNone(sample())  # Exclusive stamps now disagree on their slot.
+        zones[32, 34] = 0x1f07f
+        zones[10, 32] = 0x1f07f
+        self.assertIsNone(sample())  # Lower override touches the exterior.
+        zones[10, 32] |= 1 << 27
+        self.save("water", level | dict(runtime_vista_water_z_m=-2.))
+        self.assertIsNone(sample())
+
     def test_no_guess_from_grid_or_failed_runtime(self):
         self.save("water", dict(version=1, status="ok", water_level_m=-1.875, vista_water_level_m=None,
                                 runtime_status="missing", runtime_water_z_m=-4.5, water_enabled=True))

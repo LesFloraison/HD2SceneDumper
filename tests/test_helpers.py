@@ -43,3 +43,17 @@ class HelpersTest(unittest.TestCase):
             self.assertEqual(result["0xabc"], "known")
             self.assertEqual(result["0x620769fb47f74906"], "fog_volume_plane")
             self.assertEqual(result["0x07d297c39e0e01f1"], "beam_flare_volume")
+            self.assertEqual(result["0x9ae6acc3e4785a55"], "content/art_shared/meshes/water_remove_plane")
+            self.assertEqual(result["0x7bad9494107a4e9b"], "inverted_scalar_mask_plane")
+            self.assertEqual(result["0x11ee988c27bf8040"], "depth_fog_plane")
+            self.assertEqual(result["0x5a1af10627dab49c"], "custom_sky_proxy")
+            self.assertEqual(result["0x41e8414fb249707f"], "planet_ring_pass")
+            self.assertEqual(result["0x17ce3bf66798cdef"], "vista_smoke_pass_01")
+            self.assertEqual(result["0x603e0c4c068a8782"], "vista_smoke_pass_02")
+            self.assertEqual(result["0x84ccf61fdbd15291"], "landed_ship_shield_pass")
+            self.assertEqual(result["0x7ea558204d0ffc29"], "champion_shield_pass")
+            # Keep the corresponding physical models, both local pond
+            # surfaces, the sun and mixed-material rubble fully available.
+            for key in ("0xf5f3207ca1b3a5d6", "0xda40bb347c7447f2", "0x706528f935cde9e3",
+                        "0x9894214b0a055659", "0xe6beed40eb8deb78", "0x8129ebed6765f2d5"):
+                self.assertNotIn(key, result)

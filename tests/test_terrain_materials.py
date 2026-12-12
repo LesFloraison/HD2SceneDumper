@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from PIL import Image
 import terrain_materials as tm
+from terrain_shading import apply_shading
 
 
 def projector():
@@ -113,6 +115,50 @@ class TerrainMaterialsTest(unittest.TestCase):
             fallback = tm.resolve_terrain({}, {"biome": "deciduous"}, self.game, self.fd, self.cache)
             self.assertFalse(fallback[12]["verified"])
             self.assertEqual(fallback[12]["albedo"], "c.png")
+
+    def test_arctic_pnrb_maps_and_distinct_sampling_rates(self):
+        projector = "arctic_planet_specific_projector"
+        rows = {}
+        for slot, index, base, tile in [
+            (9, 3, "0x96eb0557e68fabdc", dict(snow_tile=.75)),
+            (13, 2, "0x856baaff700e93ce", dict(snow_tile_01=.2)),
+            (16, 3, "0x96eb0557e68fabdc", dict(snow_tile=.75)),
+        ]:
+            rows[str(slot)] = dict(snow=True, tiling=.25, name="snow", baked=False,
+                material=tm._SNOW_MATERIALS[slot][0], shading=dict(base_material=base, snow_index=index,
+                    uv_mapping_technique=0, glints="0x91a1cd28100d6a82", **tile))
+        slices = [self.game/f"{i}.png" for i in range(4)]
+        for i, path in enumerate(slices):
+            Image.new("RGBA", (4,4), (100+i,140,255,50+i)).save(path)
+        snow = dict(texture="snow_pnrb_array", glints="glitter.png", pnrb=slices,
+                    shader=dict(snow_base_color=[1, .5, 0], snow_roughness=.8),
+                    control_entity=33, resource_entity=34)
+
+        def resolve():
+            return tm.resolve_terrain(dict(build=25480438), dict(projectors=[projector]),
+                                      self.game, self.fd, self.cache, source=self.game)
+
+        with patch.object(tm, "_catalogue", return_value={projector: rows}), \
+                patch("snow_resources.resolve_snow", return_value=snow) as bindings:
+            result = resolve()
+            self.assertEqual(set(result), {9, 13, 16})
+            self.assertEqual(result[9]["albedo"], result[16]["albedo"])
+            for slot, rate in ((9,.140625), (13,.2), (16,.140625)):
+                item, layer = result[slot], {"slot": slot}
+                apply_shading(layer, item, {}, None, dict(build="25480438"))
+                self.assertTrue(layer["tiling_verified"])
+                self.assertAlmostEqual(layer["tiling"], rate)
+                index = 2 if slot == 13 else 3
+                with Image.open(item["albedo"]) as im:
+                    self.assertEqual(im.getpixel((0,0)), (255,188,0,50+index))
+                with Image.open(item["nar"]) as im:
+                    self.assertEqual(im.getpixel((0,0)), (100+index,140,255,204))
+            snow["shader"]["snow_base_color"][0] = .4
+            self.assertNotEqual(result[9]["albedo"], resolve()[9]["albedo"])
+            rows["9"]["shading"]["snow_index"] = 0
+            self.assertEqual(set(resolve()), {13,16})
+            bindings.return_value = None
+            self.assertEqual(resolve(), {})
 
     def test_legacy_fixture_uses_material_index_only_for_old_build(self):
         self.catalogue[self.specific]["12"]["material_index"] = 18

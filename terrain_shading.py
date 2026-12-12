@@ -41,6 +41,17 @@ _SHADERS_25480438 = {
         [25792, 50344, 80952, 110632, 137968, 162160, 185624]),
 }
 
+# Snow surface repeats come from snow_tile or snow_tile_01, separately
+# from the .1875 prepass displacement coordinates.
+_SNOW_25480438 = {
+    "0x96eb0557e68fabdc": _program(244514112, 117104,
+        "0d3c369638ba60f73f3dfcd8fd71ae1743ba93d78607c3377689cb5a099f6f1f",
+        [18512, 39960, 62696, 84664, 105024]),
+    "0x856baaff700e93ce": _program(222237504, 108256,
+        "1f6da25b4c7cd9ee4e68476f0177a76212553885689658d2d3c104b749b7ee66",
+        [18664, 38104, 59008, 79552, 97904]),
+}
+
 
 def apply_shading(layer, item, cfg, folder, report):
     """Apply verified UV and NAR conventions. Keep original source textures.
@@ -52,6 +63,8 @@ def apply_shading(layer, item, cfg, folder, report):
     shading = item.get("shading") or {}
     base = shading.get("base_material")
     program = _SHADERS_25480438.get(base) if str(report.get("build")) == "25480438" else None
+    if str(report.get("build")) == "25480438" and base in _SNOW_25480438 and item.get("snow"):
+        program = dict(_SNOW_25480438[base], repeats_per_metre=item["snow"]["repeats_per_metre"])
     evidence = report.setdefault("terrain_shading", {
         "programs": {}, "warnings": {}, "asset_color_grading_applied": False,
         "sampling_variant_verified": False, "trample_and_wetness_captured": False,
@@ -64,6 +77,8 @@ def apply_shading(layer, item, cfg, folder, report):
         item["tiling_verified"] = False
     else:
         evidence["programs"][base] = program
+        if base in _SNOW_25480438:
+            evidence["snow_subsurface_applied"] = False
         item.setdefault("projector_tiling", item["tiling"])
         # UE world Y mirrors Stingray Y. Flipping V cancels that reflection.
         # The shader negates tangent normal Y, so the UE green channel stays

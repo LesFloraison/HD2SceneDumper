@@ -82,6 +82,15 @@ class SpeedtreeMaterialsTest(unittest.TestCase):
             (bugs + "materials/m_scatter_spore_cluster", 255, 255),
             (moor + "m_moor_pinetree_set_atlas", 255, 103),
             (moor + "m_moor_pinetree_set_bark", 255, 1),
+            ("0xe5f466a93294a7af", 0, 17),
+            ("0x64ff7b1551df0566", 0, 17),
+            ("0x046e7e3888621796", 0, 1),
+            ("0xc102e8e1a4e4e0e2", 0, 1),
+            ("0x9b46d04b61985737", 0, 17),
+            ("0x179805dda1288663", 255, 17),
+            ("0x3551065a732c93f5", 255, 17),
+            ("0x03de26d406621a87", 255, 1),
+            ("0x550d6bd70fd1c9f8", 255, 1),
         )
         with TemporaryDirectory() as tmp:
             for name, x, alpha in samples:

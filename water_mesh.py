@@ -68,6 +68,62 @@ def _write(path, boxes, extent):
             tris.tofile(stream)
 
 
+def boundary_mask(wet):
+    """Four-connected exterior, only for grids with a fully submerged rim."""
+    if not (wet[0].all() and wet[-1].all() and wet[:, 0].all() and wet[:, -1].all()):
+        raise ValueError("Not an enclosed shoreline")
+    remaining = wet.copy()
+    queue = [(0, 0)]
+    runs = 0
+    while queue:
+        y, x = queue.pop()
+        row = remaining[y]
+        if not row[x]:
+            continue
+        # The arctic mission needs ~6700 runs. Never expand an arbitrary
+        # pathological checkerboard into millions of separate quads.
+        runs += 1
+        if runs > 100000:
+            raise ValueError("Boundary too fragmented for water preview")
+        left = np.flatnonzero(~row[:x])
+        right = np.flatnonzero(~row[x:])
+        lo = left[-1] + 1 if left.size else 0
+        hi = right[0] + x if right.size else wet.shape[1]
+        row[lo:hi] = False
+        for other in (y - 1, y + 1):
+            if 0 <= other < wet.shape[0]:
+                changes = np.diff(remaining[other, lo:hi], prepend=False, append=False)
+                queue.extend((other, lo + col) for col in np.flatnonzero(changes)[::2])
+    return wet & ~remaining
+
+
+def build_boundary_mesh(boundary, folder, level_m, extent_m):
+    """Use the regional level only on quads touching an exterior low sample.
+
+    Do not synthesize an R16 capture or fill isolated pools. Row zero
+    maps to UE -Y, as for a captured grid. The water mesh stops beneath
+    dry terrain where all four corners of a Landscape cell are dry.
+    """
+    n, m = boundary.shape
+    if n != m or not 2 <= n <= 4096 or boundary.dtype != bool or not -500 < level_m < 500:
+        raise ValueError("Malformed boundary preview")
+    cells = (boundary[:-1, :-1] | boundary[1:, :-1] | boundary[:-1, 1:] | boundary[1:, 1:])
+    wet = int(cells.sum())
+    if not 0 < wet < cells.size:
+        raise ValueError("Expected wet and dry terrain")
+    boxes = np.fromiter(_rectangles(cells), dtype=(np.float64, 5))
+    boxes[:, :4] = (boxes[:, :4] / (n-1) - .5) * 2048.
+    boxes[:, 4] = level_m
+    ring = _vista(2048., level_m, extent_m)
+    total = len(boxes) + len(ring)
+    output = Path(folder).resolve() / "SM_WaterSurface.mesh"
+    _write(output, np.vstack([boxes, ring]), 2048.)
+    return dict(key="SM_WaterSurface", geometry=str(output), materials=[dict(key="M_WaterPreview")],
+                rectangles=len(boxes), vista_rectangles=len(ring), vertices=4*total, triangles=2*total,
+                wet_cells=wet, dry_cells=cells.size-wet, inferred_boundary=True, level_m=level_m,
+                sampling="exterior_connected_terrain", gpu_sampling_verified=False)
+
+
 def build_water_mesh(surface, folder, vista_m=None, extent_m=None):
     """Return a world-space UE mesh, or None when all interior cells are dry.
 

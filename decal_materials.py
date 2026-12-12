@@ -19,12 +19,16 @@ _STANDARD = "0xec555165044bb60a"
 _BLOOD = "0x5d3301599a0e6f16"
 _ATLAS = "0x037ba98bc7ac9111"
 _POM_BLEND = "0xbb44ea174c658f52"
+_SCALED_ATLAS = "0x5a3b962d319741f2"
+_LINE = "0x3d6366f721edd623"
 _MAPS = {
     _SCORCH: ("color_map",),
     _STANDARD: ("base_color_metal_map", "opacity_clip_map"),
     _BLOOD: ("blood_tiler", "blood_lut", "blood_scalar_field"),
     _ATLAS: ("color_map",),
     _POM_BLEND: ("color_map",),
+    _SCALED_ATLAS: ("color_map",),
+    _LINE: ("color_map",),
 }
 _PARAMS = {
     _SCORCH: ("tex_is_greyscale", "alpha_multiplier"),
@@ -33,6 +37,8 @@ _PARAMS = {
              "second_opacity_influence", "tiling_factor", "dryness_amount"),
     _ATLAS: ("atlas_select", "Atlas_size_ratio", "selected_scale", "selected_offset"),
     _POM_BLEND: ("atlas_select", "Atlas_size_ratio", "luminosity_opacity", "depth"),
+    _SCALED_ATLAS: ("atlas_select", "Atlas_size_ratio", "selected_scale", "selected_offset"),
+    _LINE: ("use_normal_map", "use_normal_map_alpha", "alpha_multiplier"),
 }
 
 
@@ -138,6 +144,48 @@ def _atlas_tile(color, params):
     return color[row*(h//4):(row + size)*(h//4), col*(w//4):(col + size)*(w//4)]
 
 
+def _scaled_atlas(color, params):
+    """Bake repeated projected UVs into the clamped UE decal rectangle."""
+    # PS 0x796b2a41 / 0xd45ea317. Offset precedes scale, and the
+    # complete atlas wraps. Even an integer offset can shift the image.
+    h, w = color.shape[:2]
+    select, span = params["atlas_select"], params["Atlas_size_ratio"]
+    sx, sy = params["selected_scale"]
+    ox, oy = params["selected_offset"]
+    if (color.shape[2] != 4 or w % 4 or h % 4 or select not in range(16)
+            or span not in range(1, 5) or not (0 < sx <= 8 and 0 < sy <= 8)
+            or not (abs(ox) <= 64 and abs(oy) <= 64)):
+        raise ValueError("Unsupported repeated decal projection")
+
+    # Round up at native texel density so the resulting UE texture gets
+    # a mip chain, even for thin strips and fractional repeats.
+    def size(length, scale):
+        n = max(1, round(length * span * .25 * scale))
+        return 1 << (n - 1).bit_length()
+
+    width, height = size(w, sx), size(h, sy)
+    if max(width, height) > 8192 or width * height > 1 << 24:
+        raise ValueError("Oversized repeated decal projection")
+    u = (np.arange(width, dtype="f")[None, :] + .5) / width
+    v = (np.arange(height, dtype="f")[:, None] + .5) / height
+    u = (u * (span * .25) + select * .25 + ox) * sx
+    v = (v * (span * .25) + (select // 4) * .25 + oy) * sy
+    # Follow the other color atlases' sRGB assumption. Filter RGB in
+    # linear space and alpha independently, as in a texture sample.
+    ramp = np.arange(256, dtype="f") / 255
+    linear = np.where(ramp <= .04045, ramp / 12.92, ((ramp + .055) / 1.055)**2.4)
+    source = np.empty(color.shape, dtype="f")
+    source[..., :3] = linear[color[..., :3]]
+    source[..., 3] = color[..., 3] / 255.
+    result = np.empty((height, width, 4), dtype="u1")
+    for start in range(0, height, 32):
+        sample = _bilinear(source, u, v[start:start+32], wrap=True)
+        rgb = sample[..., :3]
+        sample[..., :3] = np.where(rgb <= .0031308, rgb*12.92, 1.055*rgb**(1/2.4) - .055)
+        result[start:start+32] = np.rint(255 * np.clip(sample, 0, 1))
+    return result
+
+
 def _bake(base, images, params):
     """Return straight RGBA. UE decodes the RGB bytes as sRGB and alpha as linear."""
     notes = ["normal_and_surface_response_omitted"]
@@ -150,6 +198,19 @@ def _bake(base, images, params):
         rgb, alpha = color[..., :3] / 255, color[..., 3] / 255
         strength = params["alpha_multiplier"]
         notes.append("angle_and_depth_fade_omitted")
+    elif base == _LINE:
+        # PS 0xa7b6ef46 / 0x60b9fe2e. Instanced VS 0xa1875855 supplies
+        # white tint. Per-instance opacity can supersede the disk default.
+        color = images["color_map"]
+        if (color.shape[2] != 4 or params["use_normal_map"] != 0 or
+                params["use_normal_map_alpha"] != 0 or params["alpha_multiplier"] != 1):
+            raise ValueError("Unsupported line decal variant")
+        notes += ["base_color_srgb_assumed", "angle_and_depth_fade_omitted",
+                  "instance_opacity_default"]
+        return color, notes
+    elif base == _SCALED_ATLAS:
+        notes += ["base_color_srgb_assumed", "wrapped_projection_mip_zero"]
+        return _scaled_atlas(images["color_map"], params), notes
     elif base == _STANDARD:
         # PS 0x88208a26 / 0x66f89e15 uses the clip map's R independently
         # of base_color_metal_map.a, which contains metallic.

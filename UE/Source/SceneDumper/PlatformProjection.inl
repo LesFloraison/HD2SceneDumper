@@ -1,5 +1,5 @@
 // Platform kit PS 0x7cf2e6ec. Retain the near projection at all distances.
-// The global weather pass and per-instance wetness are unavailable here.
+// Static coverage only. Per-instance wetness and dirt are unavailable.
 TEXT(R"SHADER(
 #if HD2_PLATFORM_SIDE
 float3 baseTint = float3(.1608, .1451, .1255);
@@ -45,5 +45,20 @@ PlatformRough = .045 + .955 * saturate(.75 + roughScale*(value + 2*surface.a - 1
 float blend = 2*surface.b - 1;
 float3 tint = lerp(baseTint, secondaryTint, saturate(blend));
 tint = lerp(tint, tertiaryTint, saturate(-blend));
-return saturate(tint - .05*value);
+float3 albedo = saturate(tint - .05*value);
+#if HD2_PLATFORM_COVER
+float2 coverUV = P.xy * float2(1,-1) * CoverLocal.z;
+float4 snow = Texture2DSample(CoverAlbedo,CoverAlbedoSampler,coverUV);
+float4 nar = Texture2DSample(CoverNAR,CoverNARSampler,coverUV);
+float3 ns = normalize(normalWS);
+float up = saturate((clamp(ns.z,-.5,1)+.5)/1.5 - (1-CoverLocal.x) - .25*(1-snow.a));
+float amount = saturate(saturate(up*2*CoverLocal.y*snow.a - (1-CoverGlobal.x))*CoverGlobal.y);
+float2 delta = nar.xy*2-1;
+float3 fine = float3(delta,sqrt(saturate(1-dot(delta,delta))));
+ns = normalize(lerp(ns,fine,saturate(amount*CoverGlobal.z)));
+PlatformNormal = normalize(mul(Parameters.TangentToWorld, ns*float3(1,-1,1)));
+PlatformRough = lerp(PlatformRough,.045+.955*nar.a,amount);
+albedo = lerp(albedo,snow.rgb,amount);
+#endif
+return albedo;
 )SHADER")
