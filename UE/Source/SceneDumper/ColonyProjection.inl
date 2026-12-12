@@ -49,10 +49,15 @@ float3 N = Parameters.TangentToWorld[2] * float3(1,-1,1);
 float3 a = abs(N);
 int axis = a.x > a.y ? (a.x > a.z ? 0 : 2) : (a.y > a.z ? 1 : 2);
 float2 uv = (axis == 0 ? P.yz : (axis == 1 ? P.xz : P.xy)) * p.z;
-float4 detail = 2 * Texture2DSample(ColonyDetail, ColonyDetailSampler, uv / 4.0) - 1;
-float4 surf = 2 * Texture2DSample(ColonySurface, ColonySurfaceSampler, uv / 2.0) - 1;
+#if HD2_CITY_TILES
+const float2 periods = float2(8.0,8.0);
+#else
+const float2 periods = float2(4.0,2.0);
+#endif
+float4 detail = 2 * Texture2DSample(ColonyDetail, ColonyDetailSampler, uv / periods.x) - 1;
+float4 surf = 2 * Texture2DSample(ColonySurface, ColonySurfaceSampler, uv / periods.y) - 1;
 #if HD2_COLONY_VARIANT
-float4 firstSurface = 2 * Texture2DSample(ColonyFirst, ColonyFirstSampler, uv / 2.0) - 1;
+float4 firstSurface = 2 * Texture2DSample(ColonyFirst, ColonyFirstSampler, uv / periods.y) - 1;
 if (p.w == 1) surf = firstSurface;
 #endif
 if (p.w == 0) surf = 0;

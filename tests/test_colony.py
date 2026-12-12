@@ -61,8 +61,43 @@ class TrimModel:
             self.images["texture_lut"] = lut
         return self
 
+    def city(self):
+        self.building("base_01")
+        self.extra.update(filediver_material_name=colony._CITY, global_detail_tile=[8],
+                          global_surface_tile=[8], material_04_tile_multiplier=[1])
+        self.doc["images"][0]["name"] = "0xe01bc6da4363fc85"
+        self.doc["images"][1]["name"] = "0xefc703114bb487f5"
+        self.images["texture_lut"][3, 0] = [242, 242, 241]
+        return self
+
 
 class ColonyTest(unittest.TestCase):
+    def test_rubble_keeps_trim_and_masks_only_recognized_auxiliary_slot(self):
+        from glb import Model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            model = Model.__new__(Model)
+            model.path = directory / "ruin.unit.glb"
+            root = {"hash": "0x82ec46e6ea6dedc6.unit"}
+            mask = {"filediver_material_name": "0xc3eade135b53a48f"}
+            trim = {"filediver_material_name": colony._MATERIAL}
+            model.doc = dict(scenes=[dict(nodes=[0])], nodes=[dict(extras=root)],
+                             materials=[dict(extras=mask), dict(extras=trim)])
+            rec = model.material(0, directory)
+            self.assertEqual(rec["source"], "ruin_mask_helper")
+            self.assertTrue(rec["masked"])
+            self.assertEqual(rec["cutoff"], .5)
+            with Image.open(rec["albedo"]) as img:
+                self.assertEqual(img.getpixel((0, 0))[3], 0)
+            self.assertFalse(colony.apply_colony(model, dict(albedo="real.png"), mask, directory))
+            self.assertFalse(colony.apply_colony(model, {}, mask | dict(texture_map=1), directory))
+            root["hash"] = "unknown.unit"
+            self.assertEqual(model.material(0, directory)["source"], "constant")
+            root["hash"] = "0x8129ebed6765f2d5.unit"
+            model.doc["materials"].pop()
+            self.assertEqual(model.material(0, directory)["source"], "constant")
+
     def test_original_ao_and_second_surface_slice(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -119,6 +154,58 @@ class ColonyTest(unittest.TestCase):
                 np.testing.assert_array_equal(np.asarray(im), model.images["texture_lut"])
             with Image.open(maps["surface0"]) as im:
                 np.testing.assert_array_equal(np.asarray(im), model.images["surface_data_array"][:2])
+
+    def test_city_stairs_have_distinct_nac_and_projection_periods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            trim, city = TrimModel(), TrimModel().city()
+            Image.fromarray(trim.images["NAC"]).save(directory / colony._NAC)
+            base, stairs = {}, {}
+            self.assertTrue(colony.apply_colony(trim, base, trim.extra, directory))
+            self.assertTrue(colony.apply_colony(city, stairs, city.extra, directory))
+            self.assertNotIn("city_tiles", base["colony"])
+            maps = stairs["colony"]
+            self.assertTrue(maps["city_tiles"])
+            self.assertEqual(maps["palette_selection"], "column_mean")
+            self.assertEqual(maps["surface"], base["colony"]["surface"])
+            self.assertFalse(maps["original_ao"])
+            self.assertNotEqual(maps["nac"], base["colony"]["nac"])
+            self.assertEqual(maps["rows"][3][2:4], [1, 1])
+            for key in ("global_surface_tile", "global_detail_tile"):
+                self.assertFalse(colony.apply_colony(city, {}, city.extra | {key: [4]}, directory))
+            city.images["texture_lut"][4, 1] = 158
+            self.assertFalse(colony.apply_colony(city, {}, city.extra, directory))
+            city.images["texture_lut"][4, 1] = 4
+            city.doc["images"][1]["name"] = colony._MAPS["NAC"]
+            self.assertFalse(colony.apply_colony(city, {}, city.extra, directory))
+
+    @patch("terrain_materials._run")
+    @patch.object(colony, "_NAC_SIZE", (2, 8))
+    @patch.object(colony, "_CITY_NAC_SIZE", (1, 4))
+    def test_stage_city_and_colony_nac_independently(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "game" / "data").mkdir(parents=True)
+            cfg = dict(game=root / "game", filediver=root / "fd.exe")
+            models = {}
+            for index, name in enumerate((colony._CITY, colony._BASE)):
+                path = root / f"{index}.glb"
+                body = name.encode()
+                path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, len(body)+20, len(body), b"JSON") + body)
+                models["unit", index] = path
+
+            def extract(game, fd, out, kind, resource, *args):
+                size = (1, 4) if resource == "0xefc703114bb487f5" else (2, 8)
+                Image.new("RGBA", size).save(out / "trim_nac.png")
+
+            run.side_effect = extract
+            self.assertTrue(colony.prepare_colony(root, cfg, root, models))
+            self.assertEqual(run.call_count, 2)
+            city, rec = TrimModel().city(), {}
+            self.assertTrue(colony.apply_colony(city, rec, city.extra, root))
+            self.assertTrue(rec["colony"]["original_ao"])
+            with Image.open(rec["colony"]["nac"]) as im:
+                self.assertEqual(im.size, (1, 4))
 
     def test_skip_unsupported_building_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:

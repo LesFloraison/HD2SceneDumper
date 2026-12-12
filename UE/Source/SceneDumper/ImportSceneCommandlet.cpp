@@ -390,6 +390,9 @@ struct FBuilder
             }
             Expr->Code.ReplaceInline(TEXT("HD2_COLONY_VARIANT"),bVariant ? TEXT("1") : TEXT("0"));
             Expr->Code.ReplaceInline(TEXT("HD2_COLONY_TABLES"),*Tables);
+            bool bCityTiles = false;
+            Data->TryGetBoolField(TEXT("city_tiles"),bCityTiles);
+            Expr->Code.ReplaceInline(TEXT("HD2_CITY_TILES"),bCityTiles ? TEXT("1") : TEXT("0"));
             FString Selection;
             const bool bMean = Data->TryGetStringField(TEXT("palette_selection"),Selection)
                 && Selection==TEXT("column_mean");
@@ -710,13 +713,8 @@ struct FBuilder
         return Save(M) ? M : nullptr;
     }
 
-    bool Water(const FJson& Data)
+    bool WaterMaterial(const FJson& Data)
     {
-        const double Size = Data->GetNumberField(TEXT("extent_m"));
-        const FJson* Grid;
-        const bool bGrid = Data->TryGetObjectField(TEXT("mesh"),Grid);
-        const double Z = bGrid ? 0. : Data->GetNumberField(TEXT("level_m")) * 100.;
-        if (!(Size>0 && Size<=100000) || !FMath::IsFinite(Z)) return false;
         auto* M = NewAsset<UMaterial>(Folder / TEXT("Materials"),TEXT("M_WaterPreview"));
         M->SetShadingModel(MSM_SingleLayerWater);
         M->bUsedWithInstancedStaticMeshes = true;
@@ -770,6 +768,17 @@ struct FBuilder
         M->PostEditChange();
         if (!Save(M)) return false;
         Materials.Add(TEXT("M_WaterPreview"),M);
+        return true;
+    }
+
+    bool Water(const FJson& Data)
+    {
+        const double Size = Data->GetNumberField(TEXT("extent_m"));
+        const FJson* Grid;
+        const bool bGrid = Data->TryGetObjectField(TEXT("mesh"),Grid);
+        const double Z = bGrid ? 0. : Data->GetNumberField(TEXT("level_m")) * 100.;
+        if (!(Size>0 && Size<=100000) || !FMath::IsFinite(Z) || !WaterMaterial(Data)) return false;
+        auto* M = Materials.FindChecked(TEXT("M_WaterPreview"));
         auto* Plane = bGrid ? Mesh(*Grid) : LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Plane.Plane"));
         if (!Plane) return false;
         auto* A = World->SpawnActor<AStaticMeshActor>(FVector(0.,0.,Z),FRotator::ZeroRotator);
@@ -957,7 +966,11 @@ struct FBuilder
         A->SetActorLabel(Row->GetStringField(TEXT("label")));
         A->SetFolderPath(TEXT("Decals"));
         A->Tags.Add(FName(*Row->GetStringField(TEXT("hash"))));
-        A->SetActorTransform(FTransform(DecalPose(Row)));
+        const FMatrix Pose = DecalPose(Row);
+        A->SetActorTransform(FTransform(Pose));
+        // FQuat::Rotator snaps near-vertical projection axes to +/-90 deg.
+        // The root's serialized rotator must retain the actual small tilt.
+        A->GetDecal()->SetRelativeRotationExact(Pose.GetMatrixWithoutScale().Rotator());
         // The captured mesh is a one metre cube, already scaled by the unit.
         A->GetDecal()->DecalSize = FVector(50.);
         A->GetDecal()->SetDecalMaterial(Mat);
@@ -1189,6 +1202,12 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
         {
             if (FMath::Abs(double(Light->LightSourceAngle)-Angle)>1.e-5) return false;
             UE_LOG(LogSceneDumper,Display,TEXT("Verified sun diameter %.6f degrees"),Angle);
+            bool bMeshDisc = false;
+            if (Data->TryGetBoolField(TEXT("mesh_sun_disc"),bMeshDisc) && bMeshDisc)
+            {
+                if (!Light->GetAtmosphereSunDiskColorScale().Equals(FLinearColor::Black)) return false;
+                UE_LOG(LogSceneDumper,Display,TEXT("Verified suppression of duplicate atmospheric sun disc"));
+            }
         }
     }
     TMap<FString,UInstancedStaticMeshComponent*> Loaded, Hidden;
@@ -1202,6 +1221,18 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
             if (!C->GetStaticMesh() || Table.Contains(C->GetStaticMesh()->GetName())) return false;
             Table.Add(C->GetStaticMesh()->GetName(),C);
         }
+    }
+    const FJson* LocalWater;
+    if (Data->TryGetObjectField(TEXT("local_water_material"),LocalWater))
+    {
+        if (Data->HasField(TEXT("water"))) return false;
+        for (TActorIterator<AStaticMeshActor> It(World);It;++It)
+            if (It->ActorHasTag(FName(TEXT("HD2Water")))) return false;
+        auto* Pond = Loaded.FindRef((*LocalWater)->GetStringField(TEXT("asset")));
+        auto* Mat = Pond ? Pond->GetMaterial(0) : nullptr;
+        if (!Mat || Mat->GetName()!=TEXT("M_WaterPreview") ||
+            !Mat->GetMaterial()->GetShadingModels().HasShadingModel(MSM_SingleLayerWater)) return false;
+        UE_LOG(LogSceneDumper,Display,TEXT("Verified pond material without a global water plane"));
     }
     const TArray<TSharedPtr<FJsonValue>>* Stamps;
     if (Data->TryGetArrayField(TEXT("stamps"),Stamps))
@@ -1283,19 +1314,36 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
     {
         TMap<FString,ADecalActor*> Actors;
         for (TActorIterator<ADecalActor> It(World);It;++It) Actors.Add(It->GetActorLabel(),*It);
-        if (Actors.Num()!=Decals->Num()) return false;
+        if (Actors.Num()!=Decals->Num())
+        {
+            UE_LOG(LogSceneDumper,Error,TEXT("Loaded %d decal labels, expected %d"),Actors.Num(),Decals->Num());
+            return false;
+        }
+        bool bValidDecals = true;
         for (const auto& V : *Decals)
         {
             const auto& Row = V->AsObject();
             auto* A = Actors.FindRef(Row->GetStringField(TEXT("label")));
+            if (Row->GetArrayField(TEXT("pose")).Num()!=16) return false;
             if (!A || !A->ActorHasTag(*Row->GetStringField(TEXT("hash"))) ||
-                Row->GetArrayField(TEXT("pose")).Num()!=16 ||
                 !A->GetTransform().ToMatrixWithScale().Equals(DecalPose(Row),1.e-4) ||
-                !A->GetDecal()->DecalSize.Equals(FVector(50.))) return false;
+                !A->GetDecal()->DecalSize.Equals(FVector(50.)))
+            {
+                UE_LOG(LogSceneDumper,Error,TEXT("Decal transform or metadata mismatch %s. Expected %s, got %s"),
+                    *Row->GetStringField(TEXT("label")), *DecalPose(Row).ToString(),
+                    A ? *A->GetTransform().ToMatrixWithScale().ToString() : TEXT("missing"));
+                bValidDecals = false;
+                continue;
+            }
             auto* Mat = A->GetDecal()->GetDecalMaterial();
             if (!Mat || Mat->GetName()!=Row->GetObjectField(TEXT("material"))->GetStringField(TEXT("key"))
-                || Mat->GetMaterial()->MaterialDomain!=MD_DeferredDecal) return false;
+                || Mat->GetMaterial()->MaterialDomain!=MD_DeferredDecal)
+            {
+                UE_LOG(LogSceneDumper,Error,TEXT("Decal material mismatch %s"),*A->GetActorLabel());
+                bValidDecals = false;
+            }
         }
+        if (!bValidDecals) return false;
         UE_LOG(LogSceneDumper,Display,TEXT("Verified %d projected decals"),Actors.Num());
     }
     const FJson* Ground;
@@ -1414,6 +1462,8 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
     if (Data->TryGetObjectField(TEXT("terrain"),Ground) && !Builder.Terrain(*Ground)) return 5;
     const FJson* Water;
     if (Data->TryGetObjectField(TEXT("water"),Water) && !Builder.Water(*Water)) return 12;
+    if (Data->TryGetObjectField(TEXT("local_water_material"),Water) &&
+        (Data->HasField(TEXT("water")) || !Builder.WaterMaterial(*Water))) return 12;
     for (const auto& Entry : Data->GetArrayField(TEXT("assets")))
     {
         UE_LOG(LogSceneDumper,Display,TEXT("Building %s"),*Entry->AsObject()->GetStringField(TEXT("key")));
@@ -1455,6 +1505,9 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
     double Angle;
     if (Data->TryGetNumberField(TEXT("sun_angle"),Angle))
         CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent())->SetLightSourceAngle(Angle);
+    bool bMeshDisc = false;
+    if (Data->TryGetBoolField(TEXT("mesh_sun_disc"),bMeshDisc) && bMeshDisc)
+        CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent())->SetAtmosphereSunDiskColorScale(FLinearColor::Black);
     auto* Sky = World->SpawnActor<ASkyLight>();
     Sky->SetActorLabel(TEXT("Preview Sky"));
     Sky->GetLightComponent()->SetMobility(EComponentMobility::Movable);

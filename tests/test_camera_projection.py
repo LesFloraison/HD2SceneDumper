@@ -72,6 +72,27 @@ class ProjectionTests(unittest.TestCase):
         self.assertAlmostEqual(result["vertical_fov_degrees"], 55, places=5)
         self.assertEqual(self.scene["camera"], archived)
 
+    def test_distant_overhead_camera_does_not_discard_unique_perspective_lens(self):
+        self.moving_camera(shift=4.8e-7, degrees=0)
+        top = dict(self.camera, projection_type=0, frustum_mode=1, near=1, far=1001,
+                   pose=[1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 501, 1])
+        self.metadata["camera_units"].insert(0, dict(unit=17, count=1, cameras=[top]))
+        self.metadata["validated_camera_count"] = 2
+        result = self.result()
+        self.assertEqual(result["projection_source"], "nearby_unique_perspective")
+        self.assertEqual(result["excluded_orthographic_cameras"], 1)
+        self.assertEqual(result["camera_unit"], 11)
+        self.assertAlmostEqual(result["pose_delta_mm"], .00048)
+        self.assertAlmostEqual(result["vertical_fov_degrees"], 55, places=5)
+        self.assertFalse(result["active_camera_verified"])
+        for kind, mode in ((1, 0), (0, 2), (None, 1), (False, 1)):
+            top.update(projection_type=kind, frustum_mode=mode)
+            self.assertEqual(self.result(), {})
+        top.update(projection_type=0, frustum_mode=1, pose=self.camera["pose"])
+        self.assertEqual(self.result(), {})
+        top.update(matches_last_render=True, pose=self.scene["camera"])
+        self.assertEqual(self.result(), {})
+
     def test_reject_far_foreign_and_nonroot_camera(self):
         for shift, degrees in [(.0052, 0), (0, .11)]:
             self.moving_camera(shift, degrees)

@@ -3,8 +3,36 @@
 import math
 
 
-def resolve_sun(scene):
-    """Use a light at the origin only when its axis agrees with a sun disc."""
+def _time_of_day_disc(direction, discs, values):
+    """Verify the two distinct axes used near the horizon in this build.
+
+    The light unit follows atmosphere_light_direction. The visible sphere
+    follows flare_light_direction, which bisects the atmospheric and solar
+    directions. Require all three relations instead of widening the 2° gate.
+    """
+    atmosphere, solar, flare = (values.get(key + "_light_direction")
+                                for key in ("atmosphere", "sun", "flare"))
+    for axis in (atmosphere, solar, flare):
+        if (not isinstance(axis, list) or len(axis) != 3
+                or not all(type(v) in (float, int) and math.isfinite(v) for v in axis)
+                or abs(math.hypot(*axis) - 1) > 1e-5):
+            return None
+    midpoint = [x + y for x, y in zip(atmosphere, solar)]
+    length = math.hypot(*midpoint)
+    if length < 1e-5 or math.dist(atmosphere, direction) > 1e-5:
+        return None
+    midpoint_error = math.dist([v / length for v in midpoint], flare)
+    matches = [(uid, axis) for uid, axis in discs if math.dist(axis, flare) <= 1e-5]
+    if midpoint_error > 1e-5 or len(matches) != 1:
+        return None
+    uid, axis = matches[0]
+    return dict(sun_unit=uid, disc_direction=[axis[0], -axis[1], axis[2]],
+                midpoint_error=midpoint_error, disc_flare_error=math.dist(axis, flare),
+                separation_degrees=math.degrees(2*math.asin(min(1., math.dist(direction, axis)/2))))
+
+
+def resolve_sun(scene, time_of_day=None):
+    """Use an origin light corroborated by the visible sphere or the CPU axes."""
     result = dict(direction_source="preview", photometry_captured=False)
     if str(scene.get("build")) != "25480438":
         return result
@@ -30,9 +58,15 @@ def resolve_sun(scene):
     if len(sources) != 1 or not discs:
         return result
     light, direction = sources[0]
+    x, y, z = direction
+    if time_of_day:
+        pair = _time_of_day_disc(direction, discs, time_of_day)
+        if pair:
+            result.update(direction_source="light_source_and_time_of_day", light_unit=light,
+                          sun_direction=[x, -y, z], **pair)
+            return result
     cos_angle, sun = max((sum(x*y for x, y in zip(direction, axis)), uid) for uid, axis in discs)
     if cos_angle >= math.cos(math.radians(2)):
-        x, y, z = direction
         result.update(direction_source="light_source_and_sun_disc", light_unit=light,
                       sun_unit=sun, sun_direction=[x, -y, z],
                       separation_degrees=math.degrees(math.acos(min(1., cos_angle))))

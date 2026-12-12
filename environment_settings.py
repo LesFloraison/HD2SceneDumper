@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import struct
 
+from lighting import resolve_sun
 from terrain_materials import _resource
 
 
@@ -248,7 +249,7 @@ def _fog_digest(props):
 
 
 def _fog_reference(result, keys):
-    """Identify the weather-driven contributor without inferring blend weights."""
+    """Identify a dynamic contributor without inferring blend weights."""
     groups = result["components"]
     weather = groups.get("weather_settings", [])
     if len(weather) != 1:
@@ -256,11 +257,23 @@ def _fog_reference(result, keys):
     tint = weather[0]["values"].get("weather_effect_color")
     if not _vector(tint, 4):
         return
+    fogs = groups.get("fog", [])
+    static = [f for f in fogs if "matching_static_asset" in f]
     matches = []
-    for row in groups.get("fog", []):
+    for row in fogs:
         entity, values = row["entity"], row["values"]
-        if ("height_fog_ue" not in row or values.get("fog_enabled") is not True or
-                values.get("fog_color") != tint or values.get("near_ground_fog_color") != tint):
+        if ("height_fog_ue" not in row or values.get("fog_enabled") is not True
+                or "matching_static_asset" in row):
+            continue
+        colors = (values.get("fog_color"), values.get("near_ground_fog_color"))
+        if not all(_vector(color, 4) and min(color[:3]) >= 0 for color in colors):
+            continue
+        weather_match = all(color == tint for color in colors)
+        # The near-ground, global fog and particle tints can all differ.
+        # In that case require the other contributor to be the known
+        # standalone Fog asset (all 30 values, not just its property IDs).
+        if not weather_match and not (len(fogs) == 2 and len(static) == 1
+                                      and static[0]["entity"] != entity and not result["rejected"]):
             continue
         verified = 0
         for short, extra in _DYNAMIC_EXTRA.items():
@@ -270,13 +283,17 @@ def _fog_reference(result, keys):
                 break
             verified += len(expected)
         else:
-            matches.append((entity, verified))
+            matches.append((entity, verified, weather_match))
     if len(matches) == 1:
-        entity, verified = matches[0]
+        entity, verified, weather_match = matches[0]
         result.update(fog_reference_entity=entity,
                       fog_evidence=dict(template_asset=_DYNAMIC, asset_id=_resource(_DYNAMIC),
                                         matched_templates=sorted(_DYNAMIC_EXTRA), matched_property_ids=verified,
+                                        weather_color_match=weather_match,
                                         weather_color_entity=weather[0]["entity"], final_weight_known=False))
+        if not weather_match:
+            result["fog_evidence"].update(excluded_static_entity=static[0]["entity"],
+                                          excluded_static_asset=static[0]["matching_static_asset"])
 
 
 def _number(x):
@@ -381,7 +398,7 @@ def _direction_error(ue, game):
     return math.degrees(math.acos(max(-1., min(1., cosine))))
 
 
-def _disc_angle(source, sun, angular_size, evidence):
+def _disc_angle(source, sun_unit, reference_axis, angular_size, evidence):
     """Verify milliradians of angular radius against the captured unit sphere."""
     if not _number(angular_size) or not 0 < angular_size < math.pi * 500:
         return None
@@ -389,7 +406,7 @@ def _disc_angle(source, sun, angular_size, evidence):
         scene = json.loads((source / "scene.json").read_bytes())
         if str(scene["build"]) != "25480438":
             return None
-        discs = [u for u in scene["units"] if u.get("level") == 0 and u["id"] == sun["sun_unit"]
+        discs = [u for u in scene["units"] if u.get("level") == 0 and u["id"] == sun_unit
                  and u.get("hash") == "0xe6beed40eb8deb78"]
         if len(discs) != 1 or not _vector(discs[0]["pose"], 16):
             return None
@@ -401,7 +418,7 @@ def _disc_angle(source, sun, angular_size, evidence):
         if not (0 < radius < distance and max(radii) - min(radii) < radius*.001):
             return None
         axis = [-x/distance for x in pose[12:15]]
-        separation = _direction_error(sun["sun_direction"], axis)
+        separation = _direction_error(reference_axis, axis)
         if separation is None or separation > 2:
             return None
         measured = math.asin(radius/distance) * 1000
@@ -416,7 +433,8 @@ def _disc_angle(source, sun, angular_size, evidence):
 
 def _sun(source, sun, result):
     rows = result["components"].get("time_of_day_utility", [])
-    if len(rows) != 1 or sun.get("direction_source") != "light_source_and_sun_disc":
+    paired = sun.get("direction_source") == "light_source_and_time_of_day"
+    if len(rows) != 1 or not (paired or sun.get("direction_source") == "light_source_and_sun_disc"):
         return
     values = rows[0]["values"]
     evidence = result["sun_evidence"] = dict(entity=rows[0]["entity"], direction_verified=False)
@@ -424,18 +442,29 @@ def _sun(source, sun, result):
         if key in values:
             error = _direction_error(sun.get("sun_direction"), values[key])
             evidence[key + "_error_degrees"] = error
-            if error is None or error > 2:
+            if error is None or (not paired and error > 2):
                 return
+    disc_reference = sun.get("sun_direction")
+    if paired:
+        # The actual light controls shadows, the flare controls the sky disc.
+        flare = values.get("flare_light_direction")
+        disc_error = _direction_error(sun.get("disc_direction"), flare)
+        light_error = evidence.get("atmosphere_light_direction_error_degrees")
+        evidence["disc_flare_error_degrees"] = disc_error
+        if disc_error is None or light_error is None or max(disc_error, light_error) > .001:
+            return
+        disc_reference = [flare[0], -flare[1], flare[2]]
     if "sun_light_direction" not in values:
         return
     evidence["direction_verified"] = True
     color = values.get("sun_light_color")
     if _vector(color, 4) and min(color[:3]) >= 0 and max(color[:3]) > 0:
-        result["sun_color_linear"] = color[:3]
         atmosphere = values.get("atmosphere_light_color")
         evidence.update(rgb_key="0xed74c69c", rgb_w=color[3],
                         matches_atmosphere_rgb=_vector(atmosphere, 4) and atmosphere[:3] == color[:3])
-    diameter = _disc_angle(source, sun, values.get("sun_angular_size"), evidence)
+        if not paired or evidence["matches_atmosphere_rgb"]:
+            result["sun_color_linear"] = color[:3]
+    diameter = _disc_angle(source, sun.get("sun_unit"), disc_reference, values.get("sun_angular_size"), evidence)
     if diameter is not None:
         result["sun_angular_diameter_degrees"] = diameter
 
@@ -485,3 +514,14 @@ def resolve_environment(source, sun):
     if isinstance(sun, dict):
         _sun(source, sun, result)
     return result
+
+
+def resolve_lighting(source, scene):
+    """Decode the CPU axes before matching the light and celestial units."""
+    environment = resolve_environment(source, None)
+    rows = environment.get("components", {}).get("time_of_day_utility", [])
+    values = rows[0]["values"] if len(rows) == 1 else None
+    sun = resolve_sun(scene, values)
+    if environment:
+        _sun(Path(source), sun, environment)
+    return sun, environment

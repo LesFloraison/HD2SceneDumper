@@ -6,7 +6,7 @@ import numpy as np
 
 
 def resolve_projection(scene, nodes):
-    """Prefer an exact match. Handle a single moving main-world camera.
+    """Prefer an exact match. Handle one moving main-world perspective camera.
 
     The pose may come from an auxiliary pass. The SDK's default back-buffer
     dimensions do not identify the viewport that rendered that pass.
@@ -21,6 +21,7 @@ def resolve_projection(scene, nodes):
     if pose.shape != (16,) or not np.isfinite(pose).all():
         return {}
     matches = []
+    candidates = []
     count = 0
     for group in meta["camera_units"]:
         if group["count"] != len(group["cameras"]):
@@ -32,20 +33,28 @@ def resolve_projection(scene, nodes):
                 return {}
             if same:
                 matches.append((group["unit"], camera))
+            # A distant orthographic pass (e.g. the overhead map) cannot
+            # provide a lens for the archived perspective view. Keep exact
+            # matches, nearby passes and unknown modes in the ambiguity test.
+            kind, mode = camera.get("projection_type"), camera.get("frustum_mode")
+            if not (type(kind) is int and kind == 0 and type(mode) is int and mode == 1
+                    and np.linalg.norm(pose[12:15] - np.asarray(camera["pose"][12:15])) > .005):
+                candidates.append((group["unit"], camera))
     if count != meta["validated_camera_count"]:
         return {}
     evidence = {}
-    if count == 1 and not matches:
+    if len(candidates) == 1 and not matches:
         # In a moving shot the last completed render can precede the tick's
         # unit pose. Do not replace the archived render pose. Accept only a
         # single root camera of the known resource within 5 mm and 0.1 deg.
-        group = meta["camera_units"][0]
-        c = group["cameras"][0]
-        roots = [u for u in scene.get("units", []) if u["id"] == group["unit"]]
+        unit, c = candidates[0]
+        roots = [u for u in scene.get("units", []) if u["id"] == unit]
         if (len(roots) != 1 or roots[0]["hash"] != "0x465f4895f3dc98d1" or c["node"] != 0
                 or not np.array_equal(np.asarray(roots[0]["pose"], "<f4"), np.asarray(c["pose"], "<f4"))):
             return {}
-        a = pose.astype(float).reshape(4, 4)
+        # Compare both serialized poses at the same precision. Rounding
+        # just one to float32 can introduce motion at large coordinates.
+        a = np.asarray(scene["camera"], float).reshape(4, 4)
         b = np.asarray(c["pose"], float).reshape(4, 4)
         for frame in (a, b):
             if (not np.allclose(frame[:, 3], [0, 0, 0, 1], atol=1e-6, rtol=0)
@@ -57,7 +66,9 @@ def resolve_projection(scene, nodes):
         if mm > 5 or degrees > .1:
             return {}
         evidence.update(pose_delta_mm=mm, pose_delta_degrees=degrees, exact_match=False)
-        matches.append((group["unit"], c))
+        if count > 1:
+            evidence["excluded_orthographic_cameras"] = count - 1
+        matches.append((unit, c))
     if len(matches) != 1:
         return {}
     unit, camera = matches[0]
@@ -72,8 +83,11 @@ def resolve_projection(scene, nodes):
     if (type(fov) not in (float, int) or not 0 < fov < math.pi
             or not 0 < camera["near"] < camera["far"] < math.inf):
         return {}
+    source = "last_render_pose_match"
+    if evidence:
+        source = "nearby_single_camera" if count == 1 else "nearby_unique_perspective"
     result = dict(vertical_fov_degrees=math.degrees(fov), camera_unit=unit, camera_index=camera["index"],
-                  projection_source="nearby_single_camera" if evidence else "last_render_pose_match",
+                  projection_source=source,
                   active_camera_verified=False, **evidence)
     size = meta.get("back_buffer_size")
     if (isinstance(size, list) and len(size) == 2

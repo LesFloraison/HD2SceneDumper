@@ -360,6 +360,60 @@ def _dry_overrides(source, match, catalog, levels, level):
     return dict(clear_border_pixels=pad, checked=checked) if checked else {}
 
 
+def _regional_base(scene, source, captured, match, catalog, level):
+    """Test whether the connected outer water can be shown beneath raised pools.
+
+    A higher local override can add water above the regional plane but
+    cannot expose its bed. Reject lower overrides and removal footprints
+    that could expose it. This does not infer any inland pool elevations.
+    """
+    if (str(scene.get("build")) != "25480438" or len(match["regions"]) != 1
+            or not match["distinguishing_stamps"] or match["level_m"] != level
+            or match["vista_m"] not in (None, level)
+            or captured.get("runtime_vista_water_z_m") != level
+            or captured.get("vista_water_level_m") not in (None, level)
+            or captured.get("water_cutoff_ridge_level_m") != -500
+            or not -500 < level < 500):
+        return {}
+    local = catalog[int(match["vista_hash"], 16), match["regions"][0]][3]
+    active = [z for z, _ in local.values() if z > -500]
+    if level not in active or min(active) < level or max(active) > 500:
+        return {}
+    terrain = json.loads((source / "terrain.json").read_text(encoding="utf-8"))
+    n = terrain["width"]
+    if (terrain["height"] != n or terrain.get("levels_complete") is not True or
+            (terrain["row_zero"], terrain["extent_m"], terrain["height_scale_m"],
+             terrain["height_offset_m"]) != ("+Y", 2048, 1000, -500)):
+        return {}
+    raw = np.memmap(source / "height.u16", mode="r", dtype="<u2", shape=(n, n))
+    # The captured water_remove_circular_plane has a unit radius. Test
+    # the conservative transformed square plus a full water texel margin.
+    minima = []
+    margin = math.ceil((n-1)/1023)
+    for unit in scene["units"]:
+        if unit["hash"].lower() != "0x54464fa4ad6f15df":
+            continue
+        pose = np.asarray(unit["pose"], dtype=float).reshape(4, 4)
+        if not np.isfinite(pose).all() or not np.array_equal(pose[:, 3], [0, 0, 0, 1]):
+            return {}
+        radius = np.abs(pose[:2, :2]).sum(axis=0)
+        centre = pose[3, :2] * [1, -1]
+        if min(radius) <= 0 or np.any(np.abs(centre) + radius > 1024):
+            return {}
+        x0, y0 = np.floor((.5 + (centre - radius)/2048)*(n-1)).astype(int) - margin
+        x1, y1 = np.ceil((.5 + (centre + radius)/2048)*(n-1)).astype(int) + margin
+        if min(x0, y0) < 0 or max(x1, y1) >= n:
+            return {}
+        lowest = int(raw[y0:y1+1, x0:x1+1].min()) * 1000/65535 - 500
+        if lowest <= level:
+            return {}
+        minima.append(lowest)
+    return dict(level_m=level, removal_planes_checked=len(minima),
+                removal_min_ground_m=min(minima, default=None),
+                higher_zone_levels_m=sorted(set(active) - {level}),
+                local_height_map_recovered=False)
+
+
 def resolve_water(scene, source, cfg):
     """Prefer the captured component, then its selected region, then offline evidence."""
     source = Path(source)
@@ -433,12 +487,21 @@ def resolve_water(scene, source, cfg):
         return result
     if "runtime_error" in evidence:
         return result
+    ocean = (grid["all_edges_submerged"] and grid["components"] == 1 and
+             grid["isolated_samples"] == 0 and grid["below_level_samples"] < grid["samples"])
     if match.get("possible_zone_overrides"):
-        if (result["enabled"] is not True or not match["coastal_stamps"] or
+        if (not ocean or result["enabled"] is not True or
                 evidence.get("configured_level_m") != level or evidence.get("runtime_level_m") != level or
                 captured.get("cached_water_z_m") != level):
             return result
         try:
+            base = _regional_base(scene, source, captured, match, catalog, level)
+            if base:
+                evidence["regional_base"] = base
+                result["preview_recommended"] = True
+                return result
+            if not match["coastal_stamps"]:
+                return result
             proof = _dry_overrides(source, match, catalog, levels, level)
         except _READ_ERRORS as exc:
             evidence["zone_check_error"] = str(exc)
@@ -446,8 +509,6 @@ def resolve_water(scene, source, cfg):
         if not proof:
             return result
         evidence["dry_zone_overrides"] = proof
-    ocean = (grid["all_edges_submerged"] and grid["components"] == 1 and
-             grid["isolated_samples"] == 0 and grid["below_level_samples"] < grid["samples"])
     coast = match.get("coastal_stamps", False) and math.isclose(level, match["level_m"], abs_tol=1e-5)
     evidence["shoreline_confirmed"] = coast
     result["preview_recommended"] = ocean and (result["enabled"] is True or (result["enabled"] is None and coast))

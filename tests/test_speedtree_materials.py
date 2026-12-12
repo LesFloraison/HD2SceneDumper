@@ -63,3 +63,40 @@ class SpeedtreeMaterialsTest(unittest.TestCase):
             self.assertNotIn("foliage_ss", rec)
             with Image.open(rec["normal"]) as data:
                 self.assertEqual(data.getpixel((0, 0)), (255, 128, 128))
+
+    def test_tundra_atlases_follow_shader_family_and_subsurface_channel(self):
+        forest = "content/env_shared_forest/assets/speedtrees/"
+        bugs = "content/env_bugs/assets/speedtrees/"
+        moor = "content/planet_forest_moor/assets/speedtrees/materials/"
+        # Resource, decoded tangent normal X, source alpha byte. Values <= 3
+        # carry no subsurface intensity even when the material is double-sided.
+        samples = (
+            (forest + "grasslands/materials/m_scatter_grassland_regular_bush_atlas_02", 0, 172),
+            (forest + "grasslands/materials/m_scatter_grassland_regular_bush_bark_01", 0, 1),
+            (forest + "grasslands/materials/m_grassland_red_grass_atlas_scatter", 0, 89),
+            (forest + "forest/materials/m_branches_dry_01", 0, 1),
+            (forest + "forest/materials/m_ground_clovers_01", 0, 129),
+            ("0x45efda5a903e6e8e", 0, 1),
+            (bugs + "bug_foliage/materials/m_bug_cluster_scatter", 0, 255),
+            (bugs + "bug_foliage/materials/m_bug_goo_atlas", 255, 61),
+            (bugs + "materials/m_scatter_spore_cluster", 255, 255),
+            (moor + "m_moor_pinetree_set_atlas", 255, 103),
+            (moor + "m_moor_pinetree_set_bark", 255, 1),
+        )
+        with TemporaryDirectory() as tmp:
+            for name, x, alpha in samples:
+                with self.subTest(name=name):
+                    model = Mock()
+                    model._read_image.side_effect = [
+                        np.array([[[255, 0, 0]]], dtype="u1"),
+                        np.array([[[150, 120, alpha]]], dtype="u1"),
+                    ]
+                    rec = dict(ao=True, orm="before", normal="before", two_sided=True)
+                    extra = dict(filediver_material_name=name, tex1=0, tex2=1)
+                    self.assertTrue(apply_speedtree(model, rec, extra, Path(tmp)))
+                    self.assertEqual(rec["source"], "speedtree_srasm")
+                    self.assertEqual(rec.get("foliage_ss", False), alpha > 3)
+                    with Image.open(rec["normal"]) as data:
+                        self.assertEqual(data.getpixel((0, 0)), (x, 128, 128))
+                    with Image.open(rec["orm"]) as data:
+                        self.assertEqual(data.getpixel((0, 0)), (150, 120, 0, round(255 * (alpha >> 2) / 63)))

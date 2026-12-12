@@ -63,6 +63,42 @@ class DecalMaterialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dm._bake(dm._STANDARD, images, params | {"uv_scale": (2, 1)})
 
+    def test_atlas_reads_vector_parameters_and_crops_selected_block(self):
+        # Two-cell span starting at index 2, offset by one whole texture.
+        data = bytearray(136 + 12 + 4*20 + 24)
+        struct.pack_into("<I", data, 0, 0x120)
+        struct.pack_into("<Q", data, 24, int(dm._ATLAS, 16))
+        struct.pack_into("<I", data, 64, 1)
+        struct.pack_into("<I", data, 104, 4)
+        struct.pack_into("<I", data, 120, 24)
+        struct.pack_into("<IQ", data, 136, 0xe1d19c8f, int(MAP, 16))
+        fields = [(0, 0xf14b756c, 0), (0, 0x29d1f98d, 4), (1, 0xfe83d8dc, 8), (1, 0x85c1a314, 16)]
+        for i, (kind, name, offset) in enumerate(fields):
+            struct.pack_into("<5I", data, 148 + 20*i, kind, 0, name, offset, 0)
+        struct.pack_into("<6f", data, 228, 2, 2, 1, 1, 1, 1)
+        base, maps, params = dm._material(data)
+        self.assertEqual(maps, {"color_map": MAP})
+        color = np.arange(4*8*4, dtype="u1").reshape(4, 8, 4)
+        rgba, _ = dm._bake(base, dict(color_map=color), params)
+        np.testing.assert_array_equal(rgba, color[:2, 4:])
+        rgba, _ = dm._bake(base, dict(color_map=color), params | {"atlas_select": 8})
+        np.testing.assert_array_equal(rgba, color[2:, :4])
+        for invalid in ({"atlas_select": 3}, {"atlas_select": 16}, {"Atlas_size_ratio": 1.5},
+                        {"selected_offset": (.5, 1)}, {"selected_scale": (1, 2)}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                dm._bake(base, dict(color_map=color), params | invalid)
+
+    def test_parallax_atlas_uses_linear_luminance_and_separate_color_strength(self):
+        color = np.zeros((4, 4, 4), dtype="u1")
+        color[2, 3] = [255, 0, 0, 200]
+        params = dict(atlas_select=11, Atlas_size_ratio=1, luminosity_opacity=.5, depth=.027)
+        rgba, notes = dm._bake(dm._POM_BLEND, dict(color_map=color), params)
+        self.assertEqual(rgba.tolist(), [[[127, 127, 127, 100]]])
+        self.assertIn("view_dependent_parallax_omitted", notes)
+        for image in (color[..., :3], color[1:]):
+            with self.assertRaises(ValueError):
+                dm._bake(dm._POM_BLEND, dict(color_map=image), params)
+
     def test_scalar_opacity_ramps_gradient_rows_and_dryness(self):
         lut = np.zeros((2, 64, 4), dtype="u1")
         lut[0, :, 0] = 255

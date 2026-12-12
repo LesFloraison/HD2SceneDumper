@@ -53,6 +53,9 @@ def classify(game: Path, filediver: Path, cache: Path) -> dict[str, str]:
     # Only one primitive, material 0xc49585fe6ae10382. Its 88 triangles
     # are an open light cone (80) and four flare/beam quads (8).
     result["0x07d297c39e0e01f1"] = "beam_flare_volume"
+    # A single Plane carrying galaxy_material 0x7a196abb45d2244b.
+    # Its inputs describe a fog volume, not a white opaque 60 m square.
+    result["0x620769fb47f74906"] = "fog_volume_plane"
     known_count = len(result)
     try:
         index = cache / _cache_version(game, filediver) / "helpers-v2.json"

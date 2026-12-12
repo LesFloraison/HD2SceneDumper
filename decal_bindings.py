@@ -139,6 +139,13 @@ def _id(data, at):
     return f"0x{struct.unpack_from('<Q', data, at)[0]:016x}"
 
 
+def _unit_id(unit):
+    value = unit.get("unit_id")
+    if isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{16}", value):
+        return int(value, 16) or None
+    return None
+
+
 def _entries(data, field, size):
     """Prefab unit and material tables hold offsets relative to their table."""
     table = _u32(data, field)
@@ -173,7 +180,26 @@ class _Prefab:
     links: list
 
 
-def _prefab(data, key, base=0):
+def _embedded_namespace(data, units, observed):
+    """Embedded prefabs have their own namespace, absent from the level header.
+
+    Accept an XOR key only if at least three different source records agree
+    with live IDs of the same resource types, including a non-decal sibling.
+    Repeated instances of one record provide only one vote.
+    """
+    votes = defaultdict(dict)
+    for pos in units:
+        record, resource = struct.unpack_from("<Q", data, pos)[0], _id(data, pos + 8)
+        if not record:
+            continue
+        for uid in observed.get(resource, ()):
+            votes[record ^ uid][record] = resource
+    keys = [key for key, evidence in votes.items()
+            if key and len(evidence) >= 3 and DECAL_HASH in evidence.values() and len(set(evidence.values())) > 1]
+    return keys[0] if len(keys) == 1 else None
+
+
+def _prefab(data, key, base=0, observed=None):
     if (len(data) < 56 or _u32(data, 0) != 0x401b or _u32(data, 4) not in (0, 1)
             or _id(data, 8) != key or (base and _u32(data, 4) != 1)):
         raise ValueError(f"Invalid prefab header for {key}")
@@ -189,8 +215,14 @@ def _prefab(data, key, base=0):
             raise ValueError("Unsupported prefab decal override")
         if slot == SLOT and material:
             overrides[index] = (f"0x{material:016x}", base + entry + 16)
-    records = [(i, _local(struct.unpack_from("<10f", data, pos + 32)), overrides.get(i))
-               for i, pos in enumerate(units) if _id(data, pos + 8) == DECAL_HASH]
+    records, namespace = [], None
+    if overrides:
+        namespace = _embedded_namespace(data, units, observed or {}) if base else int(key, 16)
+    for i, pos in enumerate(units):
+        if _id(data, pos + 8) == DECAL_HASH:
+            record = struct.unpack_from("<Q", data, pos)[0]
+            uid = record ^ namespace if record and namespace else None
+            records.append((i, _local(struct.unpack_from("<10f", data, pos + 32)), overrides.get(i), uid))
     links = []
     refs = _u32(data, 0x18)
     if refs:
@@ -200,7 +232,7 @@ def _prefab(data, key, base=0):
     return _Prefab(key, base, records, links)
 
 
-def _roots(key, data):
+def _roots(key, data, observed=None):
     if len(data) < 0x100 or _u32(data, 0) != 0x014a1a7f or _id(data, 0xf0) != key:
         raise ValueError(f"Invalid level header for {key}")
     count, start, embedded = struct.unpack_from("<III", data, 0x6c)
@@ -217,7 +249,7 @@ def _roots(key, data):
         if pos != start + (count + i)*72 or offset < table + embedded*8 or offset + size > end:
             raise ValueError("Invalid embedded prefab offset")
         parent = _local(struct.unpack_from("<10f", data, pos + 8))
-        roots.append((pos, parent, _prefab(data[offset:offset + size], key, offset)))
+        roots.append((pos, parent, _prefab(data[offset:offset + size], key, offset, observed)))
     return roots
 
 
@@ -230,17 +262,44 @@ def _walk(links, external, parent, trail=(), visited=()):
         else:
             prefab = target
         matrix, path = local @ parent, trail + (at,)
-        for index, unit_pose, override in prefab.records:
-            yield prefab.key, prefab.base, index, override, unit_pose @ matrix, path
+        for index, unit_pose, override, uid in prefab.records:
+            yield prefab.key, prefab.base, index, override, unit_pose @ matrix, path, uid, unit_pose
         yield from _walk(prefab.links, external, matrix, path, visited + (prefab.key,))
 
 
-def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests):
+def _aligned_match(authored, live, local):
+    """A terrain tilt must be a proper rotation, preserving scale and shear.
+
+    The game can align either the box or its parent. In the latter case
+    remove the authored box offset before checking the pivot's world XY.
+    """
+    try:
+        rotation = np.linalg.solve(authored[:3, :3], live[:3, :3])
+        if (np.linalg.det(rotation) <= 0 or
+                not np.allclose(rotation @ rotation.T, np.eye(3), atol=BASIS_LIMIT, rtol=0)):
+            return None
+        delta = authored - live
+        xy = float(np.linalg.norm(delta[3, :2]))
+        if xy <= XY_LIMIT_M:
+            return "unit_id_and_box_xy", xy
+        pivot = float(np.linalg.norm(np.linalg.solve(local, delta)[3, :2]))
+        if pivot <= XY_LIMIT_M:
+            return "unit_id_and_prefab_pivot_xy", pivot
+    except np.linalg.LinAlgError:
+        pass
+    return None
+
+
+def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests, scene):
     """Match level-zero boxes only if all possible stamp parents are available."""
     keys = {_hash(stamp["hash"]) for stamp in levels.values()}
     if not keys.issubset(payloads):
         return []
-    roots = {key: _roots(key, payloads[key]) for key in keys}
+    observed = defaultdict(set)
+    for unit in scene["units"]:
+        if not unit.get("level") and (uid := _unit_id(unit)):
+            observed[unit["hash"].lower()].add(uid)
+    roots = {key: _roots(key, payloads[key], observed) for key in keys}
     wanted = set()
     for links in roots.values():
         for _, _, target in links:
@@ -263,13 +322,15 @@ def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests):
     # transforms. Keep every path, accepting ties only for the exact same
     # stamp, source resource, unit index and material slot in that resource.
     local = {k: list(_walk(links, external, np.eye(4))) for k, links in roots.items()}
-    candidates = []
+    candidates, by_id = [], defaultdict(list)
     for level, stamp in levels.items():
         key = _hash(stamp["hash"])
         if not local[key]:
             continue
         parent = _pose(stamp["pose"])
-        for src, base, index, override, pose, path in local[key]:
+        for src, base, index, override, pose, path, uid, unit_pose in local[key]:
+            if uid:
+                by_id[uid].append((len(candidates), unit_pose))
             candidates.append(((level, key, src, base, index, override), pose @ parent, path))
     if not candidates:
         return []
@@ -281,12 +342,27 @@ def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests):
         near = np.flatnonzero(xy <= XY_LIMIT_M)
         basis = np.abs(poses[near, :3, :3] - pose[:3, :3]).max(axis=(1, 2))
         indices = near[basis <= BASIS_LIMIT]
+        alignment = {}
+        if not len(indices):
+            for i, unit_pose in by_id.get(_unit_id(unit), ()):
+                match = _aligned_match(poses[i], pose, unit_pose)
+                if match:
+                    alignment[i] = match
+            indices = np.asarray(list(alignment), dtype=int)
         uses.update(indices)
         if not len(indices) or len({candidates[i][0] for i in indices}) != 1:
             continue
-        selected.append((unit, indices, float(xy[indices].max()), float(basis[basis <= BASIS_LIMIT].max())))
+        basis_error = float(np.abs(poses[indices, :3, :3] - pose[:3, :3]).max())
+        evidence = dict(confidence=("unique_prefab_xy_and_basis_match" if len(indices) == 1
+                                    else "same_prefab_slot_xy_and_basis_match"))
+        if alignment:
+            if len({kind for kind, _ in alignment.values()}) != 1:
+                continue
+            evidence = dict(confidence=alignment[indices[0]][0],
+                            alignment_xy_error_m=max(v[1] for v in alignment.values()))
+        selected.append((unit, indices, float(xy[indices].max()), basis_error, evidence))
     result = []
-    for unit, indices, xy, basis in selected:
+    for unit, indices, xy, basis, evidence in selected:
         (level, key, src, base, index, override), world, _ = candidates[indices[0]]
         if (not override or any(uses[i] != 1 for i in indices)
                 or np.ptp(poses[indices, 3, 2]) > XY_LIMIT_M):
@@ -297,8 +373,7 @@ def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests):
                            material=override[0], material_offset=override[1], slot=f"0x{SLOT:08x}",
                            pose=unit["pose"], xy_error_m=xy, basis_error=basis,
                            z_adjustment_m=float(_pose(unit["pose"])[3, 2] - world[3, 2]),
-                           confidence=("unique_prefab_xy_and_basis_match" if len(indices) == 1
-                                       else "same_prefab_slot_xy_and_basis_match")))
+                           **evidence))
     return result
 
 
@@ -352,10 +427,20 @@ def bind_decals(scene, stamps, payloads, *, prefab_loader=None):
                 # Height is adjusted when the level is placed on mission terrain.
                 # Preserve live Z and report its difference from the authored Z.
                 if xy <= XY_LIMIT_M and basis <= BASIS_LIMIT:
-                    uses[index] += 1
                     matches.append((index, override, xy, basis, float(pose[3, 2] - candidate[3, 2])))
-            options.append((unit, matches))
-        for unit, matches in options:
+            confidence = "unique_level_xy_and_basis_match"
+            if len(matches) > 1 and (uid := _unit_id(unit)):
+                # In build 25480438 the record's first uint64 is namespaced
+                # by XOR with the level ID. This distinguishes stacked boxes.
+                record = uid ^ int(key, 16)
+                exact = [m for m in matches if record and
+                         struct.unpack_from("<Q", payloads[key], 0x100 + 96*m[0])[0] == record]
+                if len(exact) == 1:
+                    matches = exact
+                    confidence = "level_unit_id_xy_and_basis_match"
+            uses.update(m[0] for m in matches)
+            options.append((unit, matches, confidence))
+        for unit, matches, confidence in options:
             if not matches:
                 reasons["no_transform_match"] += 1
             elif len(matches) != 1 or uses[matches[0][0]] != 1:
@@ -370,9 +455,9 @@ def bind_decals(scene, stamps, payloads, *, prefab_loader=None):
                                      level_hash=key, level_unit_index=index, material=material,
                                      slot=f"0x{SLOT:08x}", material_offset=offset, pose=unit["pose"],
                                      xy_error_m=xy, basis_error=basis, z_adjustment_m=adjustment,
-                                     confidence="unique_level_xy_and_basis_match"))
+                                     confidence=confidence))
     if unowned and str(scene.get("build")) == "25480438":
-        extra = _bind_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests)
+        extra = _bind_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests, scene)
         bindings.extend(extra)
     else:
         extra = []

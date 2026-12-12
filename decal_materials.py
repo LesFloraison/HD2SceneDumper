@@ -17,16 +17,22 @@ _LOG = logging.getLogger(__name__)
 _SCORCH = "0x927f068f06c591fe"
 _STANDARD = "0xec555165044bb60a"
 _BLOOD = "0x5d3301599a0e6f16"
+_ATLAS = "0x037ba98bc7ac9111"
+_POM_BLEND = "0xbb44ea174c658f52"
 _MAPS = {
     _SCORCH: ("color_map",),
     _STANDARD: ("base_color_metal_map", "opacity_clip_map"),
     _BLOOD: ("blood_tiler", "blood_lut", "blood_scalar_field"),
+    _ATLAS: ("color_map",),
+    _POM_BLEND: ("color_map",),
 }
 _PARAMS = {
     _SCORCH: ("tex_is_greyscale", "alpha_multiplier"),
     _STANDARD: ("base_color_opacity", "uv_offset", "uv_scale", "use_parallax"),
     _BLOOD: ("base_color_opacity", "scalar_field_cutoff", "second_opacity_min", "second_opacity_start",
              "second_opacity_influence", "tiling_factor", "dryness_amount"),
+    _ATLAS: ("atlas_select", "Atlas_size_ratio", "selected_scale", "selected_offset"),
+    _POM_BLEND: ("atlas_select", "Atlas_size_ratio", "luminosity_opacity", "depth"),
 }
 
 
@@ -63,7 +69,7 @@ def _material(data):
         if key not in keys:
             continue
         name = keys[key]
-        width = 2 if name in ("uv_offset", "uv_scale") else 1
+        width = 2 if name in ("uv_offset", "uv_scale", "selected_scale", "selected_offset") else 1
         if kind != width - 1 or offset + 4*width > size or name in params:
             raise ValueError(f"Invalid {name} field")
         v = struct.unpack_from(f"<{width}f", data, values + offset)
@@ -118,6 +124,20 @@ def _blood(field, tiler, lut, params):
     return rgb, opacity
 
 
+def _atlas_tile(color, params):
+    # PS 0x2e5cf419 / 0xdb0856fe: repeat U at select/4, V at
+    # floor(select/4)/4. The ratio is a span in cells, not a tile count.
+    select, span = params["atlas_select"], params["Atlas_size_ratio"]
+    h, w = color.shape[:2]
+    if (color.shape[2] != 4 or h % 4 or w % 4 or select not in range(16) or span not in range(1, 5)):
+        raise ValueError("Unsupported decal atlas layout")
+    row, col = divmod(int(select), 4)
+    size = int(span)
+    if row + size > 4 or col + size > 4:
+        raise ValueError("Wrapped decal atlas selection")
+    return color[row*(h//4):(row + size)*(h//4), col*(w//4):(col + size)*(w//4)]
+
+
 def _bake(base, images, params):
     """Return straight RGBA. UE decodes the RGB bytes as sRGB and alpha as linear."""
     notes = ["normal_and_surface_response_omitted"]
@@ -148,6 +168,25 @@ def _bake(base, images, params):
         rgb, alpha = _blood(images["blood_scalar_field"], images["blood_tiler"], images["blood_lut"], params)
         strength = params["base_color_opacity"]
         notes += ["tiler_mip_zero", "linear_clamped_gradient_assumed"]
+    elif base in (_ATLAS, _POM_BLEND):
+        tile = _atlas_tile(images["color_map"], params)
+        rgb, alpha = tile[..., :3].astype("f") / 255, tile[..., 3].astype("f") / 255
+        notes.append("base_color_srgb_assumed")
+        if base == _ATLAS:
+            # Integer offsets disappear under repeat addressing. The separate
+            # normal_opacity affects the normal target only, not color.
+            if params["selected_scale"] != (1, 1) or any(v % 1 for v in params["selected_offset"]):
+                raise ValueError("Unsupported decal atlas UV override")
+            strength = 1
+        else:
+            # PS 0xdb0856fe writes luminance rather than the colored source
+            # and scales the color target's alpha by luminosity_opacity.
+            linear = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055)**2.4)
+            gray = linear @ np.array([.212, .715, .072], dtype="f")
+            rgb = np.where(gray <= .0031308, gray*12.92, 1.055*gray**(1/2.4) - .055)[..., None]
+            strength = params["luminosity_opacity"]
+            if params["depth"]:
+                notes.append("view_dependent_parallax_omitted")
     else:
         raise ValueError("Unsupported shader")
     rgba = np.empty((*alpha.shape, 4), dtype="u1")

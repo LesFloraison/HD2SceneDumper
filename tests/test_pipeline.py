@@ -46,6 +46,25 @@ class PipelineTest(unittest.TestCase):
         pose[0, 0] = .25
         self.assertIsNone(ex.decal_frame(pose))
 
+    def test_small_decal_shear_requires_submillimetre_corner_error(self):
+        pose = np.diag([3., 3., 3., 1.])
+        pose[3, :3] = [17., -9., 8.]
+        pose[0, 1] = .001
+        original = pose.copy()
+        diagnostics = {}
+        result = np.array(ex.decal_frame(pose, diagnostics)).reshape(4, 4)
+        self.assertLess(diagnostics["max_corner_error_mm"], 1.)
+        self.assertGreater(diagnostics["max_corner_error_mm"], 0.)
+        axes = ex.normalize(result[:3, :3])
+        np.testing.assert_allclose(axes @ axes.T, np.eye(3), atol=1e-10)
+        np.testing.assert_array_equal(result[3], [1700, 900, 800, 1])
+        np.testing.assert_array_equal(pose, original)
+        # Same angular shear over a box ten times larger is visible.
+        pose[:3] *= 10
+        self.assertIsNone(ex.decal_frame(pose))
+        pose = np.diag([-1., 1., 1., 1.])
+        self.assertIsNone(ex.decal_frame(pose))
+
     def test_rgba_preserves_weights_and_repeated_ids(self):
         grid = np.array([[(3 << 26) | (6 << 21) | (3 << 16) | (50 << 8) | 20,
                           (5 << 26) | (7 << 21) | (31 << 16) | (25 << 8) | 90]], dtype="<u4")

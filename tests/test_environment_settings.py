@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from environment_settings import _BINDINGS, _DYNAMIC_EXTRA, resolve_environment
+from environment_settings import _BINDINGS, _DYNAMIC_EXTRA, resolve_environment, resolve_lighting
 from lighting import resolve_sun
 from terrain_materials import _resource
 
@@ -39,11 +39,14 @@ class EnvironmentSettingsTest(unittest.TestCase):
                  pose=[30, 0, 0, 0, 0, 30, 0, 0, 0, 0, 30, 0, 0, 800, 600, 1])])
         self.sun = resolve_sun(self.scene)
 
-    def decode(self, *parts):
+    def write_capture(self, *parts):
         snapshot = dict(version=1, status="ok", source="main_world_shading_environment",
                         component_count=len(parts), components=parts)
         self.path.write_text(json.dumps(snapshot))
         (self.root / "scene.json").write_text(json.dumps(self.scene))
+
+    def decode(self, *parts):
+        self.write_capture(*parts)
         result = resolve_environment(self.root, self.sun)
         json.dumps(result, allow_nan=False)
         return result
@@ -79,6 +82,51 @@ class EnvironmentSettingsTest(unittest.TestCase):
         result = self.decode(self.tod)
         self.assertNotIn("sun_angular_diameter_degrees", result)
         self.assertIn("sun_color_linear", result)
+
+    def sunset(self):
+        def direction(degrees):
+            angle = math.asin(.6) - math.radians(degrees)
+            return [0, -math.cos(angle), -math.sin(angle)]
+
+        self.tod["properties"][1]["value"] = direction(8)
+        self.tod["properties"].append(prop("38d1e6ad", direction(4)))
+        self.scene["units"][1]["pose"][12:15] = [-1000*v for v in direction(4)]
+
+    def test_sunset_uses_actual_light_for_shadows_and_flare_for_disc(self):
+        self.sunset()
+        self.write_capture(self.tod)
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertEqual(light["direction_source"], "light_source_and_time_of_day")
+        self.assertEqual(light["sun_direction"], [0, .8, -.6])
+        self.assertAlmostEqual(light["separation_degrees"], 4)
+        self.assertEqual(light["sun_unit"], 16)
+        self.assertTrue(env["sun_evidence"]["direction_verified"])
+        self.assertEqual(env["sun_color_linear"], [61., 46., 34.])
+        self.assertAlmostEqual(env["sun_angular_diameter_degrees"], 2*math.degrees(math.asin(.03)))
+        self.tod["properties"][5]["value"] = [60., 45., 32.]
+        self.write_capture(self.tod)
+        self.assertNotIn("sun_color_linear", resolve_lighting(self.root, self.scene)[1])
+
+    def test_sunset_requires_corroborated_atmosphere_flare_and_midpoint(self):
+        self.sunset()
+
+        def rejected(*parts):
+            self.write_capture(*parts)
+            light, env = resolve_lighting(self.root, self.scene)
+            self.assertEqual(light["direction_source"], "preview")
+            self.assertNotIn("sun_color_linear", env)
+            self.assertNotIn("sun_angular_diameter_degrees", env)
+
+        rejected(self.tod, self.tod)
+        for idx in (1, 2, -1):
+            prior = self.tod["properties"][idx]["value"]
+            self.tod["properties"][idx]["value"] = [0, 1, 0]
+            rejected(self.tod)
+            self.tod["properties"][idx]["value"] = prior
+        self.scene["units"].append(dict(self.scene["units"][1], id=17))
+        rejected(self.tod)
+        self.path.unlink()
+        self.assertEqual(resolve_lighting(self.root, self.scene)[1], {})
 
     def test_fog_uses_mapping_order_and_separates_entities(self):
         prefix = "core/stingray_renderer/shading_environment_components/"
@@ -122,7 +170,7 @@ class EnvironmentSettingsTest(unittest.TestCase):
             ue = start * distance * 100 * ((1-2**(-x))/x if x else math.log(2))
             self.assertAlmostEqual(math.exp(-source), 2**(-ue), places=12)
 
-    def test_weather_reference_requires_coowned_templates_and_matching_color(self):
+    def dynamic_fog(self):
         color = [.3, .4, .5]
         weather = component("Weather Settings", "rendering/components/weather_settings", 6,
                             prop("651089bc", color), prop("1425d037", 1))
@@ -133,6 +181,11 @@ class EnvironmentSettingsTest(unittest.TestCase):
             keys = extra | {k for ids in slots.values() for k in ids}
             properties = [prop(f"{k:08x}", overrides.get(k, 1)) for k in sorted(keys)]
             rows.append(component(name, path, 51, prop("31545b46", name), *properties))
+        return weather, rows
+
+    def test_weather_reference_requires_coowned_templates_and_matching_color(self):
+        weather, rows = self.dynamic_fog()
+        color = weather["properties"][1]["value"]
         result = self.decode(weather, *rows)
         self.assertEqual(result["fog_reference_entity"], 51)
         self.assertEqual(result["fog_evidence"]["asset_id"], "0x37f791fa25e6a0a6")
@@ -146,6 +199,32 @@ class EnvironmentSettingsTest(unittest.TestCase):
         weather["properties"][1]["value"] = color
         rows[-1]["properties"].pop()
         self.assertNotIn("fog_reference_entity", self.decode(weather, *rows))
+
+    def test_unmatched_weather_requires_exact_static_alternative_and_full_dynamic_schema(self):
+        weather, rows = self.dynamic_fog()
+        weather["properties"][1]["value"] = [.4, .4, .4]
+        fog = next(r for r in rows if r["template"].endswith("/fog"))
+        next(p for p in fog["properties"] if p["key"] == "0x9cdae29d")["value"] = [.2, .2, .3]
+        # The static reference has the same property IDs as the dynamic fog.
+        values = {
+            "88ba5089": 10, "42411d3e": 150, "7225db59": .5, "81836beb": True, "012c7b43": 1,
+            "e131ebcc": .1, "7c1c4a86": 0, "706f4bce": [.0123903276]*3, "015a1245": 1,
+            "3337bd9b": 1, "cc34966d": True, "17dc6f01": 1000, "71ba337f": [1]*3,
+            "008f6af4": .1, "32e2c52a": .05, "83efe3f4": 1, "8226f15e": .5, "d5b261bf": .8,
+            "9cdae29d": [1]*3, "edefbb16": 1, "df8214c8": 1, "68fbadb5": 2, "ef043213": 2,
+            "5ec872dd": 0, "b7ddeedf": .8, "1c4a50b0": [1]*3, "6d7f093b": 1, "5f12a6e5": 1,
+            "31545b46": "Fog",
+        }
+        static = component("Fog", fog["template"], 8, *(prop(k, v) for k, v in values.items()))
+        result = self.decode(weather, static, *rows)
+        self.assertEqual(result["fog_reference_entity"], 51)
+        self.assertFalse(result["fog_evidence"]["weather_color_match"])
+        self.assertFalse(result["fog_evidence"]["final_weight_known"])
+        self.assertEqual(result["fog_evidence"]["excluded_static_entity"], 8)
+        self.assertNotIn("fog_reference_entity", self.decode(weather, static, static, *rows))
+        self.assertNotIn("fog_reference_entity", self.decode(weather, static, *rows[:-1]))
+        static["properties"][1]["value"] += .01
+        self.assertNotIn("fog_reference_entity", self.decode(weather, static, *rows))
 
     def test_missing_malformed_and_duplicate_properties(self):
         self.assertEqual(resolve_environment(self.root, self.sun), {})

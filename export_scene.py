@@ -24,8 +24,7 @@ from colony_materials import prepare_colony
 from glb import Model, convert_model, normalize
 from ground_blend import plan_arrays, prepare_blend
 from helpers import classify
-from lighting import resolve_sun
-from environment_settings import resolve_environment
+from environment_settings import resolve_lighting
 from mod.read_nodes import read_nodes
 from terrain_shading import apply_shading
 
@@ -86,13 +85,29 @@ def camera(pose):
             math.degrees(math.atan2(y, x)), math.degrees(math.atan2(-p[0, 2], p[2, 2]))]
 
 
-def decal_frame(pose):
+def decal_frame(pose, diagnostics=None):
     """UE decal UV increases with local Z,Y. The source uses local X,-Z."""
     frame = positions([pose])[0].astype(float)
     frame[:3] = frame[[1, 2, 0]] * np.array([[-1], [-1], [1]])
     axes = normalize(frame[:3, :3])
-    if np.linalg.det(axes) <= 0 or not np.allclose(axes @ axes.T, np.eye(3), atol=1e-5):
+    if np.linalg.det(axes) <= 0:
         return None
+    if not np.allclose(axes @ axes.T, np.eye(3), atol=1e-5):
+        # UE's FTransform cannot encode shear. Keep each axis length and
+        # choose the closest proper rotation, only for sub-mm deviations
+        # across the entire 50 cm half-extent projection box.
+        if not np.allclose(axes @ axes.T, np.eye(3), atol=1e-3):
+            return None
+        basis = frame[:3, :3]
+        u, _, vt = np.linalg.svd(axes)
+        corrected = (u @ vt) * np.linalg.norm(basis, axis=1, keepdims=True)
+        corners = (np.indices((2, 2, 2)).reshape(3, -1).T * 2 - 1) * 500.
+        error = float(np.linalg.norm(corners @ (corrected - basis), axis=1).max())
+        if error > 1.:
+            return None
+        basis[:] = corrected
+        if diagnostics is not None:
+            diagnostics["max_corner_error_mm"] = error
     return frame.ravel().tolist()
 
 
@@ -100,17 +115,25 @@ def project_decals(cfg, folder, decals, job, report):
     from decal_materials import prepare_decals
     materials = prepare_decals(cfg, folder, decals)
     projected = []
+    adjusted, rejected = {}, []
     for row in decals["bindings"]:
         mat = materials.get(row["material"])
         if mat is None:
             continue
-        pose = decal_frame(row["pose"])
+        diagnostics = {}
+        pose = decal_frame(row["pose"], diagnostics)
         if pose is not None:
             projected.append(dict(label="Decal_" + str(row["id"]), pose=pose,
                                   hash=row["material"], material=mat))
+            if diagnostics:
+                adjusted[str(row["id"])] = diagnostics["max_corner_error_mm"]
+        else:
+            rejected.append(row["id"])
     if projected:
         job["decals"] = projected
     report["decals"].update(projected_in_ue=len(projected),
+                            projection_corner_errors_mm=adjusted, rejected_poses=rejected,
+                            missing_or_empty_materials=sorted(set(decals["material_counts"]) - materials.keys()),
                             projections_by_material=dict(Counter(row["hash"] for row in projected)),
                             runtime_material_verified=False)
 
@@ -245,10 +268,10 @@ def prepare(scene, source, folder, cfg, report, level):
         logging.exception("Optional node tables failed validation")
         report["node_capture"] = None
         report["node_capture_error"] = str(exc)
-    report["lighting"] = resolve_sun(scene)
+    report["lighting"], environment = resolve_lighting(source, scene)
     if report["lighting"].get("sun_direction"):
         result["sun_direction"] = report["lighting"]["sun_direction"]
-    environment = report["environment"] = resolve_environment(source, report["lighting"])
+    report["environment"] = environment
     if "sun_color_linear" in environment:
         rgb = environment["sun_color_linear"]
         result["sun_rgb"] = [v / max(rgb) for v in rgb]
@@ -410,6 +433,16 @@ def prepare(scene, source, folder, cfg, report, level):
                 elif all("sky_scale" in mat for mat in item["materials"]):
                     item.update(group="Sky", sky=True)
                     report["lighting"].setdefault("sky_instances", {})[resource] = count
+                    # The game can draw its solar disc several degrees away
+                    # from the light axis. Suppress UE's additional disc only
+                    # if the matched emissive sphere actually made it through.
+                    if ("sun_angle" in result and resource == "0xe6beed40eb8deb78"
+                            and all(m["source"] == "sun_disc" and max(m.get("emissive", [0])) > 0
+                                    for m in item["materials"])
+                            and any(u["id"] == report["lighting"].get("sun_unit")
+                                    and i not in item.get("masked_rows", [])
+                                    for i, u in enumerate(units[resource]))):
+                        result["mesh_sun_disc"] = report["lighting"]["mesh_sun_disc"] = True
                 for mat in ([] if item.get("helper") or len(item.get("masked_rows", [])) == count else item["materials"]):
                     if "albedo" not in mat:
                         report["materials_without_albedo"].append([item["key"], mat["name"]])

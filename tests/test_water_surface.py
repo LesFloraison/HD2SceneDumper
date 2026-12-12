@@ -4,6 +4,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -139,6 +140,47 @@ class WaterTest(unittest.TestCase):
         self.save("water", dict(version=1, status="ok", water_level_m=-4.5, cached_water_z_m=-4.,
                                 runtime_status="ok", runtime_water_z_m=-4.5, water_enabled=True))
         self.assertFalse(self.resolve()["preview_recommended"])
+
+    def test_regional_base_guards_the_seabed_and_retains_raised_pool_uncertainty(self):
+        # An inner zone with higher water cannot expose the regional bed.
+        catalog = {(0x101, "region_base"): (-39., None, {1, 2},
+                   {1: (-39., {1}), 2: (-4., {2}), 3: (-501., set())})}
+        self.stamps(1, 2)
+        water_data = dict(version=1, status="ok", water_level_m=-39., cached_water_z_m=-39.,
+                          runtime_status="ok", runtime_water_z_m=-39., water_enabled=True,
+                          runtime_vista_water_z_m=-39., water_cutoff_ridge_level_m=-500.)
+        self.save("water", water_data)
+        self.save("terrain", dict(width=65, height=65, height_scale_m=1000, height_offset_m=-500,
+                                  extent_m=2048, row_zero="+Y", levels_complete=True))
+        self.grid = np.full((65, 65), 29000, dtype="<u2")
+        self.grid[12:-12, 12:-12] = 33000
+        pose = np.diag([25., 40., 1., 1.])
+        scene = dict(build=25480438, units=[dict(hash="0x54464fa4ad6f15df", pose=pose.ravel())])
+
+        def sample():
+            self.grid.tofile(self.root / "height.u16")
+            with patch.object(water, "_catalog", return_value=catalog):
+                return water.resolve_water(scene, self.root, self.cfg)
+
+        result = sample()
+        self.assertTrue(result["preview_recommended"])
+        proof = result["evidence"]["regional_base"]
+        self.assertEqual(proof["removal_planes_checked"], 1)
+        self.assertFalse(proof["local_height_map_recovered"])
+        self.assertEqual(proof["higher_zone_levels_m"], [-4.])
+        pose[3, 1] = 630.   # The removal volume now intersects the coast.
+        self.assertFalse(sample()["preview_recommended"])
+        pose[3, 1] = 0.
+        self.grid[32, 32] = 29000   # Isolated inland depression.
+        self.assertFalse(sample()["preview_recommended"])
+        self.grid[32, 32] = 33000
+        for field in ("runtime_vista_water_z_m", "cached_water_z_m",
+                      "water_cutoff_ridge_level_m", "water_level_m"):
+            self.save("water", water_data | {field: -38.})
+            self.assertFalse(sample()["preview_recommended"])
+        self.save("water", water_data)
+        catalog[0x101, "region_base"][3][3] = (-40., set())
+        self.assertFalse(sample()["preview_recommended"])
 
     def test_runtime_wins_and_disabled_sentinel_is_not_a_plane(self):
         self.save("water", dict(version=1, status="ok", water_level_m=-4.5,

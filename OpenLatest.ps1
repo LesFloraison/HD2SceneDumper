@@ -64,6 +64,10 @@ if ($report.node_capture) {
 }
 if ($report.water.method -eq 'flat_coastal_preview') {
     Write-Host "Water uses a coastal preview plane. Local water heights are unavailable."
+} elseif ($report.water.method -eq 'regional_base_preview') {
+    Write-Host "Water uses the regional level of $($report.water.level_m) m. Local water heights are unavailable."
+} elseif ($report.water.method -eq 'pond_only_preview') {
+    Write-Host "Only individually placed pond meshes use the water material. No global plane was added."
 }
 $dir = Join-Path $Capture $report.level
 if ((Split-Path -Leaf $Capture) -eq $report.level -and (Test-Path -LiteralPath "$Capture\job.json")) {

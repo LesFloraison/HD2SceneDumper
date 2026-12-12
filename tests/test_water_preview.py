@@ -39,6 +39,30 @@ class WaterPreviewTests(unittest.TestCase):
         self.assertEqual(report["approximated_materials"][0][2], "local_water")
         self.assertEqual(item["instances"], "original.transforms")
 
+    @patch("water_preview.wave_texture", return_value="wave.png")
+    @patch("water_preview.resolve_water_material", return_value=None)
+    @patch("water_preview.resolve_water")
+    def test_pond_can_use_water_material_without_an_ocean(self, resolve, asset, waves):
+        key = "SM_unit_706528f935cde9e3"
+        mat = dict(name="water_mat 0xce2befb49cf24c0a", source="constant", key="white")
+        row = dict(key=key, parts=["Circle"], materials=[mat])
+        info = dict(display_parts=["0xcb22a1ad"], assets=[key], unit_ids=[9])
+        job = dict(assets=[row], unit_components={key: info})
+        report = dict(approximated_materials=[])
+        data = dict(level_m=-39., vista_m=-39., preview_recommended=False)
+        for enabled in (False, None, True):
+            resolve.return_value = dict(data, enabled=enabled)
+            wp.prepare_water({}, None, {}, None, job, report)
+            wp.bind_local_water(job, report)
+            self.assertNotIn("water", job)
+            self.assertFalse(report["water"]["imported"])
+            if not enabled:
+                self.assertNotIn("local_water_material", job)
+                self.assertEqual(mat["key"], "white")
+        self.assertEqual(job["local_water_material"], dict(waves="wave.png", asset=key))
+        self.assertEqual(mat["source"], "local_water")
+        self.assertEqual(report["water"]["method"], "pond_only_preview")
+
     def test_skip_impossible_input_and_bound_hdr(self):
         for invalid in [dict(water_opacity=math.nan), dict(water_shallow_tint=[1.]),
                         dict(water_deep_tint=[.2, -1., .2]), dict(water_deep_tint=[math.inf]*3)]:

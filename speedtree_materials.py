@@ -1,14 +1,24 @@
-"""Static SpeedTree atlas decoding for the shaders observed in the local mission."""
+"""Static SpeedTree atlas decoding for shaders verified in local missions."""
 
 import numpy as np
 
 
-# Material ID -> same near-field pixel shader. Limit this to confirmed shader
-# variants: `tex1` and `tex2` are not in themselves reliable channel semantics.
+# Group by matching pixel shader bytecode, not resource names or sampler names.
+# In particular the spore cluster uses the bush PS despite "scatter" in its name.
 _SCATTER = {  # PS 0xd622685d
     "0xc0805d208adddec5", "0x932a529f69533fd2", "0x6bce0ae1de964e30", "0xf69a0c572abbf487",
+    "0xf61dd4a7a918d02c", "0xfe4a470826cdbd65",  # grassland bush atlas and bark
+    "0x538664a93823ec62", "0x777989c6378ab295",  # dry branches, ground clovers
+    "0xf5332944fc830c00", "0x45efda5a903e6e8e",  # red grass, primordial coral
+    "0x5d9cea2ac2211853",  # bug cluster
 }
-_BUSH = {"0x1fa306b6eec6f68f", "0x6a455be89d1f98b4"}  # PS 0xcd8099aa / 0xa6fcf827
+_BUSH = {
+    # PS 0xcd8099aa
+    "0x1fa306b6eec6f68f", "0x1717af61077dedfd",  # heather and pine atlases
+    "0xe2fe87c6bae113a1", "0x6163ebc13383a1fa",  # spore cluster, bug goo
+    # PS 0xa6fcf827
+    "0x6a455be89d1f98b4", "0x2875c594059a0cec",  # heather and pine bark
+}
 _PEBBLE = {"0xa475eab91492a3eb", "0x2175d89f335fad99", "0x78ad54fd30d7f4ae"}  # PS 0x0802c350
 
 

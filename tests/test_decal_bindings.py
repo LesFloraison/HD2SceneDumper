@@ -121,6 +121,63 @@ class DecalBindingsTests(unittest.TestCase):
         self.assertEqual(result["unresolved_reasons"]["ambiguous_transform"], 2)
         self.assertFalse(result["bindings"])
 
+    def test_stacked_units_need_one_exact_namespaced_record_each(self):
+        raw = bytearray(level_bytes(count=2))
+        for index, key in [(1, 11), (2, 22)]:
+            struct.pack_into("<Q", raw, 0x100 + 96*index, key)
+        self.box["unit_id"] = f"0x{int(LEVEL, 16) ^ 22:016x}"
+        other = dict(self.box, id=25, unit_id=f"0x{int(LEVEL, 16) ^ 11:016x}")
+        self.scene["units"] = [self.box, other]
+        rows = self.bind(bytes(raw))["bindings"]
+        self.assertEqual([b["level_unit_index"] for b in rows], [2, 1])
+        self.assertTrue(all(b["confidence"] == "level_unit_id_xy_and_basis_match" for b in rows))
+        other["unit_id"] = self.box["unit_id"]
+        self.assertEqual(self.bind(bytes(raw))["matched"], 0)
+
+    def test_tilted_prefab_keeps_live_pose_and_requires_id_scale_and_xy(self):
+        payload = bytearray(decal_prefab())
+        struct.pack_into("<Q", payload, 64, 17)
+        unit = self.scene["units"][1]
+        self.scene["units"] = [unit]
+        unit["pose"] = [-2, 0, 0, 0, 0, 0, -3, 0, 0, -4, 0, 0, 15, 53, 19, 1]
+
+        def bind():
+            return decals.bind_decals(self.scene, self.stamps, {LEVEL: prefab_level()},
+                                       prefab_loader=lambda keys: {PREFAB: bytes(payload)})
+
+        self.assertEqual(bind()["matched"], 0)
+        unit["unit_id"] = f"0x{int(PREFAB, 16) ^ 17:016x}"
+        row, = bind()["bindings"]
+        self.assertEqual(row["confidence"], "unit_id_and_box_xy")
+        self.assertEqual(row["pose"], unit["pose"])
+        # The same tilt applied around the prefab pivot (18, 51) also
+        # rotates the center's offset (-3, 2, .5) into (-3, -.5, 2).
+        unit["pose"][13] = 50.5
+        row, = bind()["bindings"]
+        self.assertEqual(row["confidence"], "unit_id_and_prefab_pivot_xy")
+        self.assertLess(row["alignment_xy_error_m"], 1e-5)
+        for i, bad in [(13, 50.51), (0, 2), (0, -2.1), (1, .1), (0, 0)]:
+            with self.subTest(index=i, bad=bad):
+                old = unit["pose"][i]
+                unit["pose"][i] = bad
+                self.assertEqual(bind()["matched"], 0)
+                unit["pose"][i] = old
+        self.scene["units"].append(dict(unit, id=77))
+        self.assertEqual(bind()["matched"], 0)
+
+    def test_embedded_namespace_needs_agreeing_siblings_and_rejects_ties(self):
+        box, other = decals.DECAL_HASH, "0x1111000000000001"
+        raw = b"".join(struct.pack("<QQ", record, int(resource, 16))
+                       for record, resource in [(1, box), (2, box), (3, other), (4, box)])
+        observed = {box: {1 ^ 101, 2 ^ 101, 4 ^ 101}, other: set()}
+        self.assertIsNone(decals._embedded_namespace(raw, [0, 16, 48], observed))
+        observed[other].add(3 ^ 101)
+        self.assertIsNone(decals._embedded_namespace(raw, [0, 0, 32], observed))
+        self.assertEqual(decals._embedded_namespace(raw, [0, 16, 32], observed), 101)
+        observed[box].update([1 ^ 201, 2 ^ 201])
+        observed[other].add(3 ^ 201)
+        self.assertIsNone(decals._embedded_namespace(raw, [0, 16, 32], observed))
+
     def test_reused_resource_is_scoped_to_each_world_index(self):
         self.stamps["levels"].append(dict(self.stamps["levels"][0], world_index=6))
         self.scene["units"].append(dict(self.box, id=34, level=7))

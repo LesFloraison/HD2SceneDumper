@@ -41,4 +41,5 @@ class HelpersTest(unittest.TestCase):
                 result = classify(root / "game", root / "fd.exe", root)
             run.assert_not_called()
             self.assertEqual(result["0xabc"], "known")
+            self.assertEqual(result["0x620769fb47f74906"], "fog_volume_plane")
             self.assertEqual(result["0x07d297c39e0e01f1"], "beam_flare_volume")
