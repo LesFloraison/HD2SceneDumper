@@ -2,6 +2,16 @@
 
 本机离线 HellForge 的任务场景导出工具。已适配游戏 build 25480438、HellForge SDK 20 和 Unreal Engine 5.6.1。落地后按 **F9**，外部转换器用本局数据生成可编辑的 `Scene.umap` 及依赖资源。本机样例包含两个沿海任务和一个终结族苔原任务，均使用 moor 系列地表。尚未验证其他生态、全部任务组合或逐帧画面一致性。
 
+## 从行动输入正向生成
+
+若保留了行动和行星参数，可让本机离线 HD2 重新生成关卡并导入 UE。以下命令从[七项输入](examples/seeds/20261213_020622_348.json)生成 Durgen 样例，无需历史场景文件。请先退出游戏，确保已完成下方的本机安装。
+
+```powershell
+python -B generate_scene.py --seed examples/seeds/20261213_020622_348.json
+```
+
+可追加 `--reference captures/20261213_020622_348` 对照原来的 F9 记录。结果写入 `build/generation/` 与独立的 UE 地图。参见[输入字段与推导](docs/generation_seed.md)和[生成算法、验证结果及局限](docs/scene_generation.md)。本机还可打开[两张 UE 地图的同视角对照](build/generation/20261213_024126_407062/Compare.html)。完整地形与布置仍依赖本机原生生成器，落地后的动态状态和日照可能不同。
+
 ## 日常使用
 
 1. 双击 **StartOffline.cmd**。它会先启动本工作区的导出监听器，然后用本机 HellForge CLI 离线启动游戏。若已有独立监听器，则复用它。程序不会设置开机自启。
