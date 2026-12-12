@@ -14,6 +14,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from assets import _cache_version
+from stingray_hash import id_string64
 
 
 _LOG = logging.getLogger(__name__)
@@ -47,20 +48,7 @@ def _resource(name: str) -> str:
     """Stingray IdString64 (MurmurHash64A, seed zero), or an unnamed Filediver ID."""
     if re.fullmatch(r"0x[0-9a-fA-F]{16}", name):
         return name.lower()
-    data = name.encode("utf-8")
-
-    def multiply(n):
-        return n * 0xc6a4a7935bd1e995 & 0xffffffffffffffff
-
-    h = multiply(len(data))
-    while len(data) >= 8:
-        k = multiply(int.from_bytes(data[:8], "little"))
-        h = multiply(h ^ multiply(k ^ (k >> 47)))
-        data = data[8:]
-    if data:
-        h = multiply(h ^ int.from_bytes(data, "little"))
-    h = multiply(h ^ (h >> 47))
-    return f"0x{h ^ (h >> 47):016x}"
+    return f"0x{id_string64(name):016x}"
 
 
 def _projector(data: bytes) -> dict[int, dict]:
