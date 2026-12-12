@@ -1,0 +1,105 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+from PIL import Image
+
+from compare_imports import compare
+
+
+def matrix(x):
+    return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 10, 20, 1]
+
+
+class CompareImportsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.reference = Path(tmp.name).resolve() / "reference"
+        self.generated = Path(tmp.name).resolve() / "generated"
+        self.write(self.reference)
+
+    def write(self, root, *, positions=(10, 10, 20), masked=(2,), helper=False, part="a",
+              heights=(1, 2, 3, 4), alpha=0, channel=1, stamp_hash="0x1234", verified=True):
+        level = "Mission_" + root.name
+        folder = root / level
+        folder.mkdir(parents=True, exist_ok=True)
+        job = folder / "job.json"
+        height = root / "height.u16"
+        np.asarray(heights, "<u2").tofile(height)
+        weights = folder / "weight.png"
+        Image.new("RGBA", (2, 2), (21, 255, 0, alpha)).save(weights, compress_level=0 if root == self.reference else 9)
+        terrain = dict(width=2, height=2, height_file=str(height), material_width=2, material_height=2,
+                       layers=[dict(slot=1, channel=channel, weight=str(weights))])
+        assets = []
+        for key, poses, hidden in (("SM_unit_0123456789abcdef", positions, masked),
+                                   ("SM_speedtree_fedcba9876543210", [1], [])):
+            if "unit" in key:
+                key += "_part001" if root == self.reference else "_part003"
+            path = folder / (key + ".transforms")
+            np.asarray([matrix(x) for x in poses], "<f4").tofile(path)
+            assets.append(dict(key=key, parts=[part] if "unit" in key else ["b"], instances=str(path),
+                               masked_rows=hidden, helper=helper and "unit" in key))
+        stamps = [dict(hash=stamp_hash, pose=matrix(3), label="location_" + root.name)]
+        job.write_text(json.dumps(dict(folder="/Game/Captures/"+level, terrain=terrain, assets=assets,
+                                       stamps=stamps)), encoding="utf-8")
+        map_path = root / "Content" / "Captures" / level / "Scene.umap"
+        map_path.parent.mkdir(parents=True, exist_ok=True)
+        map_path.write_bytes(b"fixture")
+        report = dict(verified=verified, status="verified_import", level=level, map=str(map_path),
+                      imported_instances=4, mesh_assets=2, stamp_origins=1, terrain_grid=[2, 2],
+                      masked_instances=1, unmapped=[], asset_errors=[], build="25480438")
+        for path in (folder, root):
+            (path / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        log = folder / "verify.log"
+        log.write_text(f"LogInit: Command Line: -run=ImportScene -Job={job} -Verify\n"
+                       "LogSceneDumper: Display: Verified 1 stamp origins\n"
+                       "LogSceneDumper: Display: Verified 1 masked placements and their source indices\n"
+                       "LogSceneDumper: Display: Verified 1 weight maps and 2 ground resources\n"
+                       "LogSceneDumper: Display: Verified 4 placements and source heights\n"
+                       "LogInit: Display: Success - 0 error(s), 1 warning(s)\n", encoding="utf-8")
+        return folder
+
+    def result(self, **changes):
+        self.write(self.generated, **changes)
+        return compare(self.reference, self.generated)
+
+    def test_equivalent_inputs_ignore_order_names_and_png_encoding(self):
+        result = self.result(positions=(20, 10, 10), masked=(0,))
+        self.assertTrue(result["inputs_exact"])
+        self.assertFalse(result["same_job"])
+        self.assertEqual(result["instances"]["unit"]["exact_matches"], 3)
+        self.assertEqual(result["instances"]["speedtree"]["exact_matches"], 1)
+        self.assertEqual(result["instances"]["mesh_differences"], [])
+        json.dumps(result, allow_nan=False)
+
+    def test_duplicate_counts_masks_and_mesh_identity(self):
+        self.assertEqual(self.result(positions=(10, 20, 20))["instances"]["unit"]["exact_matches"], 2)
+        self.assertEqual(self.result(masked=(0,))["instances"]["unit"]["exact_matches"], 1)
+        self.assertEqual(self.result(helper=True)["instances"]["exact_matches"], 1)
+        self.assertEqual(self.result(part="c")["instances"]["unit"]["exact_matches"], 0)
+        self.assertFalse(self.result(stamp_hash="0x9999")["stamps"]["exact"])
+
+    def test_landscape_pixel_and_binding_changes(self):
+        result = self.result(heights=(1, 2, 3, 5))
+        self.assertFalse(result["inputs_exact"])
+        self.assertEqual(result["landscape"]["height"]["different_samples"], 1)
+        self.assertFalse(self.result(alpha=1)["landscape"]["weight_maps"]["exact"])
+        self.assertFalse(self.result(channel=2)["landscape"]["weight_maps"]["exact"])
+
+    def test_failed_stale_and_unrelated_ue_evidence(self):
+        with self.assertRaises(ValueError):
+            self.result(verified=False)
+        folder = self.write(self.generated)
+        log = folder / "verify.log"
+        edited = log.stat().st_mtime + 60
+        os.utime(self.generated / "height.u16", (edited, edited))
+        with self.assertRaisesRegex(ValueError, "changed after"):
+            compare(self.reference, self.generated)
+        self.write(self.generated)
+        log.write_text(log.read_text(encoding="utf-8").replace("4 placements", "1 placements"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "readback evidence"):
+            compare(self.reference, self.generated)
