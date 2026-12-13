@@ -134,6 +134,26 @@ class DecalBindingsTests(unittest.TestCase):
         other["unit_id"] = self.box["unit_id"]
         self.assertEqual(self.bind(bytes(raw))["matched"], 0)
 
+    def test_generated_embedded_prefab_uses_selected_record_even_when_stacked(self):
+        raw = prefab_level(decal_prefab(LEVEL, True))
+        base, = struct.unpack_from("<I", raw, struct.unpack_from("<I", raw, 0x80)[0])
+        box = dict(self.box, level=0, prefab_hash=LEVEL, prefab_offset=base, stamp_index=4, source_index=0)
+        self.scene.update(source="independent_generation", units=[box, dict(box, id=51)])
+        report = self.bind(raw)
+        self.assertEqual(report["material_counts"], {MATERIAL: 2})
+        self.assertEqual(report["bindings"][0]["confidence"], "generated_prefab_index")
+        box["source_index"] = 1
+        with self.assertRaisesRegex(ValueError, "decal index"):
+            self.bind(raw)
+
+    def test_generated_external_prefab_uses_original_material_table(self):
+        self.scene.update(source="independent_generation", units=[
+            dict(self.box, level=0, stamp_index=4, source_index=0, prefab_hash=PREFAB, prefab_offset=0)])
+        report = decals.bind_decals(self.scene, self.stamps, {LEVEL: prefab_level()},
+                                    prefab_loader=lambda keys: {PREFAB: decal_prefab()})
+        self.assertEqual(report["material_counts"], {MATERIAL: 1})
+        self.assertEqual(len(report["prefab_sha256"][PREFAB]), 64)
+
     def test_tilted_prefab_keeps_live_pose_and_requires_id_scale_and_xy(self):
         payload = bytearray(decal_prefab())
         struct.pack_into("<Q", payload, 64, 17)

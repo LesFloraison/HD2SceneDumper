@@ -9,7 +9,7 @@ import struct
 
 import numpy as np
 
-from decal_bindings import _entries, _hash, _id, _levels, _pose, _prefab, _roots, _u32
+from decal_bindings import DECAL_HASH, _entries, _hash, _id, _levels, _pose, _prefab, _roots, _u32
 from generation_alignment import place as _place, tree_axes
 from generation_height import _extract
 from generation_passes import pass_seed
@@ -297,6 +297,7 @@ class _Instance:
     index: int = 0
     cull_xy: tuple | None = None
     ancestors: tuple = ()
+    decal_source: tuple | None = None
 
 
 def _tree(resource, data, offset, parent, pivot=None, direct=False):
@@ -341,7 +342,8 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=(), 
                 cull_xy = tuple(position[3, :2].tolist())
             units.append(_Instance(resource, pose, align, normal, pivot,
                                    source=record ^ int(obj.key, 16), index=index, cull_xy=cull_xy,
-                                   ancestors=ancestors))
+                                   ancestors=ancestors, decal_source=(obj.key, obj.base)
+                                   if resource == int(DECAL_HASH, 16) else None))
         elif kind == 2:
             if index >= len(vegetation):
                 raise ValueError("Invalid prefab tree reference")
@@ -452,6 +454,8 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
     for row, unit in zip(rows, units):
         if unit.cull_xy is not None:
             row["cull_xy"] = unit.cull_xy
+        if unit.decal_source is not None:
+            row["prefab_hash"], row["prefab_offset"] = unit.decal_source
     rows.extend(vista)
     metadata = _models({int(row["hash"], 16) for row in rows}, cfg)
     for i, row in enumerate(rows):

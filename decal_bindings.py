@@ -377,6 +377,47 @@ def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests, scene)
     return result
 
 
+def _generated_prefabs(units, levels, payloads, load, digests, prefab_digests):
+    """Bind chosen records directly by their static indices, including stacked boxes."""
+    if not units:
+        return []
+    external = {_hash(u["prefab_hash"]) for u in units if u["prefab_offset"] == 0}
+    raw = load(external) if external else {}
+    records, bindings = {}, []
+
+    def index(prefab):
+        records[prefab.key, prefab.base] = {i: override for i, _, override, _ in prefab.records}
+
+    for key in external:
+        index(_prefab(raw[key], key))
+        prefab_digests[key] = hashlib.sha256(raw[key]).hexdigest()
+    for unit in units:
+        level = unit["stamp_index"]+1
+        key = _hash(levels[level]["hash"])
+        src, base = _hash(unit["prefab_hash"]), unit["prefab_offset"]
+        if base:
+            if src != key:
+                raise ValueError("Embedded decal belongs to a different level")
+            if (src, base) not in records:
+                data = payloads[key]
+                digests[key] = hashlib.sha256(data).hexdigest()
+                for _, _, obj in _roots(key, data):
+                    if not isinstance(obj, str):
+                        index(obj)
+        pos = unit["source_index"]
+        offsets = records.get((src, base), {})
+        if pos not in offsets:
+            raise ValueError("Invalid authored decal index")
+        if not offsets[pos]:
+            continue
+        material, offset = offsets[pos]
+        bindings.append(dict(id=unit["id"], unit_id=unit.get("unit_id"), level=0, stamp_level=level,
+                             level_hash=key, level_unit_index=None, prefab_hash=src, prefab_offset=base,
+                             prefab_unit_index=pos, material=material, material_offset=offset,
+                             slot=f"0x{SLOT:08x}", pose=unit["pose"], confidence="generated_prefab_index"))
+    return bindings
+
+
 def _groups(scene, stamps):
     levels, boxes = {}, defaultdict(list)
     for stamp in stamps["levels"]:
@@ -457,12 +498,17 @@ def bind_decals(scene, stamps, payloads, *, prefab_loader=None):
                                      xy_error_m=xy, basis_error=basis, z_adjustment_m=adjustment,
                                      confidence=confidence))
     if unowned and str(scene.get("build")) == "25480438":
-        extra = _bind_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests, scene)
+        if scene.get("source") == "independent_generation" and all("prefab_hash" in u for u in boxes[0]):
+            extra = _generated_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests)
+        else:
+            extra = _bind_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests, scene)
         bindings.extend(extra)
     else:
         extra = []
     if unowned > len(extra):
-        reasons["no_captured_level"] = unowned - len(extra)
+        reason = ("no_slot_override" if scene.get("source") == "independent_generation" and
+                  all("prefab_hash" in u for u in boxes[0]) else "no_captured_level")
+        reasons[reason] += unowned - len(extra)
     return dict(total=total, level_zero=unowned, matched=len(bindings), unresolved=total - len(bindings),
                 unresolved_reasons=dict(reasons), runtime_material_verified=False,
                 material_counts=dict(Counter(b["material"] for b in bindings)), level_sha256=digests,
