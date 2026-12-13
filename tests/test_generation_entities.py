@@ -6,7 +6,8 @@ import unittest
 import numpy as np
 
 from generation_entities import (Layer, layers, level_units, vista_units, cull_units, _Choices,
-                                 _Instance, _attach, _expand, _model_half_extents, _models, _place)
+                                 _Instance, _attach, _damage_states, _expand, _model_half_extents,
+                                 _models, _place)
 from stingray_hash import id_string64
 
 
@@ -41,6 +42,20 @@ def choices(groups, entries, random=True):
 
 
 class TestEntities(unittest.TestCase):
+    def test_initial_damage_parallel_arrays(self):
+        raw = sample()
+        self.assertEqual(_damage_states(raw), {})
+        struct.pack_into("<I", raw, 4, 7)
+        struct.pack_into("<II", raw, 0xc4, 0x210, 0x224)
+        raw.extend(struct.pack("<5I", 2, 6, 0, 1, 3))
+        self.assertEqual(_damage_states(raw), {6: 1, 0: 3})
+        for off, value in ((0xc4, 0), (0xc8, 0x220), (0xc8, 0x228), (0x210, 1),
+                           (0x214, 7), (0x218, 6), (0x21c, 4)):
+            corrupt = raw.copy()
+            struct.pack_into("<I", corrupt, off, value)
+            with self.assertRaises(ValueError):
+                _damage_states(corrupt)
+
     def test_bounds_and_parallel_ranges(self):
         raw = sample()
         item, = layers(KEY, raw)
@@ -139,10 +154,11 @@ class TestEntities(unittest.TestCase):
         root[3, :2] = [50, 48]
         units = []
         def expand():
-            _expand(_Choices(1), prefab, SimpleNamespace(key=KEY), {}, parent,
+            _expand(_Choices(1), prefab, SimpleNamespace(key=KEY, base=0), {}, parent,
                     (root, (0., 0., 1.)), units, [])
         expand()
         item, = units
+        self.assertEqual(item.prefab_source, (KEY, 0))
         self.assertEqual((item.resource, item.index, item.cull_xy), (0x72, 0, (750., 68.)))
         np.testing.assert_array_equal(_attach(units, None)[0, 3], [160, 68, 0, 1])
         struct.pack_into("<I", prefab, first+88, 2)

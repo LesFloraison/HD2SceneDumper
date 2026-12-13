@@ -262,8 +262,10 @@ def prepare(scene, source, folder, cfg, report, level):
     folder.mkdir(parents=True, exist_ok=True)
     result = dict(folder="/Game/Captures/" + level, assets=[])
     nodes = None
+    generated = scene.get("source") == "independent_generation"
     try:
-        nodes = read_nodes(source, scene)
+        if not generated:
+            nodes = read_nodes(source, scene)
         report["node_capture"] = nodes.summary() if nodes is not None else None
     except (ValueError, OSError) as exc:
         logging.exception("Optional node tables failed validation")
@@ -350,17 +352,25 @@ def prepare(scene, source, folder, cfg, report, level):
             report["arctic_weathering"]["rock_zone_snow_weight"] = "inferred"
     report.update(rock_overridden_instances=0, rock_parameter_instances=0, unresolved_rocks=[])
     bindings = {}
-    if nodes is not None:
+    if generated:
+        from generation_visibility import load_visibility, partition as generated_partition
+        visibility = load_visibility(cfg, read(source/"stamps.json")["levels"], scene["units"])
+        report["generated_visibility"] = dict(source="unit_bitset_and_geleta_v7",
+                                              destructible_units=len(visibility.destructibles),
+                                              marker_units=len(visibility.markers),
+                                              masked_resources=0)
+    if nodes is not None or generated:
         from unit_bindings import prepare_bindings
-        from pose_groups import partition, record_partition
-        from mesh_visibility import visibility_rows, extra_display_parts
-        from skinned_parts import skin_candidate, compile_skin, bake_skin, skin_links
         try:
             bindings = prepare_bindings(cfg, units)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
             logging.exception("Unable to read disk bind tables")
             report["bindings_error"] = str(exc)
         report["unit_bind_resources"] = len(bindings)
+    if nodes is not None:
+        from pose_groups import partition, record_partition
+        from mesh_visibility import visibility_rows, extra_display_parts
+        from skinned_parts import skin_candidate, compile_skin, bake_skin, skin_links
         links = skin_links(bindings, units, nodes)
     conversion_errors = (ValueError, TypeError, KeyError, IndexError, OSError, np.linalg.LinAlgError)
     for kind, hashes in (("unit", units), ("speedtree", trees)):
@@ -375,9 +385,13 @@ def prepare(scene, source, folder, cfg, report, level):
             try:
                 model = Model(path)
                 evidence = None
+                predicted = None
                 mask_zero = {}
                 display_parts = set()
                 batches = [(key, None, [u["pose"] for u in units[resource]] if kind == "unit" else None)]
+                if generated and kind == "unit" and resource not in helpers:
+                    batches, mask_zero, predicted = generated_partition(
+                        model, bindings.get(resource), units[resource], key, visibility)
                 if kind == "unit" and nodes is not None:
                     disk = bindings.get(resource)
                     try:
@@ -410,15 +424,20 @@ def prepare(scene, source, folder, cfg, report, level):
                     if kind == "speedtree" and snow:
                         bind_snow_scatter(item, snow, count, report)
                     masked = mask_zero.get(item["parts"][0])
-                    if masked and evidence:
+                    if masked and (evidence or predicted):
                         item["masked_rows"] = sorted(masked)
                     item["instances"] = str(folder/(asset+".transforms"))
                     transforms.tofile(item["instances"])
                     items.append(item)
-                if evidence is not None:
-                    if not items or Counter(p for item in items for p in item["parts"]) != Counter(evidence["parts"]):
+                if evidence or predicted:
+                    inventory = Counter((evidence or predicted)["parts"])
+                    if not items or Counter(p for item in items for p in item["parts"]) != inventory:
                         raise ValueError("Incomplete GLB component partition")
-                    record_partition(result, report, key, evidence, stats)
+                    if predicted:
+                        result.setdefault("generated_visibility", {})[key] = predicted
+                        report["generated_visibility"]["masked_resources"] += 1
+                    else:
+                        record_partition(result, report, key, evidence, stats)
             except conversion_errors as exc:
                 logging.exception("Error processing %s", key)
                 report["asset_errors"].append(dict(asset=key, error=str(exc), instances=count))

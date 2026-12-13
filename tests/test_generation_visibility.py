@@ -1,0 +1,145 @@
+import json
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+import numpy as np
+
+from check_capture import compare_units
+from export_scene import positions
+from generation_config import dl_hash
+from generation_visibility import (Visibility, damage_visibility, destruction_settings,
+                                   initial_hidden, parse_geleta, partition)
+
+
+RESOURCE = "0x0000000000000123"
+KEY = "SM_unit_" + RESOURCE[2:]
+NAMES = ["0x01010101", "0x02020202", "0x03030303"]
+
+
+def geleta():
+    rows = [(2, 4), (5, 2), (9, 3), (2, 2)]
+    return (struct.pack("<II", 7, len(rows))
+            + b"".join(struct.pack("<HH64x", *row) for row in rows)
+            + struct.pack("<I32xQII16x", 1, 0xabc, 0, 3)
+            + struct.pack("<I32xQII8x", 1, 0xdef, 3, 1)
+            + struct.pack("<IQ8x", 1, int(RESOURCE, 16)))
+
+
+def entry(uid, index=2, **options):
+    return dict(id=uid, hash=RESOURCE, meshes=3, source_index=index,
+                pose=np.eye(4).ravel().tolist(), **options)
+
+
+class VisibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.stamps = [dict(hash="0xabc", world_index=3)]
+        data = bytearray(0x100)
+        struct.pack_into("<I", data, 0x28, 2)
+        struct.pack_into("<I", data, 0x50, 0x80)
+        struct.pack_into("<I", data, 0x60, 0xc0)
+        struct.pack_into("<9I", data, 0x80, 2, 0x42f29da2, 0xe76094db, 28, 1, 32, 1, 1, 2)
+        struct.pack_into("<II", data, 0xc0, 3, 4)
+        names = [int(n, 16) for n in NAMES]
+        meshes = [SimpleNamespace(key=k, node=i, slots=(9,)) for i, k in enumerate(names)]
+        self.resource = SimpleNamespace(main=data, key=RESOURCE, names=names, meshes=meshes)
+        self.parts = NAMES + [NAMES[0]]
+        doc = dict(scenes=[dict(nodes=[0])], nodes=[dict(extras=dict(hash=RESOURCE+".unit"))]
+                   + [dict(mesh=i, name=n) for i, n in enumerate(NAMES)])
+        self.model = SimpleNamespace(doc=doc, parts=lambda kind: [
+            (n, dict(extras=dict(slot="0x00000009")), None) for n in self.parts])
+        self.entries = [entry(11), entry(7), entry(26)]
+        self.rules = Visibility({7}, {26})
+
+    def test_source_index_namespaces_and_spawned_resource_lookup(self):
+        units = [entry(1, level=4), entry(2, 5, level=4), entry(3, 9, level=4),
+                 entry(4, 15, level=4), entry(5, level=0, prefab_hash="0xdef", prefab_offset=0),
+                 entry(6, level=0), entry(7, sky_slot=2), entry(8, sky_slot=1, sky_active=True)]
+        rules = parse_geleta(geleta(), self.stamps, units)
+        self.assertEqual(rules.destructibles, {2, 3, 5, 6})
+        self.assertEqual(rules.markers, {1, 7})
+        for data in [geleta()[:-1], bytes(4), geleta()[:52]]:
+            with self.assertRaises(ValueError):
+                parse_geleta(data, self.stamps, units)
+
+    def test_per_mesh_bit_order_and_bounds(self):
+        r = self.resource
+        r.meshes = [None]*35
+        struct.pack_into("<III", r.main, 0xc0, 35, 0x80000080, 0x05)
+        self.assertEqual(initial_hidden(r), {7, 31, 32, 34})
+        struct.pack_into("<I", r.main, 0xc0, 36)
+        with self.assertRaises(ValueError):
+            initial_hidden(r)
+
+    def test_damage_settings_trailer_and_per_instance_swaps(self):
+        def record(name, body):
+            return struct.pack("<4s5I", b"LDLD", 1, dl_hash(name), len(body), 1, 0) + body
+
+        body = bytearray(0xa8 + 4*0x60)
+        struct.pack_into("<QI", body, 0, 0xa8, 1)
+        struct.pack_into("<QI", body, 0x30, 0x108, 2)
+        struct.pack_into("<QI", body, 0x60, 0x1c8, 1)
+        for i, tag in enumerate((8, 7, 16, 6)):
+            struct.pack_into("<I", body, 0xa8 + i*0x60 + 0x50, dl_hash("DestructionEffect") + tag)
+        struct.pack_into("<II", body, 0x168, 0xebb58e75, 1)
+        struct.pack_into("<I", body, 0x1c8+0x2c, 0x1234)
+        trailer = struct.pack("<QIIQII", 16, 1, 0, int(RESOURCE, 16), 0, 0)
+        data = (struct.pack("<I", 1) + record("DestructionSettings", body)
+                + record("DestructionTemplates", bytes(16)) + record("DestructionHashMap", trailer))
+        with TemporaryDirectory() as folder:
+            path = Path(folder)/"generated_destruction_settings.dl_bin"
+            path.write_bytes(data)
+            settings = destruction_settings(folder)[int(RESOURCE, 16)]
+            for bad in (data[:-24], data[:-8]+struct.pack("<II", 1, 0)):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    destruction_settings(folder)
+        with self.assertRaises(ValueError):
+            damage_visibility(settings, 0)
+        ops = damage_visibility(settings, 1)
+        self.assertEqual(ops, [(0xebb58e75, False), (0x42f29da2, True)])
+        self.assertEqual(damage_visibility(settings, 2), [(0, False), (0xebb58e75, True)])
+        self.assertEqual(damage_visibility(settings, 3), [(0x1234, True), (0xebb58e75, False)])
+        struct.pack_into("<9I", self.resource.main, 0x80, 2, 0x42f29da2, 0xebb58e75, 28, 1, 32, 1, 1, 0)
+        units = [entry(1), entry(2, damage_visibility=ops)]
+        _, masks, _ = partition(self.model, self.resource, units, KEY, Visibility({1, 2}, set()))
+        self.assertEqual(masks, dict(zip(NAMES, [[1], [0], [0, 1]])))
+
+    def test_per_instance_masks_and_shared_lod(self):
+        def masks():
+            return partition(self.model, self.resource, self.entries, KEY, self.rules)[1]
+        self.assertEqual(masks(), dict(zip(NAMES, [[2], [1, 2], [0, 1, 2]])))
+        self.resource.meshes[1].slots = (15,)
+        self.assertNotIn(NAMES[1], masks())
+        self.resource.meshes[1].slots = (9,)
+        struct.pack_into("<I", self.resource.main, 0x80 + 28, 99)
+        with self.assertRaises(ValueError):
+            masks()
+        struct.pack_into("<I", self.resource.main, 0x28, 1)
+        self.assertEqual(masks(), {n: [2] for n in NAMES})
+
+    def test_audit_retains_groups_but_never_treats_predictions_as_capture(self):
+        batches, masks, info = partition(self.model, self.resource, self.entries, KEY, self.rules)
+        job = dict(generated_visibility={KEY: info}, assets=[])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for asset, members, poses in batches:
+                path = root / (asset + ".transforms")
+                positions(poses).tofile(path)
+                parts = [n for n in self.parts if n in members]
+                job["assets"].append(dict(key=asset, instances=str(path), parts=parts,
+                                          masked_rows=list(masks[parts[0]])))
+            scene = root / "scene.json"
+            scene.write_text(json.dumps(dict(units=self.entries)))
+            with self.assertRaises(ValueError):
+                compare_units(root, root, job, [])
+            scene.write_text(json.dumps(dict(source="independent_generation", units=self.entries)))
+            issues = []
+            result = compare_units(root, root, job, issues)
+            self.assertFalse(issues)
+            self.assertEqual(result["masked_placements"], 6)
+            job["assets"][0]["masked_rows"] = []
+            compare_units(root, root, job, issues)
+            self.assertTrue(issues)

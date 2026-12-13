@@ -26,6 +26,7 @@ _NAMES = {dl_hash(name): name for name in (
     "ZoneSettings", "TerritoryCell", "TerritoryEdge", "SavedPlanetTerritoryGraph",
     "SolarSystemObjectTypes", "SolarSystemSettings", "EnvironmentSettings",
     "PackageLayerTagIndirection", "PlanetOverrideSettings", "SkySettings", "WeatherSettings",
+    "DestructionSettings", "DestructionTemplates", "DestructionHashMap",
 )}
 _NULL = 0xffffffffffffffff
 _HEADER = struct.Struct("<4s5I")
@@ -116,6 +117,9 @@ def read_records(path):
                 raise ValueError(f"Missing record count in {path.name}")
             count = struct.unpack_from("<I", data, pos)[0]
             pos += 4
+            if path.name == "generated_destruction_settings.dl_bin":
+                # Templates and a hash map follow the counted settings.
+                count += 2
         for _ in range(count):
             if pos + _HEADER.size > len(data):
                 raise ValueError(f"Truncated record header in {path.name}")

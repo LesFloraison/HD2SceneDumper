@@ -9,7 +9,7 @@ import struct
 
 import numpy as np
 
-from decal_bindings import DECAL_HASH, _entries, _hash, _id, _levels, _pose, _prefab, _roots, _u32
+from decal_bindings import _entries, _hash, _id, _levels, _pose, _prefab, _roots, _u32
 from generation_alignment import place as _place, tree_axes
 from generation_height import _extract
 from generation_passes import pass_seed
@@ -119,9 +119,31 @@ def _level_data(stamps, cfg, level_dir):
     return payloads
 
 
+def _damage_states(data):
+    # +FDF4FC. Two parallel arrays of authored unit indices and states.
+    start, end = _u32(data, 0xc4), _u32(data, 0xc8)
+    if not start and not end:
+        return {}
+    if start < 256 or start+4 > end or end > len(data):
+        raise ValueError("Invalid level destruction table")
+    n = _u32(data, start)
+    if start+4+8*n != end:
+        raise ValueError("Invalid level destruction table")
+    count = _u32(data, 4)
+    states = {}
+    for i in range(n):
+        source = _u32(data, start+4+4*i)
+        state = _u32(data, start+4+4*(n+i))
+        if source >= count or source in states or state > 3:
+            raise ValueError("Invalid level destruction state")
+        states[source] = state
+    return states
+
+
 def _rows(stamps, cfg, level_dir, fields, locations):
     payloads = _level_data(stamps, cfg, level_dir)
     groups = {key: list(layers(key, data)) for key, data in payloads.items()}
+    damage = {key: _damage_states(data) for key, data in payloads.items()}
     tags = [loc.get("exploration_tag", 0) for loc in locations if int(loc["stamp_id"], 16)]
     for i, stamp in enumerate(stamps):
         key = _hash(stamp["hash"])
@@ -137,7 +159,8 @@ def _rows(stamps, cfg, level_dir, fields, locations):
                 align, *normal = struct.unpack_from("<I3f", data, pos+80)
                 if align not in (0, 1) or not np.isfinite(normal).all():
                     raise ValueError("Unsupported level alignment data")
-                yield i, j, record ^ int(key, 16), resource, compose(local, world), align, normal
+                yield (i, j, record ^ int(key, 16), resource, compose(local, world), align, normal,
+                       damage[key].get(j, 0))
 
 
 def level_units(stamps, cfg, level_dir=None, height=None, *, fields=None, locations=(), first_id=1):
@@ -156,11 +179,20 @@ def level_units(stamps, cfg, level_dir=None, height=None, *, fields=None, locati
     poses = np.stack([r[4] for r in rows])
     if height is not None:
         _place(poses, np.array([r[5] for r in rows], bool), np.array([r[6] for r in rows]), height)
-    for k, (i, j, source, resource, *_) in enumerate(rows):
+    destruction = None
+    for k, (i, j, source, resource, _, _, _, damage) in enumerate(rows):
         nodes, meshes = metadata[resource]
-        yield dict(id=first_id+k, hash=f"0x{resource:016x}", unit_id=f"0x{source:016x}",
-                   meshes=meshes, terrains=0, nodes=nodes, level=i+1,
-                   pose=poses[k].astype(np.float32).ravel().tolist(), source_index=j)
+        unit = dict(id=first_id+k, hash=f"0x{resource:016x}", unit_id=f"0x{source:016x}",
+                    meshes=meshes, terrains=0, nodes=nodes, level=i+1,
+                    pose=poses[k].astype(np.float32).ravel().tolist(), source_index=j)
+        if damage:
+            from generation_visibility import destruction_settings, damage_visibility
+            if destruction is None:
+                if level_dir is None:
+                    raise ValueError("Authored damage requires the level directory and destruction settings")
+                destruction = destruction_settings(Path(level_dir).parent / "visibility")
+            unit.update(damage_state=damage, damage_visibility=damage_visibility(destruction[resource], damage))
+        yield unit
 
 
 class _Choices:
@@ -297,7 +329,7 @@ class _Instance:
     index: int = 0
     cull_xy: tuple | None = None
     ancestors: tuple = ()
-    decal_source: tuple | None = None
+    prefab_source: tuple | None = None
 
 
 def _tree(resource, data, offset, parent, pivot=None, direct=False):
@@ -342,8 +374,7 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=(), 
                 cull_xy = tuple(position[3, :2].tolist())
             units.append(_Instance(resource, pose, align, normal, pivot,
                                    source=record ^ int(obj.key, 16), index=index, cull_xy=cull_xy,
-                                   ancestors=ancestors, decal_source=(obj.key, obj.base)
-                                   if resource == int(DECAL_HASH, 16) else None))
+                                   ancestors=ancestors, prefab_source=(obj.key, obj.base)))
         elif kind == 2:
             if index >= len(vegetation):
                 raise ValueError("Invalid prefab tree reference")
@@ -454,8 +485,8 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
     for row, unit in zip(rows, units):
         if unit.cull_xy is not None:
             row["cull_xy"] = unit.cull_xy
-        if unit.decal_source is not None:
-            row["prefab_hash"], row["prefab_offset"] = unit.decal_source
+        if unit.prefab_source is not None:
+            row["prefab_hash"], row["prefab_offset"] = unit.prefab_source
     rows.extend(vista)
     metadata = _models({int(row["hash"], 16) for row in rows}, cfg)
     for i, row in enumerate(rows):

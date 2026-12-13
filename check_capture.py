@@ -401,6 +401,9 @@ def compare_units(source, folder, job, issues):
     checked = linked = placements = verified = masked = 0
     mismatch = []
     components = job.get("unit_components", {})
+    generated = job.get("generated_visibility", {})
+    if generated and (components or scene.get("source") != "independent_generation"):
+        raise ValueError("Predicted visibility is only valid for independent scenes")
     nodes = None
     if components:
         from mod.read_nodes import read_nodes
@@ -424,13 +427,19 @@ def compare_units(source, folder, job, issues):
             mismatch.append(key)
             continue
         roots = expected(entries)
-        info = components.get(key)
+        info = generated.get(key) if generated else components.get(key)
         try:
             if key in components and (not isinstance(info, dict) or not isinstance(info.get("bindings"), dict)):
                 raise ValueError("Invalid unit bindings")
+            if key in generated:
+                if (not isinstance(info, dict) or not isinstance(info.get("predicted_zero"), dict)
+                        or not info["predicted_zero"]
+                        or not info["predicted_zero"].keys() <= set(info["parts"])
+                        or set(info) != {"unit_ids", "parts", "assets", "predicted_zero"}):
+                    raise ValueError("Invalid predicted visibility inventory")
             keys = info["assets"] if info else [key]
             if info and (info["unit_ids"] != [u["id"] for u in entries] or not keys or keys[0] != key
-                         or not info["bindings"].keys() <= set(info["parts"])):
+                         or not info.get("bindings", {}).keys() <= set(info["parts"])):
                 raise ValueError("Invalid unit inventory")
             seen = []
             for i, subkey in enumerate(keys):
@@ -464,6 +473,13 @@ def compare_units(source, folder, job, issues):
                     raise ValueError("Invalid masked row list")
                 masked += len(mask)
                 for part in set(parts):
+                    if key in generated:
+                        # Check the partition and placements, not the accuracy of
+                        # the prediction. That needs a separate historical scene.
+                        if (mask != info["predicted_zero"].get(part, [])
+                                or not np.array_equal(raw, roots.ravel())):
+                            raise ValueError("Predicted rows or root poses disagree")
+                        continue
                     if mask != info.get("mask_zero", {}).get(part, []):
                         raise ValueError("Hidden instance grouping mismatch")
                     if mask:
@@ -491,6 +507,7 @@ def compare_units(source, folder, job, issues):
         linked += sum(x.get("level", 0) in valid_levels for x in entries)
     mismatch.extend(sorted(assets))
     mismatch.extend(sorted(components.keys() - {a["key"] for a in job["assets"]}))
+    mismatch.extend(sorted(generated.keys() - {a["key"] for a in job["assets"]}))
     if groups or mismatch:
         issues.append("prepared unit instances differ from captured records")
     origins = job.get("stamps", [])
