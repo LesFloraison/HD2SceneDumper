@@ -113,7 +113,7 @@ def master_projector(config, settings, unit_id):
 
 
 def snapshot(config, fields, row, terrain, material, settings, output, *, density_tier=2,
-             sky_args=None, active_sky_slots=()):
+             sky_args=None, active_sky_slots=(), forge_credits_chance=30):
     """Write the UE importer's interchange files, without simulating a live registry."""
     params = row["parameters"]
     procedural = generate(terrain.height, material, terrain.zone,
@@ -129,7 +129,8 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
     units = direct + nested
     entities = config.directory.parent/"visibility"/"generated_entities.dl_bin"
     markers = marker_units(settings, units, height=terrain.height, fields=fields, seed=row["seed"],
-                           entities=entities)
+                           entities=entities, generation_settings=config.records("generation_settings")[0],
+                           forge_credits_chance=forge_credits_chance)
     units.extend(markers)
     first_id = 1 + max((u["id"] for u in units), default=0)
     sky = list(sky_units(config, fields, settings, first_id, **(sky_args or {})))
@@ -154,7 +155,8 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
                 procedural=len(procedural), static_trees=len(static))
 
 
-def run(seed, config_dir, settings, tools, output, *, intermediates=False, density_tier=2, context=None):
+def run(seed, config_dir, settings, tools, output, *, intermediates=False, density_tier=2, context=None,
+        forge_credits_chance=30):
     fields = decode_seed(seed)
     config = GenerationConfig(config_dir / "data")
     params = config.parameters(fields)
@@ -164,6 +166,8 @@ def run(seed, config_dir, settings, tools, output, *, intermediates=False, densi
         raise ValueError("Expected an ordinary Automaton mission in region_sandy_mountain_islands")
     if type(density_tier) is not int or not 0 <= density_tier <= 3:
         raise ValueError("Expected density tier 0 to 3")
+    if type(forge_credits_chance) is not int or not 0 <= forge_credits_chance <= 100:
+        raise ValueError("Expected a Forge Credits chance from 0 to 100")
     output.mkdir(parents=True)
     print("Generating layout from the operation input", flush=True)
     rows = list(attempts(config, fields, include_levels=True, all_sites=intermediates))
@@ -182,9 +186,10 @@ def run(seed, config_dir, settings, tools, output, *, intermediates=False, densi
     print("Placing authored units and generating scatter", flush=True)
     counts = snapshot(config, fields, row, terrain, material, settings, output,
                       density_tier=density_tier, sky_args=sky_args,
-                      active_sky_slots=(context or {}).get("active_sky_slots", ()))
+                      active_sky_slots=(context or {}).get("active_sky_slots", ()),
+                      forge_credits_chance=forge_credits_chance)
     report = dict(build=25480438, source="independent_generation", seed=seed, fields=fields,
-                  context=context,
+                  context=context, forge_credits_chance=forge_credits_chance,
                   attempts=[r["seed"] for r in rows], effective_seed=row["seed"], density_tier=density_tier,
                   sha256=hashes, terrain_patches=len(terrain.patches), levels=terrain.levels["level_count"],
                   **counts)
@@ -201,6 +206,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="A new directory for this scene")
     parser.add_argument("--intermediates", action="store_true", help="Retain layout and intermediate R32 maps")
     parser.add_argument("--density-tier", type=int, choices=range(4), default=2)
+    parser.add_argument("--forge-credits-chance", type=int, default=30, metavar="PERCENT",
+                        help="HellForge cache credit setting from 0 to 100 (local default 30)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ue", action="store_true", help="Import and verify a uniquely named UE level")
     mode.add_argument("--prepare-only", action="store_true", help="Build the UE import job without running UE")
@@ -211,6 +218,7 @@ def main():
         parser.error("Choose a new output directory")
     report = run(load_seed(args.seed), args.config, settings, args.tools, output,
                  intermediates=args.intermediates, density_tier=args.density_tier,
+                 forge_credits_chance=args.forge_credits_chance,
                  context=json.loads(args.context.read_text(encoding="utf-8-sig")) if args.context else None)
     print(json.dumps(report, indent=2))
     if args.ue or args.prepare_only:
