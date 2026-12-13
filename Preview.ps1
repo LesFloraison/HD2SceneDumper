@@ -6,7 +6,8 @@ param(
     [ValidatePattern('^[a-zA-Z0-9_]+$')][string]$Name = 'preview',
     [switch]$Test,
     [switch]$CapturedView,
-    [switch]$NoFog
+    [switch]$NoFog,
+    [switch]$Unlit
 )
 $ErrorActionPreference = 'Stop'
 $folder = (Resolve-Path -LiteralPath $Capture).ProviderPath
@@ -45,6 +46,7 @@ $argsUE = @(
 if ($CapturedView -and $job.vertical_fov) { $argsUE += "-VerticalFOV=$($job.vertical_fov)" }
 if ($CapturedView -and $job.aspect_ratio) { $argsUE += "-PreviewAspect=$($job.aspect_ratio)" }
 if ($NoFog) { $argsUE += '-ScenePreviewNoFog' }
+if ($Unlit) { $argsUE += '-ScenePreviewUnlit' }
 $lock = [IO.File]::Open("$PSScriptRoot\UE\Saved\preview.lock",'OpenOrCreate','ReadWrite','None')
 try {
     $started = [DateTime]::UtcNow

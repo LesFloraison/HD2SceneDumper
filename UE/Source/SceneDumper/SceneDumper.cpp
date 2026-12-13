@@ -59,7 +59,11 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
                 if (FParse::Value(FCommandLine::Get(),TEXT("VerticalFOV="),Vertical) && Vertical>0 && Vertical<175)
                     View->ViewFOV = FMath::RadiansToDegrees(2.*FMath::Atan(
                         FMath::Tan(FMath::DegreesToRadians(Vertical*0.5)) * double(Size.X)/Frame.Y));
-                View->SetViewMode(VMI_Lit);
+                // Compare materials and geometry without inheriting different
+                // mission sun positions. This never changes the saved map.
+                const bool bUnlit = FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewUnlit"));
+                View->SetViewMode(bUnlit ? VMI_Unlit : VMI_Lit);
+                if (bUnlit) UE_LOG(LogTemp,Display,TEXT("Diagnostic unlit view"));
                 if (FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewNoFog")))
                 {
                     View->EngineShowFlags.SetFog(false);
