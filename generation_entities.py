@@ -296,6 +296,7 @@ class _Instance:
     source: int = 0
     index: int = 0
     cull_xy: tuple | None = None
+    ancestors: tuple = ()
 
 
 def _tree(resource, data, offset, parent, pivot=None, direct=False):
@@ -308,7 +309,7 @@ def _tree(resource, data, offset, parent, pivot=None, direct=False):
     return _Instance(resource, compose(local, parent), align, tuple(normal), pivot, scale)
 
 
-def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
+def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=(), ancestors=()):
     sources = _entries(data, 0x10, 112)
     vegetation = _table(data, 0x1c, 56)
     for kind, index in stream.select(data):
@@ -324,7 +325,7 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
             normal = struct.unpack_from("<3f", data, pos+72)
             align = _u32(data, pos+92)
             local = local_pose(values)
-            pose = compose(local, parent)
+            pose = local.copy() if ancestors else compose(local, parent)
             # The prefab pose getter at +F25ABE looks up the original unit
             # index in the grouped table. This can point at a different
             # (even inactive) entry. Only the culling position is affected.
@@ -339,13 +340,16 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
                     position = compose(position, pivot[0])
                 cull_xy = tuple(position[3, :2].tolist())
             units.append(_Instance(resource, pose, align, normal, pivot,
-                                   source=record ^ int(obj.key, 16), index=index, cull_xy=cull_xy))
+                                   source=record ^ int(obj.key, 16), index=index, cull_xy=cull_xy,
+                                   ancestors=ancestors))
         elif kind == 2:
             if index >= len(vegetation):
                 raise ValueError("Invalid prefab tree reference")
             pos = vegetation[index]
             resource, = struct.unpack_from("<Q", data, pos)
-            trees.append(_tree(resource, data, pos+8, parent, pivot))
+            tree = _tree(resource, data, pos+8, np.eye(4, dtype=np.float32) if ancestors else parent, pivot)
+            tree.ancestors = ancestors
+            trees.append(tree)
         elif kind == 3:
             if index >= len(obj.links):
                 raise ValueError("Invalid prefab link")
@@ -354,7 +358,9 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
             if key in trail:
                 raise ValueError("Cyclic prefab reference")
             # Only a level root can rotate its whole subtree about a pivot.
-            _expand(stream, *external[key], external, compose(pose, parent), pivot, units, trees, trail+(key,))
+            chain = ancestors+(pose,) if pivot is not None else ()
+            _expand(stream, *external[key], external, compose(pose, parent), pivot, units, trees,
+                    trail+(key,), chain)
         # Kind 1 is a mesh batch, neither a unit nor a tree.
 
 
@@ -367,7 +373,14 @@ def _attach(items, height):
         parents = [item.pivot for item in items if item.pivot is not None]
         basis = np.stack([matrix for matrix, _ in parents])
         if height is not None:
-            _place(basis, np.ones(len(parents), bool), np.array([n for _, n in parents]), height)
+            tilt = np.array([n is not None for _, n in parents])
+            normals = np.array([n if n is not None else (0., 0., 1.) for _, n in parents])
+            _place(basis, tilt, normals, height)
+        # Multiply from the attached root down to each leaf. Multiplying
+        # local transforms first changes float32 translations and rotations.
+        for i, item in enumerate(item for item in items if item.pivot is not None):
+            for local in item.ancestors:
+                basis[i] = compose(local, basis[i])
         poses[pivot] = compose(poses[pivot], basis)
     if height is not None:
         if any(item.align not in (0, 1) for item in items):
@@ -414,10 +427,16 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
                 raise ValueError("Invalid level prefab alignment")
             local = local_pose(struct.unpack_from("<10f", data, info-40))
             parent = compose(local, world)
-            pivot = (parent, normal) if align else None
+            # External references always sample the parent. Embedded
+            # prefabs use +0x40 to distinguish whole-group attachment
+            # from individual placement. +0x3c controls only the tilt.
+            grouped = _u32(data, pos+64) if obj.base else 1
+            if grouped not in (0, 1) or (align and not grouped):
+                raise ValueError("Invalid level prefab attachment mode")
+            pivot = (parent, normal if align else None) if grouped else None
             # Retain children in local space until the root tilt is known.
             # A world-space round trip loses precision in small offsets.
-            local_parent = np.eye(4, dtype=np.float32) if align else parent
+            local_parent = np.eye(4, dtype=np.float32) if grouped else parent
             _expand(stream, prefab, obj, external, local_parent, pivot, units, trees)
         indices.extend([i]*(len(units)-len(indices)))
     scatter = np.zeros(len(trees), RECORD)

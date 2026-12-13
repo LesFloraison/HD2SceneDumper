@@ -149,6 +149,30 @@ class TestEntities(unittest.TestCase):
         with self.assertRaises(ValueError):
             expand()
 
+    def test_height_only_prefab_does_not_resample_or_tilt_children(self):
+        height = np.zeros((4096, 4096), np.float32)
+        height[2047, 2048] = 8
+        height[2048, 2047] = 6
+        root = np.eye(4, dtype=np.float32)
+        root[3, 2] = -3
+        local = np.eye(4, dtype=np.float32)
+        local[3, 0] = 10
+        child = _Instance(1, local, 1, (0., 0., 1.), (root, None))
+        pose, = _attach([child], height)
+        np.testing.assert_array_equal(pose[3], [10, 0, 5, 1])
+        np.testing.assert_array_equal(pose[:3], local[:3])
+
+    def test_nested_ref_applies_root_before_child(self):
+        # Cancelling offsets illustrate loss of precision in (leaf @ link) @ root.
+        root = np.eye(4, dtype=np.float32)
+        root[3, 0] = 512
+        link = np.eye(4, dtype=np.float32)
+        link[3, 0] = -512
+        leaf = np.eye(4, dtype=np.float32)
+        leaf[3, 0] = 1e-6
+        child = _Instance(1, leaf, 0, (0., 0., 1.), (root, None), ancestors=(link,))
+        np.testing.assert_array_equal(_attach([child], None)[0], leaf)
+
     def test_whole_prefab_rotates_around_root(self):
         image = np.zeros((4096, 4096), np.float32)
         # Exactly Y=0 maps to row 2047 after integer conversion and flip.
