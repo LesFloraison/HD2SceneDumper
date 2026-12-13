@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 from generation_entities import (Layer, layers, level_units, vista_units, cull_units, _Choices,
-                                 _Instance, _attach, _model_half_extents, _place)
+                                 _Instance, _attach, _model_half_extents, _models, _place)
 from stingray_hash import id_string64
 
 
@@ -147,6 +147,17 @@ class TestEntities(unittest.TestCase):
         struct.pack_into("<I", raw, 320+12+44, 1)
         with self.assertRaises(ValueError):
             _model_half_extents(raw)
+
+    @patch("generation_entities._extract")
+    def test_non_renderable_category_keeps_nodes(self, extract):
+        raw = bytearray(560)
+        struct.pack_into("<I", raw, 0x2c, 10800438)
+        for pos, value in ((0x34, 128), (0x64, 320), (128, 1), (320, 1)):
+            struct.pack_into("<I", raw, pos, value)
+        hidden = raw.copy()
+        struct.pack_into("<Q", hidden, 0x10, 0xfce38c71ca9c2166)
+        extract.return_value = {1: {".main": hidden}, 2: {".main": raw}}
+        self.assertEqual(_models({1, 2}, {}), {1: (1, 0), 2: (1, 1)})
 
     @patch("generation_entities.bounds", return_value=(-10, -10, 10, 10))
     @patch("generation_entities._model_half_extents", side_effect=lambda data: data)

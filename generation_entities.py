@@ -96,7 +96,10 @@ def _models(keys, cfg):
         if (min(joints, meshes) < 116 or joints+16+136*n > len(data)
                 or meshes+4+8*m > len(data)):
             raise ValueError("Invalid unit geometry bounds")
-        result[key] = n, m
+        # This resource category carries mesh metadata but contributes no
+        # active render meshes in the current engine build.
+        category, = struct.unpack_from("<Q", data, 0x10)
+        result[key] = n, 0 if category == 0xfce38c71ca9c2166 else m
     return result
 
 
