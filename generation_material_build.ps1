@@ -10,7 +10,7 @@ Push-Location $build
 try {
     $setup = 'call "' + $devcmd + '" -no_logo -arch=amd64 -host_arch=amd64 && cl.exe'
     $flags = ' /nologo /std:c++17 /EHsc /utf-8 /W4 /O2 /MT'
-    foreach ($helper in 'generation_material_gpu', 'generation_height_patch_gpu') {
+    foreach ($helper in 'generation_material_gpu', 'generation_height_patch_gpu', 'generation_height_zone_gpu') {
         & $env:ComSpec /d /c "$setup$flags `"$PSScriptRoot\$helper.cpp`" /Fe:$helper.exe"
         if ($LASTEXITCODE -ne 0) { throw "Failed to build $helper" }
     }
