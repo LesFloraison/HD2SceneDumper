@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import venv
 from unittest.mock import patch
 
 import watch
@@ -132,7 +133,7 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(watch.watcher_state(self.folder)["mode"], "idle")
 
 
-@unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "Windows PowerShell")
+@unittest.skipUnless(sys.platform == "win32", "Windows PowerShell")
 class LauncherTest(unittest.TestCase):
     """Execute an isolated launcher against a fake CLI, never the installed game."""
 
@@ -155,17 +156,47 @@ class LauncherTest(unittest.TestCase):
         ue = self.root / "UE/Binaries/Win64"
         ue.mkdir(parents=True)
         (ue / "UnrealEditor-SceneDumper.dll").touch()
-        cli = self.install / "app/cli/mock-cli.ps1"
-        cli.parent.mkdir(parents=True)
-        cli.write_text("$args -join ' '\n$global:LASTEXITCODE = 0\n")
+        self.cli = self.install / "app/cli/mock-cli.ps1"
+        self.cli.parent.mkdir(parents=True)
+        self.cli.write_text("$args -join ' '\n$global:LASTEXITCODE = 0\n")
         (self.root / "settings.json").write_text(json.dumps(dict(
             game=str(self.install / "game"), python=sys.executable)))
 
-    def launch(self, *args):
+    def launch(self, *args, shell=None):
+        shell = shell or shutil.which("pwsh") or "powershell.exe"
         return subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(self.launcher), *args],
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+             "-File", str(self.launcher), *args],
             cwd=self.root, text=True, encoding="utf-8", errors="replace", timeout=30,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=watch.HIDDEN)
+
+    def isolated_python(self, dependencies=True):
+        env = self.root / ".venv"
+        venv.EnvBuilder(with_pip=False).create(env)
+        # The launcher imports these two modules. The isolated watcher never
+        # converts anything and needs neither a package download nor a GPU.
+        if dependencies:
+            for name in ("numpy.py", "PIL.py"):
+                (env / "Lib/site-packages" / name).touch()
+        return str(env / "Scripts/python.exe")
+
+    def finish_isolated_session(self):
+        (self.cli.parent / "finished").touch()
+        for _ in range(200):
+            mode = watch.watcher_state(self.folder)["mode"]
+            if mode == "idle":
+                # The child releases the workspace lock before the Windows
+                # venv launcher has exited and released its executable.
+                try:
+                    (self.root / ".venv/Scripts/python.exe").unlink(missing_ok=True)
+                except PermissionError:
+                    time.sleep(.05)
+                    continue
+                return
+            if mode == "watch":
+                watch.stop_standalone(self.folder)
+            time.sleep(.05)
+        self.fail("Temporary watcher failed to finish")
 
     def temporary_monitor(self, directory, relative=False):
         script = "watch.py" if relative else str(directory / "watch.py")
@@ -192,12 +223,12 @@ class LauncherTest(unittest.TestCase):
         self.state.write_text(json.dumps(metadata))
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f"standalone watcher (PID {watcher.pid})", result.stdout)
-        self.assertEqual((self.folder / "hellforge.log").read_text().strip(),
+        self.assertIn(f"standalone watcher (PID {metadata['pid']})", result.stdout)
+        self.assertEqual((self.folder / "hellforge.log").read_text(encoding="utf-8-sig").strip(),
                          "play --multiplayer no --war open --local-playfab yes")
         again = self.launch("-WatchOnly", "-Hidden")
         self.assertEqual(again.returncode, 0, again.stdout)
-        self.assertIn(f"standalone watcher (PID {watcher.pid})", again.stdout)
+        self.assertIn(f"standalone watcher (PID {metadata['pid']})", again.stdout)
         self.assertIsNone(watcher.poll())
         self.assertEqual(json.loads(self.state.read_text()), metadata)
 
@@ -205,7 +236,7 @@ class LauncherTest(unittest.TestCase):
         watcher = self.temporary_monitor(self.root, relative=True)
         result = self.launch("-WatchOnly", "-Hidden")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f"standalone watcher (PID {watcher.pid})", result.stdout)
+        self.assertIn(f"standalone watcher (PID {watch.watcher_state(self.folder)['pid']})", result.stdout)
         self.assertIsNone(watcher.poll())
 
     def test_reject_live_pid_in_another_workspace(self):
@@ -214,9 +245,64 @@ class LauncherTest(unittest.TestCase):
         shutil.copyfile(watch.ROOT / "watch.py", other / "watch.py")
         foreign = self.temporary_monitor(other)
         with watch.singleton(self.folder):
-            self.state.write_text(json.dumps(dict(pid=foreign.pid, mode="watch", token="other")))
+            pid = watch.watcher_state(other / "captures")["pid"]
+            self.state.write_text(json.dumps(dict(pid=pid, mode="watch", token="other")))
             result = self.launch()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another workspace", result.stdout)
         self.assertFalse((self.folder / "hellforge.log").exists())
         self.assertIsNone(foreign.poll())
+
+    def test_venv_background_watcher_reports_live_pid_and_is_reusable(self):
+        python = self.isolated_python()
+        self.addCleanup(self.finish_isolated_session)
+        result = self.launch("-WatchOnly", "-Hidden", "-Python", python, shell="powershell.exe")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        info = watch.watcher_state(self.folder)
+        self.assertEqual(info["mode"], "watch")
+        self.assertIn(f"Watcher PID {info['pid']}.", result.stdout)
+        again = self.launch("-Python", python)
+        self.assertEqual(again.returncode, 0, again.stdout)
+        self.assertIn(f"standalone watcher (PID {info['pid']})", again.stdout)
+        self.assertEqual(watch.watcher_state(self.folder), info)
+        self.assertEqual((self.folder / "hellforge.log").read_text(encoding="utf-8-sig").strip(),
+                         "play --multiplayer no --war open --local-playfab yes")
+        stop = self.launch("-Stop", "-Python", python)
+        self.assertEqual(stop.returncode, 0, stop.stdout)
+
+    def test_venv_offline_session_is_confirmed_but_never_reused(self):
+        python = self.isolated_python()
+        # Route only this temporary copy's --play through a blocking fake CLI.
+        script = self.root / "watch.py"
+        source = script.read_text(encoding="utf-8")
+        fake = ('["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", '
+                '"-File", str(cli), "play",')
+        script.write_text(source.replace('[str(cli), "play",', fake), encoding="utf-8")
+        with self.cli.open("a") as stream:
+            stream.write("for ($i = 0; $i -lt 800 -and !(Test-Path finished); $i++) { Start-Sleep -Milliseconds 50 }\n")
+        self.addCleanup(self.finish_isolated_session)
+        result = self.launch("-Python", python)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        info = watch.watcher_state(self.folder)
+        self.assertEqual(info["mode"], "offline")
+        self.assertIn(f"Watcher PID {info['pid']}.", result.stdout)
+        again = self.launch("-Python", python)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("watcher is offline", again.stdout)
+        # A misleading state file cannot make --play look like a standalone watcher.
+        self.state.write_text(json.dumps(dict(info, mode="watch")))
+        try:
+            forged = self.launch("-WatchOnly", "-Hidden", "-Python", python)
+            self.assertNotEqual(forged.returncode, 0)
+            self.assertIn("Unexpected command for watcher", forged.stdout)
+        finally:
+            self.state.write_text(json.dumps(info))
+
+    def test_missing_python_or_dependencies_recommends_setup(self):
+        for python in (str(self.root / "missing.exe"), self.isolated_python(dependencies=False)):
+            with self.subTest(python=python):
+                result = self.launch("-Python", python)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Setup.cmd", result.stdout)
+                self.assertIn("Python 3.11+", result.stdout)
+                self.assertFalse(self.state.exists())

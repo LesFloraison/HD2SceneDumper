@@ -28,6 +28,7 @@ try:
     from scene_catalog import SceneCatalog
     from scene_library import SceneLibrary
     from scene_maps import terrain_extent, terrain_png
+    from studio_health import runtime_checks
     from studio_jobs import Jobs, bounded, effects, plan_input, read, summary
     from watch import watcher_state, singleton, WatcherBusy
 except ImportError as exc:
@@ -79,7 +80,7 @@ class Studio:
             self.catalog = SceneCatalog(self.root, self.config)
             self.options = self.catalog.options()
         except BAD as exc:
-            self.error = "静态配置未就绪。请检查 build/independent-config。 " + str(exc)
+            self.error = "独立生成未就绪，仍可使用 F9 采集和 UE 导入。运行 Setup.cmd 选择完整安装。 " + str(exc)
             self.options = {"planets": [], "missions": [], "operations": [], "mission_counts": []}
             self.catalog = None
         self.library = SceneLibrary(self.root, self.config if self.catalog else None)
@@ -119,23 +120,8 @@ class Studio:
         return plan
 
     def diagnostics(self):
-        game = Path(self.settings.get("game", "__missing__"))
-        engine = Path(self.settings.get("engine", "__missing__"))
         config = self.root / "build/independent-config"
-        checks = [
-            ("游戏资源库", [game]),
-            ("HellForge 离线启动器", [game.parent / "app/cli/HellForge.Cli.exe"]),
-            ("F9 采集模组", [game.parent / "mods/hd2-scene-dumper/hd2_scene_dumper.dll"]),
-            ("Filediver", [Path(self.settings.get("filediver", "__missing__"))]),
-            ("Unreal Engine 5.6", [engine / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe",
-                                    engine / "Engine/Binaries/Win64/UnrealEditor.exe"]),
-            ("UE 导入器", [self.root / "UE/Binaries/Win64/UnrealEditor-SceneDumper.dll"]),
-            ("配置与原始关卡", [config / n for n in ("data", "levels", "visibility", "mission_rules.json",
-                                            "mission_deltas.json", "all_biomes_scatter_rules.json")]),
-            ("地形计算工具", [self.root / f"build/generation_{n}_gpu.exe" for n in
-                              ("height_patch", "height_zone", "material", "material_weights")])]
-        return dict(checks=[dict(name=name, missing=[str(p) for p in paths if not p.exists()],
-                                 path=str(paths[0])) for name, paths in checks],
+        return dict(checks=runtime_checks(self.root, self.settings),
                     free_gb=round(shutil.disk_usage(self.root).free / (1024**3), 1),
                     root=str(self.root), config=str(config), error=self.error,
                     log=tail(self.root / "captures/watch.log", 3000))

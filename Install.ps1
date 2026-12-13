@@ -1,56 +1,72 @@
+# Windows PowerShell 5.1 / PowerShell 7. No Python packages needed to bootstrap.
 [CmdletBinding()]
 param(
-    [string]$HellForge = 'D:\CDXrepo\HellForge',
-    [string]$Engine = 'D:\Epic\UE_5.6',
-    [string]$Filediver = 'D:\CDXrepo\HF_analysis\tools\filediver-v0.7.74\filediver-cli\filediver.exe',
-    [string]$Python = (Get-Command python.exe).Source,
+    [string]$HellForge,
+    [string]$Engine,
+    [string]$Filediver,
+    [string]$Python,
+    [string]$StaticPack,
+    [switch]$Interactive,
+    [switch]$CheckOnly,
+    [switch]$Preflight,
+    [switch]$CaptureOnly,
+    [switch]$NoPip,
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
-$cli = Join-Path $HellForge 'app\cli\HellForge.Cli.exe'
-$game = Join-Path $HellForge 'game'
-$mod = Join-Path $HellForge 'mods\hd2-scene-dumper'
-$manifest = Join-Path $mod 'hellforge-mod.json'
-$id = 'local.hd2-scene-dumper'
-if ((Get-Content -LiteralPath "$HellForge\app\engine.json" -Raw | ConvertFrom-Json).build -ne '25480438') {
-    throw 'Unsupported HellForge build. Expected 25480438.'
+
+function Test-StudioPython([string]$Exe) {
+    if (!$Exe -or !(Test-Path -LiteralPath $Exe -PathType Leaf) -or $Exe -match '\\WindowsApps\\python.exe$') {
+        return $false
+    }
+    try {
+        & $Exe -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)'
+        return $LASTEXITCODE -eq 0
+    } catch { return $false }
 }
-$ue = Get-Content -LiteralPath "$Engine\Engine\Build\Build.version" -Raw | ConvertFrom-Json
-if ($ue.MajorVersion -ne 5 -or $ue.MinorVersion -ne 6) { throw 'UE 5.6 required.' }
-foreach ($item in @($cli, $Python, $Filediver, "$Engine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe")) {
-    if (!(Test-Path -LiteralPath $item -PathType Leaf)) { throw "Missing $item" }
+
+if ($Python) {
+    if (Test-Path -LiteralPath $Python -PathType Leaf) {
+        $Python = (Resolve-Path -LiteralPath $Python).ProviderPath
+    } else {
+        $Python = Get-Command -Name $Python -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { Test-StudioPython $_.Source } | Select-Object -First 1 -ExpandProperty Source
+    }
+} else {
+    $config = Join-Path $PSScriptRoot 'settings.json'
+    if (Test-Path -LiteralPath $config) {
+        try { $Python = (Get-Content -Encoding UTF8 -LiteralPath $config -Raw | ConvertFrom-Json).python }
+        catch { throw "Invalid settings.json. Repair or back up and rename $config" }
+    }
+    if (!(Test-StudioPython $Python)) {
+        $Python = $null
+        $local = Join-Path $PSScriptRoot 'build\studio-venv\Scripts\python.exe'
+        $candidates = @($local) + @(Get-Command -Name python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Source)
+        foreach ($candidate in $candidates) {
+            if (Test-StudioPython $candidate) { $Python = $candidate; break }
+        }
+        if (!$Python -and (Get-Command py.exe -ErrorAction SilentlyContinue)) {
+            $candidate = & py.exe -3 -B -c 'import sys; print(sys.executable)'
+            if (Test-StudioPython $candidate) { $Python = $candidate }
+        }
+    }
 }
-& $Python -c 'import numpy, PIL, sys; assert sys.version_info >= (3, 10)'
-if ($LASTEXITCODE) { throw 'Python 3.10+, numpy and Pillow required. See requirements.txt.' }
-if ((Test-Path -LiteralPath $mod) -and (!(Test-Path -LiteralPath $manifest) -or
-    (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).id -ne $id)) {
-    throw "Destination already belongs to another mod: $mod"
+if (!(Test-StudioPython $Python)) {
+    throw 'Python 3.11+ x64 required. Install Python 3.13 from https://www.python.org/downloads/windows/ or specify -Python <path-to-python.exe>.'
 }
-if (!$SkipBuild) {
-    & "$PSScriptRoot\mod\build.ps1" -HellForge $HellForge -Test
-    & "$PSScriptRoot\BuildUE.ps1" -Engine $Engine
+
+$arguments = @('-B', '-X', 'utf8', (Join-Path $PSScriptRoot 'install_studio.py'))
+foreach ($key in 'HellForge','Engine','Filediver','StaticPack') {
+    if ($PSBoundParameters[$key]) {
+        $value = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PSBoundParameters[$key])
+        # Windows PowerShell 5.1 misquotes a trailing backslash after a space.
+        if ($value.Length -gt [IO.Path]::GetPathRoot($value).Length) { $value = $value.TrimEnd('\','/') }
+        $arguments += @("--$key", $value)
+    }
 }
-$stage = "$PSScriptRoot\build\mod"
-if (!(Test-Path -LiteralPath "$stage\hd2_scene_dumper.dll") -or
-    !(Test-Path -LiteralPath "$PSScriptRoot\UE\Binaries\Win64\UnrealEditor-SceneDumper.dll")) {
-    throw 'Build the native mod and Unreal project before deployment.'
+foreach ($key in 'Interactive','CheckOnly','Preflight','CaptureOnly','NoPip','SkipBuild') {
+    if ($PSBoundParameters[$key]) { $arguments += "--$key" }
 }
-if (Get-Process -Name 'helldivers2','HellForge.Session' -ErrorAction SilentlyContinue) {
-    throw 'Install between sessions. HellForge locks mod files and may disable a mod modified during play.'
-}
-$utf8 = [System.Text.UTF8Encoding]::new($false)
-$settings = @{game=$game; engine=$Engine; filediver=$Filediver; python=$Python} | ConvertTo-Json
-[IO.File]::WriteAllText("$PSScriptRoot\settings.json", $settings, $utf8)
-New-Item -Path $mod,"$PSScriptRoot\captures" -ItemType Directory -Force | Out-Null
-Copy-Item -LiteralPath "$stage\hd2_scene_dumper.dll","$stage\hellforge-mod.json" -Destination $mod -Force
-[IO.File]::WriteAllLines("$mod\outputs.txt", [string[]]@("$PSScriptRoot\captures"), $utf8)
-# Retire the old in-process startup only for this installation.
-if ((Test-Path -LiteralPath "$mod\converter.txt") -and
-    (Get-Content -LiteralPath "$mod\converter.txt" -Encoding utf8)[1] -eq "$PSScriptRoot\export_scene.py") {
-    Remove-Item -LiteralPath "$mod\converter.txt"
-}
-& $cli mod-switch --id $id --on yes | Out-Null
-if ($LASTEXITCODE) { throw 'HellForge could not enable the scene dumper.' }
-$entry = (& $cli mods | ConvertFrom-Json).mods | Where-Object id -eq $id
-if (!$entry.enabled -or $entry.unsupported) { throw 'HellForge did not accept the mod.' }
-Write-Host "Installed $id. Start with .\StartOffline.ps1, land, then press F9."
+& $Python @arguments
+if ($LASTEXITCODE) { throw "Scene Studio setup failed (exit code $LASTEXITCODE). See details above." }

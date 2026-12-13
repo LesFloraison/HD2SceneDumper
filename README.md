@@ -2,19 +2,83 @@
 
 本机离线 HellForge 的任务场景生成与导出工具。已适配游戏 build 25480438、HellForge SDK 20 和 Unreal Engine 5.6.1。可以从开局参数独立生成初始静态地图，也可以落地后按 **F9** 采集实际对局。两条路径均能导出可编辑的 `Scene.umap` 及依赖资源。
 
-## HD2 Scene Studio
+## 新机安装
 
-双击仓库根目录的 [SceneStudio.cmd](SceneStudio.cmd) 打开本机图形界面。首次使用先点右上角的齿轮，检查「环境与日志」。
+**先运行 [Setup.cmd](Setup.cmd)，安装完成后用 [SceneStudio.cmd](SceneStudio.cmd) 打开工作台。** 首次打开工作台时若没有本机配置，也会进入安装向导。接手项目的 agent 可直接看[命令行部署](#命令行部署)和[首次验收](#首次验收)。
 
-- 要[验证同一局](docs/scene_studio.md#做一次同局测试)，点「启动离线游戏」，落地后按 **F9**。在「采集记录」选中本局，查看「源头数据」，点「生成并验证」。完成后可在「验证结果」里对比两张地图并渲染同机位图片。
-- 要[按参数生成](docs/scene_studio.md#不启动游戏直接生成一张地图)，进入「独立生成」，选择「载入示例」或自行配置，核对「开局预览」后生成。在「任务中心」查看进度、日志和生成历史。
+### 准备清单
+
+| 准备项 | 要求 |
+|---|---|
+| Windows x64 | Windows PowerShell 5.1，Edge 或 Chrome。工作目录需要可写，建议放在本地 SSD。 |
+| HellForge 0.5 Beta 与完整游戏 | 核对 `app/engine.json` 的 build 为 `25480438`，`app/sdk/hellforge_mod.h` 的 SDK 为 20。保留 `app/cli`、`game/data` 等原始目录结构。 |
+| UE 5.6.1 | 支持指定源码引擎根目录。先按该引擎的流程构建 Win64 Development Editor 和 ShaderCompileWorker。安装器会编译本项目的 Editor 模块。 |
+| Visual Studio 2022 | 安装 C++ 游戏开发或对应构建工具，含 MSVC x64、Windows SDK、`vswhere.exe`。地形工具使用 D3D11 硬件，UE 打开和渲染地图使用 DX12、SM6。 |
+| [Python x64](https://www.python.org/downloads/windows/) | 3.11 起，推荐 3.13。安装时启用 PATH 或 Python Launcher。需要 NumPy ≥ 1.25、Pillow ≥ 10，安装器会检查并补齐。 |
+| [Filediver CLI](https://github.com/xypwn/filediver/releases) | 使用 v0.7.74 Windows x64 命令行版，保留同包的 `ffmpeg.exe`。可将目录放到 `tools/filediver-cli/`，也可以在向导中指定路径。 |
+| 独立生成静态包 | 完整安装需要下文的 ZIP 或已校验的 `build/independent-config/`。只做 F9 采集和 UE 导入可跳过。 |
+
+**定制引擎**请选含 `Engine` 子目录的根目录，如 `E:\UE56-Custom`。先确认 `Engine\Binaries\Win64` 下有 `UnrealEditor.exe` 和 `UnrealEditor-Cmd.exe`。首次部署或切换引擎时重新编译，避免复制其他机器的 `UE/Binaries` 和 `UE/Intermediate`。同为 5.6.1 也可能有不同的 BuildId。工作台会按配置的路径启动 UE，双击 `.uproject` 可能打开另一套关联引擎。
+
+### 从已有电脑迁移静态数据
+
+在新电脑上克隆或拉取含 `Setup.cmd` 的完整项目。Git 中没有游戏资源和本机设置。若已拿到 `HD2SceneStudio-25480438-static.zip`，将它放到**新项目根目录**，无需手动解压。若没有，在能正常独立生成的旧电脑上获取本版代码，进入仓库根目录运行以下命令。输出文件已存在时请换一个新文件名。
+
+```powershell
+python -B studio_bundle.py check
+python -B studio_bundle.py pack --output .\HD2SceneStudio-25480438-static.zip
+```
+
+打包工具只收录 875 项生成数据和最多 6 项界面名称数据。它校验 19 张生成表、847 个原始关卡和 3 张组件表的 SHA-256，另核对任务和生态规则。安装时会检查 ZIP 与现有文件是否冲突，跳过内容相同的文件，遇到冲突会停止。只在自己的同版本离线环境间迁移，勿提交静态包、游戏资源、日志和历史地图。没有可用旧环境时，先做仅采集安装，再参考[静态表与关卡](docs/standalone_layout.md#本机复算)和[行动与群系规则](docs/standalone_scene.md#配置与验证范围)准备同版本的原始导出。
+
+### 双击安装
+
+1. 退出游戏和 HellForge 会话，关闭本项目的 UE 编辑器和工作台。双击 `Setup.cmd`，选择 **1 完整安装** 或 **2 仅 F9 采集及 UE 导入**。
+2. 核对 HellForge、UE、Filediver 和静态包路径。可拖入目录或文件，按回车接受建议值。预检通过后确认安装。安装器优先复用已有 Python 依赖。缺包时会在 `build/studio-venv` 创建或复用项目环境，并通过 pip 安装 [requirements.txt](requirements.txt)。这一步需要可用的包源。
+3. 等待 F9 模组及原生测试、完整模式下的四个 GPU 工具、`SceneDumperEditor` 构建完成。安装器将模组部署到 `HellForge\mods\hd2-scene-dumper` 并启用，写入当前项目的 `captures` 路径，最后保存本机 `settings.json`。同一份 HellForge 在不同项目间切换时，F9 会写到最后一次部署的项目。
+4. 安装成功后双击 `SceneStudio.cmd`，点右上角齿轮查看「环境与日志」。仅采集模式可忽略独立生成静态数据和 GPU 工具提示。以后补齐静态包，重新运行完整安装即可。
+
+### 命令行部署
+
+在仓库根目录用 PowerShell 执行。路径替换为目标机实际值。`-Preflight` 检查新机条件，`-CheckOnly` 核对已保存的安装，两者都不会安装依赖、编译、启用模组或启动游戏和 UE。**已安装环境先执行 `.\Setup.cmd -CheckOnly`，通过后即可直接使用。**
+
+```powershell
+$install = @{
+    HellForge  = 'D:\Games\HellForge'
+    Engine     = 'E:\UE56-Custom'
+    Filediver  = 'D:\Tools\filediver-cli\filediver.exe'
+    StaticPack = "$PWD\HD2SceneStudio-25480438-static.zip"
+}
+.\Install.ps1 @install -Preflight
+# 预检通过后执行安装，再检查安装结果
+.\Install.ps1 @install
+.\Install.ps1 -CheckOnly
+```
+
+- 如果本机 PowerShell 策略限制直接调用 `.ps1`，可用 `.\Setup.cmd -Preflight -HellForge "D:\Games\HellForge" -Engine "E:\UE56-Custom" -Filediver "D:\Tools\filediver-cli"`。它接收相同参数，去掉 `-Preflight` 即执行安装。安装或检查失败会返回非零退出码。
+- 仅采集时移除 `StaticPack` 参数，预检、安装和检查均加 `-CaptureOnly`。标准包放在仓库根或 `build/deployment` 时可省略 `-StaticPack`。已有完整配置时优先复用，显式传包可检查并补齐缺失文件。
+- `-Python 'C:\...\python.exe'` 可指定 64 位解释器。离线环境可提前装好依赖并加 `-NoPip`，缺包时直接报错。`-SkipBuild` 只适用于已经针对当前引擎编译好模组、UE 导入器及所需 GPU 工具的工作区。
+- 安装后读取 `settings.json` 的 `python` 路径运行其他脚本。下文示例中的 `python` 均指这个解释器。配置含绝对路径，换电脑时用安装器重新生成。
+
+### 首次验收
+
+1. **独立生成**。打开工作台，依次选择「独立生成」→「载入示例」→「仅生成原始场景文件」→「开始生成」。应看到德尔根、D8、任务种子 `596813972`。此步无需启动游戏或 UE。也可让 agent 用下面的命令生成并对照项目基准。
+2. **UE 联调**。用同一示例选择「生成场景并导入 UE、保存及回读」，完成后打开独立地图。尤其要在定制引擎中查看材质和着色器日志。回读通过只验证保存的地图与导入作业相符。
+3. **F9 采集**。点「启动离线游戏」，进入任务并落地后按 **F9**。看到 `Mission scene saved` 后，在「采集记录」核对本局时间、地形图和导入状态。仅采集安装从这步开始。
+4. **同局验证**。完整安装下选中本局，打开「源头数据」，再点「生成并验证」。工具使用日志中的原始 F3FB 和本局植被密度，另建地图并比较。任务中心的「有差异」表示对比已完成。快照缺失或落地后发生的场景变化也会影响结果。详见[工作台使用指南](docs/scene_studio.md)。
+
+```powershell
+$py = (Get-Content .\settings.json -Raw -Encoding UTF8 | ConvertFrom-Json).python
+$out = "build/independent/first-run-$(Get-Date -Format yyyyMMdd-HHmmss)"
+& $py -B generate_independent.py --seed examples/seeds/20261213_020622_348.json --output $out
+if ($LASTEXITCODE -eq 0) { & $py -B tests/check_independent.py $out }
+```
 
 ## 从行动输入正向生成
 
-[独立场景生成器](docs/standalone_scene.md)从[七项行动输入](examples/seeds/20261213_020622_348.json)和本地静态资源计算布局、地形、物件与植被并导入 UE。生成阶段不启动游戏，不调用游戏生成器，也不读历史场景或过程记录。**仍依赖同版本 HD2 的静态表和原始资产**。首次准备见[配置与验证范围](docs/standalone_scene.md#配置与验证范围)。使用新的输出目录。
+[独立场景生成器](docs/standalone_scene.md)从[七项行动输入](examples/seeds/20261213_020622_348.json)和本地静态资源计算布局、地形、物件与植被并导入 UE。生成阶段不启动游戏，不调用游戏生成器，也不读历史场景或过程记录。**仍依赖同版本 HD2 的静态表和原始资产**。首次安装见[新机安装](#新机安装)，资源范围见[配置与验证范围](docs/standalone_scene.md#配置与验证范围)。使用新的输出目录。
 
 ```powershell
-.\generation_material_build.ps1
 python -B generate_independent.py --seed examples/seeds/20261213_020622_348.json --context examples/contexts/20261213_020622_348.json --output build/independent/durgen --ue
 python -B tests/check_independent.py build/independent/durgen
 ```
@@ -34,7 +98,7 @@ python -B generate_independent.py --seed examples/structured/cyberstan_blitz.jso
 
 ### 原生对照模式
 
-若保留了行动和行星参数，可让本机离线 HD2 重新生成关卡并导入 UE。以下命令从[七项输入](examples/seeds/20261213_020622_348.json)生成 Durgen 样例，无需历史场景文件。请先退出游戏，确保已完成下方的本机安装。
+若保留了行动和行星参数，可让本机离线 HD2 重新生成关卡并导入 UE。以下命令从[七项输入](examples/seeds/20261213_020622_348.json)生成 Durgen 样例，无需历史场景文件。请先退出游戏，确保已完成[新机安装](#新机安装)。
 
 ```powershell
 python -B generate_scene.py --seed examples/seeds/20261213_020622_348.json
@@ -115,14 +179,21 @@ python export_scene.py .\captures\20261212_172732_520
 
 ## 构建与维护
 
-本机已经安装。重新构建前退出游戏并关闭此 UE 工程。需要本机 Visual Studio C++ x64 构建工具、UE 5.6、Python 3.10 或更新版本、NumPy、Pillow，以及 Filediver v0.7.74。路径在 `Install.ps1` 中提供本机默认值，也可通过 `-HellForge`、`-Filediver`、`-Engine`、`-Python` 指定。安装只部署本工具自己的模组目录，并写出本机 `settings.json`。不要在游戏运行时修改模组目录。
+| 问题 | 处理方法 |
+|---|---|
+| 新机没有静态包 | 在旧环境运行 `studio_bundle.py pack`，或先选仅采集安装。用 `python -B studio_bundle.py install --archive <ZIP路径> --dry-run` 只检查压缩包和目标目录。 |
+| UE 报模块版本不匹配 | 关闭本工程，核对两份 `UnrealEditor.modules` 中的 BuildId，用 `.\Install.ps1 -Engine 'E:\UE56-Custom'` 切换并保存引擎路径。只重编当前配置的导入器可用 `.\BuildUE.ps1`。 |
+| 模组没有采集到本项目 | 对照 HellForge 中的 `mods/hd2-scene-dumper/outputs.txt` 与本机 `captures` 绝对路径，确认模组已启用。退出游戏后重新运行安装向导。 |
+| 提示缺少 GPU 工具 | 完整安装会构建四个工具。单独重建可用 `.\generation_material_build.ps1`。 |
+| 依赖或路径异常 | 从 `settings.json` 确认实际解释器和三项外部路径。先用 `.\Setup.cmd -CheckOnly` 看修复提示，改完配置后重启工作台。 |
+
+下列命令用于开发和回归。单元测试可单独运行。`smoke.py` 会启动 UE 命令行编辑器，日常检查安装只需 `.\Setup.cmd -CheckOnly`。
 
 ```powershell
-python -m pip install -r requirements.txt
-.\Install.ps1
-python -m unittest discover -s tests -v
-python smoke.py
-python -B tests/ground_arrays.py
+$py = (Get-Content .\settings.json -Raw -Encoding UTF8 | ConvertFrom-Json).python
+& $py -B -m unittest discover -s tests -v
+& $py -B smoke.py
+& $py -B tests/ground_arrays.py
 .\Preview.ps1 -Capture .cache/ground-arrays -Test -CapturedView
 ```
 

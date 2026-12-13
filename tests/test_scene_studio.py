@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import scene_studio
+import studio_health
 
 
 def write(path, doc):
@@ -122,6 +123,96 @@ class StudioIndexTests(unittest.TestCase):
             manifest=dict(seed=seed, density_tier=tier), all_compared_records_exact=False,
             history=dict(raw=raw, summary=dict(ordered_stamps_exact=True, all_placed_unit_roots=counts)),
             ue=dict(inputs_exact=False, instances=counts)))
+
+    def diagnostics(self):
+        info = self.app.request("GET", "api/diagnostics", {})
+        self.assertEqual(info["root"], str(self.root))
+        return {row["key"]: row for row in info["checks"]}
+
+    def test_diagnostics_missing_settings_and_static_inputs_are_read_only(self):
+        before = set(self.root.rglob("*"))
+        checks = self.diagnostics()
+        self.assertEqual(set(checks), {"python", "game", "launcher", "mod", "filediver", "engine",
+                                       "importer", "static", "gpu"})
+        for row in checks.values():
+            self.assertTrue(row["name"] and row["path"] and row["missing"] and row["hint"])
+        self.assertIn("inputs.json", checks["static"]["missing"][0])
+        self.assertIn("studio_bundle.py check", checks["static"]["hint"])
+        self.assertEqual(set(self.root.rglob("*")), before)
+
+    def test_source_editor_build_ids_must_match_and_unavailable_ids_are_flagged(self):
+        engine = self.root / "Source Engine"
+        self.app.settings["engine"] = engine
+        binaries = engine / "Engine/Binaries/Win64"
+        project = self.root / "UE/Binaries/Win64"
+        write(engine / "Engine/Build/Build.version", dict(MajorVersion=5, MinorVersion=6, PatchVersion=1))
+        write(binaries / "UnrealEditor.modules", dict(BuildId="source-build"))
+        for app in ("UnrealEditor.exe", "UnrealEditor-Cmd.exe"):
+            (binaries / app).touch()
+        dll = "UnrealEditor-SceneDumper.dll"
+        manifest = project / "UnrealEditor.modules"
+        write(manifest, dict(BuildId="source-build", Modules={"SceneDumper": dll}))
+        (project / dll).touch()
+        rows = self.diagnostics()
+        for key in ("engine", "importer"):
+            self.assertFalse(rows[key]["missing"] or rows[key]["warning"])
+        write(manifest, dict(BuildId="different", Modules={"SceneDumper": dll}))
+        row = self.diagnostics()["importer"]
+        self.assertIn("BuildId", row["missing"][0])
+        self.assertIn("source-build", row["detail"])
+        self.assertIn("different", row["detail"])
+        write(manifest, dict(Modules={"SceneDumper": dll}))
+        row = self.diagnostics()["importer"]
+        self.assertFalse(row["missing"])
+        self.assertIn("BuildId", row["warning"])
+        write(manifest, dict(BuildId="source-build", Modules={"SceneDumper": "wrong.dll"}))
+        self.assertTrue(self.diagnostics()["importer"]["missing"])
+        (binaries / "UnrealEditor-Cmd.exe").unlink()
+        self.assertIn("UnrealEditor-Cmd.exe", self.diagnostics()["engine"]["missing"][0])
+
+    def test_diagnostics_check_game_build_data_and_deployed_capture_target(self):
+        hf = self.root / "HellForge"
+        game, mod = hf / "game", hf / "mods/hd2-scene-dumper"
+        self.app.settings["game"] = str(game)
+        write(hf / "app/engine.json", dict(build="other"))
+        write(mod / "hellforge-mod.json", dict(id="local.hd2-scene-dumper"))
+        (mod / "hd2_scene_dumper.dll").touch()
+        (mod / "outputs.txt").write_text(str(self.root / "other"), encoding="utf-8")
+        rows = self.diagnostics()
+        self.assertIn(str(game / "data"), rows["game"]["missing"])
+        self.assertIn("25480438", " ".join(rows["game"]["missing"]))
+        self.assertIn(str(self.root / "captures"), rows["mod"]["missing"][0])
+        self.assertIn("HellForge.Cli.exe", rows["launcher"]["missing"][0])
+        (game / "data").mkdir(parents=True)
+        (hf / "app/cli").mkdir()
+        (hf / "app/cli/HellForge.Cli.exe").touch()
+        write(hf / "app/engine.json", dict(build="25480438"))
+        (mod / "outputs.txt").write_text(str(self.root / "captures") + "\n", encoding="utf-8-sig")
+        rows = self.diagnostics()
+        for key in ("game", "mod", "launcher"):
+            self.assertFalse(rows[key]["missing"] or rows[key]["warning"])
+
+    def test_diagnostics_check_actual_python_gpu_files_and_fast_inventory(self):
+        python = self.root / "python.exe"
+        python.touch()
+        self.app.settings["python"] = str(python)
+        runtime = Mock(executable=str(self.root / "pythonw.exe"), version_info=(3, 10, 9))
+        with patch.object(studio_health, "sys", runtime):
+            self.assertIn("3.11", self.diagnostics()["python"]["missing"][0])
+            runtime.version_info = (3, 11, 4)
+            with patch("studio_bundle.check", return_value=875) as check:
+                rows = self.diagnostics()
+            check.assert_called_once_with(self.root, fast=True)
+            self.assertFalse(rows["python"]["missing"] or rows["python"]["warning"])
+            self.assertIn("3.11.4", rows["python"]["detail"])
+            self.assertIn("875", rows["static"]["detail"])
+            self.assertEqual(len(rows["gpu"]["missing"]), 4)
+            for tool in ("height_patch", "height_zone", "material", "material_weights"):
+                (self.build / f"generation_{tool}_gpu.exe").touch()
+            runtime.executable = str(self.root / "other.exe")
+            rows = self.diagnostics()
+            self.assertFalse(rows["gpu"]["missing"])
+            self.assertTrue(rows["python"]["warning"])
 
     def test_capture_and_status_available_without_static_configuration(self):
         write(self.ref / "scene.json", dict(test_only=False, build="25480438", terrain=True, units=[]))

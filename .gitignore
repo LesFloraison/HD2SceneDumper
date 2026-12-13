@@ -12,3 +12,5 @@ __pycache__/
 /.vs/
 *.sln
 /settings.json
+/HD2SceneStudio-*-static.zip
+/tools/filediver-cli/

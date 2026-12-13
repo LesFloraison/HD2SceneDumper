@@ -350,7 +350,7 @@ function drawDetail() {
  <div class="hero-info"><span>${icon('clock')} ${idTime(c.timestamp)}</span><i class="sep"></i><span>${icon('globe')} ${e(c.biome_label || c.biome || '群系未知')}</span></div></div>
  <div class="row gap8">${revealBtn('capture', c.id, '打开本局目录')}
  ${act('open', '在 UE 中打开', 'external', '', c.id, c.test_only || (!c.map_exists && c.verified))}
- ${act('verify', '生成并验证', 'verify', 'gold', c.id, !s || !c.terrain || c.density_tier == null || c.test_only)}</div></div>
+ ${act('verify', '生成并验证', 'verify', 'gold', c.id, !S.config.planets.length || !s || !c.terrain || c.density_tier == null || c.test_only)}</div></div>
  ${tabs(
    [
      ['overview', '地图概览', 'map'],
@@ -520,6 +520,15 @@ function fillOptions() {
 }
 function setupGen() {
   const planets = S.config.planets;
+  if (!planets.length) {
+    $('#generate').innerHTML = empty(
+      '尚未安装独立生成所需的配置',
+      '请关闭工作台，运行 Setup.cmd 并选择完整安装。仅采集模式下可继续查看 F9 记录和打开 UE 地图。',
+      'box',
+      act('settings', '检查环境', 'settings'),
+    );
+    return;
+  }
   const biomes = [...new Map(planets.map((p) => [p.biome, p.biome_label || p.biome])).entries()].sort(
     (a, b) => a[1].localeCompare(b[1], 'zh'),
   );
@@ -798,6 +807,7 @@ function schedulePlan(filter, key) {
   }, 180);
 }
 function reuse(c, recipe = false) {
+  if (!S.config.planets.length) return page('generate');
   const s = c?.source_report;
   if (!s) {
     toast('请先在采集记录里选择有源头数据的对局', true);
@@ -1051,12 +1061,30 @@ async function startJob(data) {
 }
 async function settings() {
   const d = await api('diagnostics');
+  const checkRow = (item) => {
+    const failed = item.missing.length > 0;
+    const optional = failed && ['static', 'gpu'].includes(item.key);
+    const status = optional
+      ? tag('独立生成未就绪', 'warn', 'info')
+      : failed
+        ? tag('待修复', 'fail', 'warn')
+        : item.warning
+          ? tag('待确认', 'warn', 'warn')
+          : tag('就绪', 'good', 'check');
+    const issues = [...item.missing, item.warning, item.hint].filter(Boolean).join(' · ');
+    return `<div class="break"><div class="fieldbar"><h4>${e(item.name)}</h4>${status}</div>
+      <p class="caption mono break">${e(item.path)}</p>
+      ${item.detail ? `<p class="caption break">${e(item.detail)}</p>` : ''}
+      ${failed || item.warning ? notice(issues, failed && !optional ? 'danger' : '') : ''}
+    </div>`;
+  };
   modal(
     '环境与日志',
-    `<div class="fieldbar"><span class="muted">HD2 25480438 · Unreal Engine 5.6</span>${tag('可用 ' + d.free_gb + ' GB')}</div>
+    `<div class="fieldbar"><span class="muted">HD2 25480438 · Unreal Engine 5.6.1</span>${tag('可用 ' + d.free_gb + ' GB')}</div>
  <p class="caption break">${e(d.root)}</p>
+ <p class="caption break">在项目目录运行 <code>.\\Install.ps1 -CheckOnly</code> 检查部署，运行 <code>python -B studio_bundle.py check</code> 完整校验静态文件。</p>
  ${d.error ? notice(d.error) : ''}
- ${d.checks.map((item) => `<div><div class="fieldbar"><h4>${e(item.name)}</h4>${item.missing.length ? tag('缺失', 'warn', 'warn') : tag('就绪', 'good', 'check')}</div><p class="caption mono break">${e(item.missing.join(' · ') || item.path)}</p></div>`).join('')}
+ ${d.checks.map(checkRow).join('')}
  <div class="fieldbar"><span>本机监听日志</span><div class="row gap8">${revealBtn('captures', '', '打开采集目录')}${revealBtn('config', '', '打开配置目录')}</div></div><pre>${e(d.log || '暂无日志')}</pre>`,
     'large',
   );
@@ -1283,6 +1311,7 @@ async function dispatch(b) {
       const o = S.outputs.find((t) => t.id === id);
       hideModal();
       await page('generate');
+      if (!S.config.planets.length) break;
       $('#generate').scrollTop = 0;
       setMode('seed');
       $('#seedText').value = o.seed;
