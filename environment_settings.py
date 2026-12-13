@@ -546,6 +546,19 @@ def resolve_generated_environment(source):
             or not _number(radius) or not 0 < radius < math.pi*500):
         raise ValueError("Invalid independent daylight color or angular radius")
     components["time_of_day_utility"] = [dict(values=values)]
+    weather = sky.get("weather", {})
+    if weather.get("time_resolved") is True:
+        # A scenario supplies one computed contributor. Use a descriptive
+        # key so no world entity handle is implied.
+        fog = dict(entity="computed_weather", values=weather["fog"])
+        _fog_units(fog)
+        tint = fog["values"].get("fog_color")
+        if (fog["values"].get("fog_enabled") is not True or "height_fog_ue" not in fog
+                or (tint is not None and (not _vector(tint, 4) or min(tint[:3]) < 0))):
+            raise ValueError("Invalid independent weather fog")
+        components["fog"] = [fog]
+        components["weather_settings"] = [dict(values=weather["weather_settings"])]
+        result["fog_reference_entity"] = fog["entity"]
     result.update(sun_color_linear=color[:3], sun_angular_diameter_degrees=math.degrees(2*radius/1000))
     return result
 

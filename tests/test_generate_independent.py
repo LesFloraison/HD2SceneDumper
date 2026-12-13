@@ -74,6 +74,7 @@ class IndependentTests(unittest.TestCase):
               patch.object(independent, "GenerationConfig") as factory,
               patch.object(independent, "generate", return_value=proc) as scatter,
               patch.object(independent, "sky_context", return_value={"source": "planet_settings"}),
+              patch.object(independent, "weather_context", return_value={"cycle_seconds": 90}) as weather,
               patch.object(independent, "sky_units", return_value=[dict(id=5, sky_slot=2)]) as sky,
               patch.object(independent, "_models", return_value={55: (32, 31)}),
               patch.object(independent, "level_units", return_value=[dict(id=1), dict(id=2)]),
@@ -100,6 +101,8 @@ class IndependentTests(unittest.TestCase):
             self.assertEqual(counts["marker_units"], 1)
             self.assertEqual(sky.call_args.args[3], 5)
             self.assertEqual(counts["sky_units"], 1)
+            self.assertEqual(weather.call_args.args[2], 111)
+            self.assertEqual(json.loads((root/"sky.json").read_bytes())["weather"]["cycle_seconds"], 90)
             scene = json.loads((root/"scene.json").read_text())
             self.assertEqual(scene["source"], "independent_generation")
             self.assertNotIn("session", scene)

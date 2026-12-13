@@ -17,6 +17,7 @@ from generation_scatter_rules import SANDY_DEFAULT
 from generation_seed import decode_seed, load_seed
 from generation_sky import sky_context, sky_units
 from generation_terrain import synthesize, write_rasters
+from generation_weather import weather_context
 from stingray_hash import id_string64
 
 
@@ -139,7 +140,9 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
             unit["sky_active"] = unit["sky_slot"] in active_sky_slots
     units.extend(sky)
     units.append(master_projector(config, settings, first_id+len(sky)))
-    _write(output / "sky.json", sky_context(config, fields, **(sky_args or {})))
+    environment = sky_context(config, fields, **(sky_args or {}))
+    environment["weather"] = weather_context(config, fields, row["seed"], environment)
+    _write(output / "sky.json", environment)
     scene = dict(version=1, build="25480438", test_only=False, source="independent_generation",
                  world_count=len(units), terrain=True, units=units, unplaced=[], skipped={})
     meta = _metadata(config, fields, row, terrain, procedural, static, density_tier)

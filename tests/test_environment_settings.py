@@ -66,8 +66,14 @@ class EnvironmentSettingsTest(unittest.TestCase):
         sky.update(time_of_day_resolved=True, sun_light_direction=self.axis, atmosphere_light_direction=self.axis,
                    flare_light_direction=self.axis, sun_angular_size=self.radius, sun_light_color=color,
                    atmosphere_light_color=color)
+        fog = dict(fog_enabled=True, fog_parameters=[120., 21., .19], fog_color=[.78, .75, .72, 1.])
+        sky["weather"] = dict(time_resolved=True, fog=fog, weather_settings={})
         path.write_text(json.dumps(sky))
         light, env = resolve_lighting(self.root, self.scene)
+        self.assertEqual(env["fog_reference_entity"], "computed_weather")
+        row, = env["components"]["fog"]
+        self.assertEqual(row["values"], fog)
+        self.assertAlmostEqual(row["height_fog_ue"]["height_falloff"], 10/(120*math.log(2)))
         self.assertEqual(light["direction_source"], "computed_planetary_orbits")
         self.assertFalse(light["photometry_captured"])
         self.assertEqual(light["sun_unit"], 16)
@@ -76,7 +82,8 @@ class EnvironmentSettingsTest(unittest.TestCase):
         self.assertAlmostEqual(env["sun_angular_diameter_degrees"], 2*math.degrees(math.asin(.03)))
         for bad in (dict(sun_angular_size=-1), dict(flare_light_direction=[0, 1, 0]),
                     dict(source="main_world_shading_environment"), dict(sun_light_color=[0]*4),
-                    dict(sun_light_direction=[]), dict(atmosphere={})):
+                    dict(sun_light_direction=[]), dict(atmosphere={}),
+                    dict(weather=dict(time_resolved=True, fog=dict(fog, fog_color=[-1]*4)))):
             path.write_text(json.dumps(dict(sky, **bad)))
             with self.assertRaises(ValueError):
                 resolve_lighting(self.root, self.scene)
