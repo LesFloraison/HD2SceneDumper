@@ -58,6 +58,12 @@ class ZoneTests(unittest.TestCase):
         self.assertEqual(atlas[966, 50], 32718)
         self.assertEqual(atlas[966, 57], 32656)
         self.assertEqual(atlas[966, 58], 32709)
+        # Both triangles cover the diagonal at weight 0.5. Raising the
+        # second zone must not change which one survives the draw order.
+        config.records = lambda _: [zone(-1.7), zone(-.75)]
+        reversed_heights = water_atlas(config, {}, square(), labels)
+        np.testing.assert_array_equal(reversed_heights[966:974, 50:58] == 32656,
+                                      atlas[966:974, 50:58] == 32718)
 
     @unittest.skipUnless(GPU.is_file(), "Optional D3D11 helper")
     def test_height_draw(self):

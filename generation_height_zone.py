@@ -171,9 +171,9 @@ def water_atlas(config, fields, grid, labels, *, world=2048):
     atlas = np.full((1024, 1024), background, "<u2")
     zones = config.records("zone_data")
     batches = zone_triangles(grid, labels, world=world)
-    # Both adjoining zones pass the 0.5 cutoff at exact ties. The higher
-    # of the two planes wins there. Uncovered samples retain the region level.
-    for key in sorted(batches, key=lambda i: zones[i-1].f32(0xe4)):
+    # BACK_FRONT submission reverses the zone palette. At a weight of
+    # exactly .5 both fragments survive, so the first palette entry wins.
+    for key in reversed(batches):
         batch = batches[key]
         zone = zones[key-1]
         level = _water_level(zone.f32(0xe4))
