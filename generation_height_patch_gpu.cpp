@@ -25,6 +25,8 @@ cbuffer Placement : register(b0) {
     float chunk;
     float count;
     float verticalOffset;
+    float divisions;
+    float2 origin;
 };
 struct Vertex {
     float4 position : SV_POSITION;
@@ -51,7 +53,7 @@ float2 stitch(float2 input, float2 center) {
         neighbor.y += toward.y * span;
         snapped.x = toward.y < 0 ? lower.x : upper.x;
     }
-    float2 camera = -axisX.xy*axisX.w - axisY.xy*axisY.w;
+    float2 camera = axisX.xy*(origin.x-axisX.w) + axisY.xy*(origin.y-axisY.w);
     float gap = length(camera-neighbor) - length(float2(span,span))*.5;
     return gap >= width/parents ? snapped : input;
 }
@@ -71,6 +73,7 @@ Vertex terrainVertex(float2 input, uint id, bool material) {
     float4 localPos = float4(local, 0, 1);
     float2 world = float2(dot(localPos,axisX),dot(localPos,axisY));
     Vertex v = {float4(world*(1.0/1024), 0.5, 1), float2(uv.x, 1-uv.y)};
+    if (material) v.position.xy = (world-origin)*(divisions/1024.0);
     return v;
 }
 Vertex project(float2 input : POSITION, uint id : SV_InstanceID) {
@@ -331,18 +334,26 @@ void process(bool encode, bool vista, bool material) {
     out.MipLevels = out.ArraySize = out.SampleDesc.Count = 1;
     out.Format = material ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT;
     out.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    ComPtr<ID3D11Texture2D> surface;
+    ComPtr<ID3D11Texture2D> surface, full[8], quadrants[8];
     ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11ShaderResourceView> layers[8];
     ComPtr<ID3D11RenderTargetView> views[8];
     ID3D11RenderTargetView* targets[8]{};
+    const bool tiled = material && header[0] == side;
     for (UINT i = 0; i < (material ? 8u : 1u); ++i) {
         std::vector<uint32_t> base(out.Width*out.Height);
         read(base.data(), base.size());
         D3D11_SUBRESOURCE_DATA init{base.data(), out.Width*4};
         check(dev->CreateTexture2D(&out, &init, surface.ReleaseAndGetAddressOf()));
-        check(dev->CreateRenderTargetView(surface.Get(), nullptr, &views[i]));
         if (material) check(dev->CreateShaderResourceView(surface.Get(), nullptr, &layers[i]));
+        if (tiled) {
+            full[i] = surface;
+            auto part = out;
+            part.Width = part.Height = side/2;
+            check(dev->CreateTexture2D(&part, nullptr, &quadrants[i]));
+        }
+        auto destination = tiled ? quadrants[i].Get() : surface.Get();
+        check(dev->CreateRenderTargetView(destination, nullptr, &views[i]));
         targets[i] = views[i].Get();
     }
     ctx->OMSetRenderTargets(material ? 8 : 1, targets, nullptr);
@@ -370,12 +381,16 @@ void process(bool encode, bool vista, bool material) {
     ctx->PSSetSamplers(0, 1, sampler.GetAddressOf());
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
-    raster.CullMode = D3D11_CULL_NONE;
+    // The final two material vertex rows coincide at the clamped positive
+    // edge. LOD stitching can give a thin backface one pixel of coverage
+    // after the rasterizer snaps those positions to 1/256 pixel precision.
+    raster.CullMode = material ? D3D11_CULL_BACK : D3D11_CULL_NONE;
     raster.DepthClipEnable = TRUE;
     ComPtr<ID3D11RasterizerState> rs;
     check(dev->CreateRasterizerState(&raster, &rs));
     ctx->RSSetState(rs.Get());
-    D3D11_VIEWPORT vp{0, 0, float(out.Width), float(out.Height), 0, 1};
+    UINT tileSize = tiled ? side/2 : out.Width;
+    D3D11_VIEWPORT vp{0, 0, float(tileSize), float(tileSize), 0, 1};
     ctx->RSSetViewports(1, &vp);
     D3D11_BLEND_DESC add{};
     auto& channel = add.RenderTarget[0];
@@ -408,16 +423,21 @@ void process(bool encode, bool vista, bool material) {
     Grid grids[65]{};
     std::vector<Tile> tiles(header[1]);
     for (auto& tile : tiles) tile.load(dev.Get(), material);
-    for (UINT index = 0; index < header[2]; ++index) {
-        uint32_t id;
-        float args[16]{};
-        read(&id, 1);
-        require(id < tiles.size(), "Invalid height patch texture");
-        read(args, 8);
-        if (!material) read(args+12, 1);
-        auto& tile = tiles[id];
-        std::copy_n(tile.args, 4, args+8);
-        ctx->UpdateSubresource(constants.Get(), 0, nullptr, args, 0, 0);
+    struct Placement { uint32_t id; float args[16]{}; };
+    std::vector<Placement> placements(header[2]);
+    for (auto& place : placements) {
+        read(&place.id, 1);
+        require(place.id < tiles.size(), "Invalid patch texture");
+        read(place.args, 8);
+        if (!material) read(place.args+12, 1);
+        std::copy_n(tiles[place.id].args, 4, place.args+8);
+    }
+    auto draw = [&](Placement& place, float x, float y) {
+        auto& tile = tiles[place.id];
+        place.args[13] = tiled ? 2.f : 1.f;
+        place.args[14] = x;
+        place.args[15] = y;
+        ctx->UpdateSubresource(constants.Get(), 0, nullptr, place.args, 0, 0);
         auto& mesh = grids[tile.cells];
         if (!mesh.n) mesh.init(dev.Get(), tile.cells);
         UINT stride = 8, offset = 0;
@@ -432,6 +452,23 @@ void process(bool encode, bool vista, bool material) {
             ctx->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
         }
         ctx->DrawIndexedInstanced(mesh.n, tile.count*tile.count, 0, 0, 0);
+    };
+    // Material rendering uses four local 2048-square viewports. The local
+    // origin affects both mesh LOD and raster interpolation at texel seams.
+    for (UINT q = 0; q < (tiled ? 4u : 1u); ++q) {
+        UINT x = q%2, y = q/2;
+        if (tiled) {
+            D3D11_BOX region{x*tileSize, y*tileSize, 0, (x+1)*tileSize, (y+1)*tileSize, 1};
+            for (UINT k=0; k<8; ++k)
+                ctx->CopySubresourceRegion(quadrants[k].Get(),0,0,0,0,full[k].Get(),0,&region);
+        }
+        for (auto& place : placements)
+            draw(place, tiled ? float(x)*1024-512 : 0, tiled ? 512-float(y)*1024 : 0);
+        if (tiled) {
+            for (UINT k=0; k<8; ++k)
+                ctx->CopySubresourceRegion(full[k].Get(),0,x*tileSize,y*tileSize,0,
+                                           quadrants[k].Get(),0,nullptr);
+        }
     }
     if (encode || vista || material) {
         code = compile("fullscreen", "vs_5_0");

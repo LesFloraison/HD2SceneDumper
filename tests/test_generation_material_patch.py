@@ -30,6 +30,25 @@ class MaterialPatchTest(unittest.TestCase):
             merge_materials(np.zeros((8, 2048, 2048, 4), "u1"), [patch], GPU)
 
     @unittest.skipUnless(GPU.is_file(), "Build generation_material_build.ps1 to run D3D11 tests")
+    def test_tiled_material_seams(self):
+        weights = np.zeros((8, 4096, 4096, 4), "u1")
+        weights[1, :, :, 0] = 255
+        material = np.full((128, 128), (1 << 26) | (31 << 21) | (128 << 8), "u4")
+        terrain = Terrain(1, np.zeros((128, 128), "u2"), material)
+        # One rotated plate straddles both tile axes. On the second one a
+        # clamped LOD seam would be painted twice without backface culling.
+        c, s = np.cos(15.98), np.sin(15.98)
+        m = np.eye(4, dtype="f4")
+        m[0, :2], m[1, :2] = (c, s), (-s, c)
+        m[3, :2] = -228, 924
+        patches = [Patch(terrain, np.eye(4, dtype="f4")), Patch(terrain, m)]
+        out = merge_materials(weights, patches, GPU)
+        covered = (1 << 26) | (4 << 21) | (128 << 8)
+        np.testing.assert_array_equal(out[2047:2049, 2047:2049], covered)
+        self.assertEqual(out[158, 1514], covered)
+        np.testing.assert_array_equal(np.unique(out), [covered, 4 << 26])
+
+    @unittest.skipUnless(GPU.is_file(), "Build generation_material_build.ps1 to run D3D11 tests")
     def test_merge(self):
         # Constant strips exercise the merge independently of filtering.
         weights = np.zeros((8, 2048, 2048, 4), "u1")
