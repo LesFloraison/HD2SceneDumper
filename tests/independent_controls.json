@@ -1,0 +1,47 @@
+[
+  {
+    "operation_seed": 1343994926,
+    "seed": "f3fb2392a89415d0f65a03085e221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a0eb04e4aab4f05c9c46443b2b454d9caf1969b14f981c2c70302010800000300000000",
+    "sha256_and_counts": {
+      "build": 25480438,
+      "levels": 1611,
+      "direct_units": 8523,
+      "ordered_stamps": "359e811e9080b1d556637e6d4823dfd3d6e8408ce03b8a26f53d32e977ec56a4",
+      "direct_inventory": "171aef7ccf83e4a39ddf83c78a994e9f80121b4f2ceaabb92da256d5c1e5f965",
+      "height.u16": "2397e05effc23ee0e42b1d5e211cd35d09164a999ccef6b8e9d5ec4e6d4eccb9",
+      "material.u32": "0cec74d8dfa5cfb7269fa21f87042403440fcf43a0039956ba0e0de16be0dab7",
+      "zone.u32": "ecac9f2ac494ddf011568fce988d96d07fe115da7770821159c576d72107684f",
+      "scatter.bin": "a48433ea88d6f6a2516da4192655e2e4bfcb7676fd4fe398144b37db1720494b"
+    }
+  },
+  {
+    "operation_seed": 1343995090,
+    "seed": "f3fbad81787315d0f65a0308d2221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a0eb04e4ac46443b2b454d9ca81af60fa6cac3f284c10b12e0302010800000300000000",
+    "sha256_and_counts": {
+      "build": 25480438,
+      "levels": 1641,
+      "direct_units": 8933,
+      "ordered_stamps": "aaa5aecc356a29d38c2072881e73cc34d0fc2639d3096b5742973f6789881ec1",
+      "direct_inventory": "e4932e748244a4f724deb6c4dcb61e2f40fea26547a0867698fd65655e1f6d87",
+      "height.u16": "270d70e756856c3d501d5002c57d4d83dac77178df4797c495d9a64271ff87c3",
+      "material.u32": "b6cb70b082eda4b8e5ea67769ababc9850fc510cf75e843516524b2a31ae46ba",
+      "zone.u32": "91b9f9f698006a72bdab55ab4ee26e107a6a38ab7958f3d70a806803905eaea9",
+      "scatter.bin": "5f2792758e4c21fb14d279c3ff25d066b9cdfec9822d7508203c35e22117ded9"
+    }
+  },
+  {
+    "operation_seed": 1343995382,
+    "seed": "f3fbee05357e15d0f65a030865221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a0eb04e4a81af60fa86cfeedbf1969b146cac3f28f981c2c70302010800000300000000",
+    "sha256_and_counts": {
+      "build": 25480438,
+      "levels": 1721,
+      "direct_units": 8439,
+      "ordered_stamps": "5957fa8203de443d7328ed188189d0f094a614a45cd625004203864685e21d80",
+      "direct_inventory": "9e0c0a6f5f2590f70e17e1d7b40a417090eff3d259cdbed9d75d271d0416c881",
+      "height.u16": "b727cc57cddbdf4c7657ae8201395bb32189f9df65a7c131ecfba9e8b15d35d6",
+      "material.u32": "1dd219bac72f8a919da71968e49dcf7ebb468f2d49d7d78f452315d8a30d5280",
+      "zone.u32": "77218c73829e9f197b047b30ab0df5a007b8a1082c4b395bc6f57fc7eff2e9b1",
+      "scatter.bin": "b9fae0a3250f04074af2c35ffcca404d6ea802e6e2bfaae5997d8679d540a418"
+    }
+  }
+]
