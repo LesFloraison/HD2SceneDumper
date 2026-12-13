@@ -12,9 +12,9 @@ python -B generate_independent.py --seed examples/seeds/20261213_020622_348.json
 python -B tests/check_independent.py build/independent/durgen
 ```
 
-[原始后端请求](docs/generation_seed.md#从后端的两份请求开始)和离线战争静态数据可直接推导本例的七项输入。`--context` 是可选的领土、时钟与背景船信息，决定[日照](docs/standalone_sky.md)和[天气](docs/standalone_weather.md)。本机可直接打开[同机位对照](build/independent/standalone-08/Compare.html)或运行 `.\OpenLatest.ps1 -Capture build/independent/standalone-08` 查看独立 UE 地图。
+[原始后端请求](docs/generation_seed.md#从后端的两份请求开始)和离线战争静态数据可直接推导本例的七项输入。`--context` 是可选的领土、时钟与背景船信息，决定[日照](docs/standalone_sky.md)和[天气](docs/standalone_weather.md)。本机可直接打开[俯瞰对照](build/independent/standalone-11/same-importer/Compare.html)和[近景对照](build/independent/standalone-11/same-importer/CompareClose.html)，或运行 `.\OpenLatest.ps1 -Capture build/independent/standalone-11` 查看独立 UE 地图。
 
-目标局和两组变更种子的对照中，高度、区域、初始材质、全部植被和子关卡均精确匹配。适用范围为当前版本已验证的沙地任务分支。完整运行时状态、物理物件和落地后地表变化仍有差异。详见[字段与格式](docs/generation_seed.md)、[布局](docs/standalone_layout.md)及[独立验证](docs/standalone_scene.md)。
+目标局和两组变更种子的对照中，高度、区域、初始材质、全部植被和子关卡均精确匹配。独立 UE 地图回读 441,755 个实例，按网格、矩阵、辅助标记和隐藏状态精确匹配历史 F9 中的 441,567 / 442,091 个实例（99.8815%）。适用范围为当前版本已验证的沙地任务分支。完整运行时状态、物理物件和落地后地表变化仍有差异。详见[字段与格式](docs/generation_seed.md)、[布局](docs/standalone_layout.md)及[独立验证](docs/standalone_scene.md)。
 
 ### 原生对照模式
 
