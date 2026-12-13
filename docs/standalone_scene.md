@@ -67,6 +67,7 @@ $history = 'captures/20261213_020622_348'
 python -B verify_independent.py $out --seed $seed --control $early --history $history --ue --output "$out/verification.json"
 python -B compare_generation.py $history $out --output "$out/raw-comparison.json"
 python -B compare_imports.py $history $out --output "$out/ue-comparison.json"
+python -B compare_imports.py $early $out --output "$out/early-ue-comparison.json"
 python -B compare_visibility.py $history $out --output "$out/visibility-comparison.json"
 ```
 
@@ -91,6 +92,7 @@ python -B compare_visibility.py $history $out --output "$out/visibility-comparis
 最新的本机目录为 `build/independent/standalone-08`。本次从目标局开局两份请求推算七项输入，使用 `--context`，密度档 2，积分概率 30。重新准备的 `build/independent/static-08` 仅包含静态配置、原始关卡、组件表和 `inputs.json`。共 869 份资源全部通过散列核验。生成时未保留中间图。与上一版使用常规配置目录、保留中间图的 `standalone-07` 比较，两份 UE 导入的高度、权重、地块、441,739 个实例和 531 个贴花投影全部一致。新版修正了内嵌预制体的静态标识。生成目录与测试对照都被 Git 忽略。
 
 * [独立地图](../UE/Content/Captures/Mission_standalone_08_133404_742066/Scene.umap) 已由独立 UE 进程回读。601 个网格资源、441,739 个实例，未映射资源、资源错误和快照检查问题均为零。用 `.\OpenLatest.ps1 -Capture build/independent/standalone-08` 在工程中打开。
+* [原生早期 UE 作业对照](../build/independent/standalone-08/early-ue-comparison.json)中，高度、5 张 RGBA 权重图及材质槽、1,611 个地块、427,033 个散布实例全部相同。全部实例的精确交集为 441,389 / 441,794，普通物件及贴花总数仍有差异。
 * [核验结果](../build/independent/standalone-08/verification.json) 中，历史 UE 作业有 442,091 个实例，精确交集 441,386 个，占历史实例的 99.8405%。按资源、部件、矩阵、辅助标记和隐藏状态计数。历史的 493 个贴花投影全部在独立的 531 个中。贴花盒的原始变换则是 535 个全部匹配。不同导入版本能绑定的材质数不同。
 * [可见性结果](../build/independent/standalone-08/visibility-comparison.json) 中，忽略位姿后，8,373 个有网格的关卡单位的 57,174 条网格显隐状态全部匹配。若还要求逐个按位置与姿态配对，能配上 8,309 个关卡根。关卡号 0 的 6,010 个配对根中，6,001 个的全部网格显隐一致，漏隐藏 12 条。详见[掩码与贴花计算](standalone_visibility.md)。
 * [同机位对照](../build/independent/standalone-08/Compare.html) 使用两张 UE 地图实际渲染的有光、无光各一对图。此次两种模式的 RGB 平均绝对误差分别为 3.303 / 255 和 2.260 / 255。日光方向与历史值相差约 0.000661°。两次预览均关闭视口高度雾，天光捕获和渲染器的帧间变化仍会影响屏幕像素。截图没有参与几何验证。
