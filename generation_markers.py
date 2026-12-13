@@ -3,6 +3,7 @@ import numpy as np
 
 from decal_bindings import _pose
 from generation_alignment import _scale, quaternion
+from generation_caches import CACHE_MARKER, cache_props
 from generation_contact import surface_height
 from generation_entities import _models
 from generation_samples import SAMPLE_MARKERS, allocate_samples
@@ -28,23 +29,28 @@ _PAIRS = {
 }
 
 
-def marker_units(settings, units, first_id=None, *, height=None, fields=None, seed=None, entities=None):
+def marker_units(settings, units, first_id=None, *, height=None, fields=None, seed=None, entities=None,
+                 generation_settings=None, forge_credits_chance=30):
     """Return additional units only. Leave source markers and their IDs intact.
 
     Ground height is sampled from the final u16 terrain. This approximates
     ground contact and does not include collision with other scene geometry.
     Pass the mission fields and successful retry seed for sample allocation.
+    Pass the static generation settings for cache rewards.
     """
     if height is not None and (height.shape != (4096, 4096) or height.dtype != np.dtype("<u2")):
         raise ValueError("Expected the final 4096-square uint16 height map")
     largest = 0
     rows = []
     samples = []
+    caches = []
     for unit in units:
         largest = max(largest, unit["id"])
         key = int(unit["hash"], 16)
         if key in SAMPLE_MARKERS:
             samples.append(unit)
+        if key == CACHE_MARKER:
+            caches.append(unit)
         pair = _PAIRS.get(key)
         if pair is not None:
             rows.append((*pair, unit["id"], _pose(unit["pose"])))
@@ -52,6 +58,10 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
     if fields is not None and seed is not None:
         for item, unit in allocate_samples(samples, fields["difficulty"], seed, entities):
             rows.append((item, False, unit["id"], _pose(unit["pose"])))
+        if caches and generation_settings is not None:
+            for item, marker_id, pose in cache_props(caches, generation_settings, fields, seed,
+                                                     forge_credits_chance, entities):
+                rows.append((item, False, marker_id, pose))
     if not rows:
         return []
     if first_id is None:
