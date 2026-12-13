@@ -1,0 +1,114 @@
+from pathlib import Path
+import struct
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from generation_config import DLRecord, GenerationConfig
+from generation_sky import _geometry, _select, orbital_positions, sky_context, sky_units
+
+
+DATA = Path(__file__).resolve().parents[1] / "build" / "independent-config" / "data"
+
+
+class SkyTests(unittest.TestCase):
+    def test_selection_uses_table_order_and_high_word(self):
+        planet = bytearray(0x340)
+        struct.pack_into("<Q", planet, 0xb8, 2)
+        struct.pack_into("<QQI", planet, 0x310, 1, 0x330, 2)
+        struct.pack_into("<QQ", planet, 0x330, 8, 9)
+        system = bytearray(24+3*0x118+24)
+        struct.pack_into("<QQI", system, 0, 1, 24, 3)
+        struct.pack_into("<3Q", system, len(system)-24, 9, 8, 0)
+        for i, (offset, count) in enumerate(((24, 2), (8, 1), (16, 1))):
+            struct.pack_into("<QI", system, 24+i*0x118+0xe0, len(system)-offset, count)
+        skies = bytearray(24+2*0x108)
+        struct.pack_into("<QQI", skies, 0, 2, 24, 2)
+        cfg = GenerationConfig(".")
+        cfg._tables["solar_system_settings"] = (DLRecord(system, 0, 0, len(system)),)
+        cfg._tables["sky_settings"] = (DLRecord(skies, 0, 0, len(skies)),)
+        cfg._tables["planet_data"] = (DLRecord(planet, 0, 0, len(planet), 0),)
+        for seed, expected in ((0, (2, 0)), (2, (0, 1)), (0xfffffff0, (2, 1))):
+            struct.pack_into("<I", planet, 8, seed)
+            result = _select(cfg, dict(planet_settings=0, planet_name_id=seed))
+            self.assertEqual((result[1], result[4]), expected)
+        with self.assertRaisesRegex(ValueError, "planet name"):
+            _select(cfg, dict(planet_settings=0, planet_name_id=1))
+        struct.pack_into("<I", planet, 0x320, 0)
+        with self.assertRaisesRegex(ValueError, "eligible solar"):
+            _select(cfg, dict(planet_settings=0, planet_name_id=seed))
+
+    def test_fixed_geometry(self):
+        units = list(_geometry())
+        self.assertEqual(len(units), 6)
+        self.assertEqual(len({key for key, _ in units}), 3)
+        for _, pose in units[:2]:
+            np.testing.assert_array_equal(pose, np.diag((2048., 2048., 2048., 1.)))
+        for i, (_, pose) in enumerate(units[2:]):
+            self.assertAlmostEqual(float(np.linalg.norm(pose[3, :2])), 750+150*i)
+            self.assertEqual(pose[3, 2], 1000.)
+            np.testing.assert_allclose(pose[:3, :3] @ pose[:3, :3].T, np.eye(3), atol=1e-7)
+        self.assertEqual(units[3][1][3, 0], np.float32(-3.93402515e-5))
+
+    def test_orbits_are_relative_to_the_rotating_planet(self):
+        planet = dict(index=0, parent=9, orbit_radius=200., inclination_deg=0., node_deg=0.,
+                      axial_tilt_deg=0., axial_node_deg=0., period_s=10., phase_rad=0.,
+                      spin_period_s=-1., spin_phase_rad=np.pi/2)
+        satellite = dict(planet, index=1, parent=0, orbit_radius=3., period_s=-1.)
+        other = dict(planet, index=2, parent=9, orbit_radius=15., period_s=-1.)
+        context = dict(objects=[satellite, other, planet])
+        positions = orbital_positions(context, 10.001/4)
+        np.testing.assert_allclose(positions[0], [0, 0, 0])
+        np.testing.assert_allclose(positions[1], [3, 0, 0], atol=1e-7)
+        np.testing.assert_allclose(positions[2], [-200, -15, 0], atol=1e-5)
+        np.testing.assert_allclose(positions[9], [-200, 0, 0], atol=1e-5)
+        for invalid in (float("nan"), -1):
+            with self.assertRaises(ValueError):
+                orbital_positions(context, invalid)
+        with self.assertRaisesRegex(ValueError, "hierarchy"):
+            orbital_positions(dict(objects=[satellite, satellite, planet]), 0)
+
+    @unittest.skipUnless(DATA.is_dir(), "Local unpacked 25480438 configuration unavailable")
+    def test_durgen(self):
+        cfg = GenerationConfig(DATA)
+        fields = dict(planet_settings=0x221bb955, planet_name_id=0x15d0f65a)
+        a = sky_context(cfg, dict(fields, mission_seed=0xa587eaa0))
+        self.assertEqual(a, sky_context(cfg, dict(fields, mission_seed=0x69b0c8b9)))
+        self.assertEqual(a["template"], "planet_desert_sandy_base_01")
+        self.assertEqual(a["primary_radius_range"], [30., 30.])
+        self.assertEqual(len(a["objects"]), 9)
+        self.assertEqual(a["objects"][0]["orbit_radius"], 880.)
+        self.assertEqual(a["atmosphere"]["mie_height"], 1100.)
+        self.assertEqual(a["star_intensity"], 6.)
+        self.assertFalse(a["time_of_day_resolved"])
+
+    @unittest.skipUnless(DATA.is_dir(), "Local unpacked 25480438 configuration unavailable")
+    def test_sky_from_war_clock_and_territory(self):
+        cfg = GenerationConfig(DATA)
+        fields = dict(planet_settings=0x221bb955, planet_name_id=0x15d0f65a)
+        timing = dict(territory_index=178, war_seconds=84024080+245.776,
+                      sky_start_seconds=84024080+201.197)
+        a = sky_context(cfg, fields, **timing)
+        self.assertTrue(a["time_of_day_resolved"])
+        # Independent input times come from the session clock. Tolerances
+        # allow simulation drift relative to real log timestamps.
+        np.testing.assert_allclose(a["sun_light_direction"], [-.934924, -.117298, -.334901],
+                                   atol=2e-5)
+        np.testing.assert_allclose(a["sun_light_color"], [33.8453, 28.1565, 21.6463, 1.], atol=.001)
+        self.assertAlmostEqual(a["sunset_amount"], .202307, delta=.0001)
+        self.assertAlmostEqual(a["sun_angular_size"], 34.1303, delta=.001)
+        self.assertAlmostEqual(a["atmosphere"]["atmosphere_saturation"], 1.15954, delta=.0001)
+        self.assertEqual(a["night_amount"], 0)
+        b = sky_context(cfg, fields, war_seconds=84024080+39.358)
+        self.assertEqual(b["sunset_amount"], 1.)
+        self.assertAlmostEqual(b["sun_light_direction"][2], -.024397, delta=.0001)
+        with self.assertRaisesRegex(ValueError, "follows"):
+            sky_context(cfg, fields, war_seconds=2., sky_start_seconds=3.)
+        with patch("generation_sky._models", side_effect=lambda keys, _: {k: (3, 1) for k in keys}):
+            units = list(sky_units(cfg, fields, {}, first_id=10, **timing))
+        self.assertEqual([u["id"] for u in units], list(range(10, 28)))
+        self.assertEqual([u["sky_slot"] for u in units if "sky_slot" in u], [0, 1, 2, 3])
+        lights = [u for u in units if u["hash"] == "0x6c86c7947576caf8"]
+        self.assertEqual(len(lights), 1)
+        np.testing.assert_allclose(lights[0]["pose"][4:7], a["atmosphere_light_direction"], atol=1e-7)
