@@ -13,6 +13,7 @@ struct Run {
     std::vector<std::string> attempts;
     std::vector<uint32_t> objectives;
     bool diagnostics = false;
+    bool tables_only = false;
 };
 static Run run;
 
@@ -66,9 +67,11 @@ static bool arm(HfMod *mod) {
     std::string id;
     if (!(request >> id) || !logs || id != fs::u8path(logs).filename().u8string())
         throw std::runtime_error("Request is for a different session");
-    if (!(request >> run.seed >> run.delay_ms >> run.drop[0] >> run.drop[1]) ||
+    if (!(request >> run.seed)) throw std::runtime_error("Missing generation request");
+    run.tables_only = run.seed == "tables";
+    if (!run.tables_only && (!(request >> run.delay_ms >> run.drop[0] >> run.drop[1]) ||
         !valid_seed(run.seed) || run.delay_ms > 60000 ||
-        !(std::abs(run.drop[0]) <= 1024 && std::abs(run.drop[1]) <= 1024))
+        !(std::abs(run.drop[0]) <= 1024 && std::abs(run.drop[1]) <= 1024)))
         throw std::runtime_error("Invalid F3FB request");
     size_t size = 0;
     run.base = api->module_base("game.dll", &size);
@@ -218,7 +221,15 @@ static void update(HfMod *mod) {
             enter(title);
         }
     } else if (state == HF_STATE_SHIP && elapsed >= 11000 && read<uint32_t>(api, user + 0x166dc) == 2) {
-        if (run.diagnostics) export_generation_config(api, run.output / "config");
+        if (run.diagnostics || run.tables_only) {
+            check_request();
+            export_generation_config(api, run.output / "config");
+        }
+        if (run.tables_only) {
+            run.finished = true;
+            api->log(mod, "Static tables exported");
+            return;
+        }
         launch(mod, user);
     }
 }

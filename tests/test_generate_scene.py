@@ -31,6 +31,11 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(runner.resolve_input(self.hf, None, self.seed), {"seed": self.seed})
         self.assertFalse((self.hf / "logs/sessions" / self.run.name / "engine-logs").exists())
 
+    def test_tables_only_request_omits_mission_input(self):
+        (self.run / "session.log").write_text("game build 25480438, Local PlayFab on, multiplayer off")
+        runner.request(self.output, self.run, None, 0, (0., 0.))
+        self.assertEqual((self.output / "request.txt").read_text().splitlines(), [self.run.name, "tables"])
+
     def test_isolated_session(self):
         self.assertEqual(runner.session_path(self.start, self.hf), self.run)
         for wrong in (dict(runId=".."), dict(profile="default"), dict(war="live"), dict(run=str(self.root))):

@@ -84,8 +84,12 @@ def request(folder, run, seed, delay_ms, drop, trace_layout=False):
     if "multiplayer off" not in info or f"game build {BUILD}" not in info or "Local PlayFab on" not in info:
         raise RuntimeError("Unconfirmed offline build or multiplayer settings")
     temp = folder / "request.tmp"
-    extra = "layout\n" if trace_layout else ""
-    temp.write_text(f"{run.name}\n{seed}\n{delay_ms} {drop[0]:.8f} {drop[1]:.8f}\n{extra}", encoding="ascii")
+    if seed is None:
+        payload = "tables\n"
+    else:
+        extra = "layout\n" if trace_layout else ""
+        payload = f"{seed}\n{delay_ms} {drop[0]:.8f} {drop[1]:.8f}\n{extra}"
+    temp.write_text(f"{run.name}\n{payload}", encoding="ascii")
     temp.rename(folder / "request.txt")
 
 
@@ -174,6 +178,8 @@ def generate(hf, folder, seed, delay_ms, drop, timeout, trace_layout=False):
                 messages = log.read_text(encoding="utf-8", errors="replace")
                 if "Generation failed:" in messages:
                     raise RuntimeError(messages.split("Generation failed:")[-1].splitlines()[0])
+                if seed is None and "Static tables exported" in messages:
+                    return folder / "config", run
                 if "Generation complete" in messages:
                     scene, = folder.glob("*/scene.json")
                     check_scene(scene, run)
@@ -263,6 +269,8 @@ def main():
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--seed", help="F3FB string or a generation input JSON file")
     inputs.add_argument("--capture", type=Path, help="Resolve the input from this capture's session logs")
+    inputs.add_argument("--tables-only", action="store_true",
+                        help="Read build data from the offline ship and exit without starting a mission")
     parser.add_argument("--reference", type=Path, help="Compare after generation (default: --capture)")
     parser.add_argument("--raw-only", action="store_true", help="Skip UE import")
     parser.add_argument("--trace-layout", action="store_true",
@@ -275,12 +283,19 @@ def main():
             all(math.isfinite(v) and abs(v) <= 1024 for v in args.drop)):
         parser.error("Invalid delay, timeout or drop position")
     hf = Path(read(ROOT / "settings.json")["game"]).parent
+    folder = ROOT / "build/generation" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    if args.tables_only:
+        if args.trace_layout or args.reference:
+            parser.error("--tables-only cannot trace or compare a mission")
+        folder.mkdir(parents=True)
+        tables, _ = generate(hf, folder, None, 0, (0., 0.), args.timeout)
+        print("Static tables", tables)
+        return
     source = resolve_input(hf, args.capture, args.seed)
     seed = source["seed"]
     fields = decode_seed(seed)
     if not 1 <= fields["difficulty"] <= 10 or fields["race"] not in (2, 3, 4):
         parser.error("Expected difficulty 1..10 and faction 2..4")
-    folder = ROOT / "build/generation" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     folder.mkdir(parents=True)
     print("Generation folder", folder, flush=True)
     game_dll = hf / "game/data/game/game.dll"
