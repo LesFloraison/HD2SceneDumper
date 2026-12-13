@@ -20,6 +20,7 @@ class Terrain:
     resource: int
     height: np.ndarray
     material: np.ndarray
+    mip_chain: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ def load_patches(stamps, cfg, level_dir=None):
         image = raw.get(".stream") or raw[".gpu"]
         height = np.frombuffer(image, "<u2", count=size*size).reshape(size, size)
         material = np.frombuffer(textures[m][".gpu"], "<u4").reshape(size, size)
-        library[uid] = Terrain(uid, height, material)
+        library[uid] = Terrain(uid, height, material, image)
     return [Patch(library[uid], pose @ _pose(stamp["pose"]))
             for stamp in stamps for uid, pose in tables[_hash(stamp["hash"])]]
 
@@ -225,3 +226,32 @@ def merge_height(base, patches, *, world=2048, absolute=False):
 
 def encode_height(metres):
     return np.rint(np.clip((metres+F(500))*F(.001), F(0), F(1))*F(65535)).astype("<u2")
+
+
+def render_patches(base, patches, gpu, *, encode=False, vista=None):
+    """Render relative terrain and optional flat-centred vista. Return R32 metres or R16_UNORM."""
+    if base.shape != (4096, 4096) or base.dtype != np.dtype("<f4") or not np.isfinite(base).all():
+        raise ValueError("Expected a 4096 squared float32 height field")
+    resources = {p.terrain.resource: p.terrain for p in patches}
+    slots = {key: i for i, key in enumerate(resources)}
+    chunks = [struct.pack("<3I", len(base), len(slots), len(patches)), base.tobytes()]
+    for terrain in resources.values():
+        side = len(terrain.height)
+        expected = sum(2*(side >> i)**2 for i in range(side.bit_length()))
+        if len(terrain.mip_chain) != expected:
+            raise ValueError("Expected complete R16 terrain mip chain")
+        chunks.extend((struct.pack("<I", side), terrain.mip_chain))
+    for patch in patches:
+        matrix = np.asarray(patch.world, dtype=F)
+        if matrix.shape != (4, 4) or not np.isfinite(matrix).all() or not np.array_equal(
+                matrix[:, 2], [0, 0, 1, 0]):
+            raise ValueError("Only unscaled, flat relative terrain is supported")
+        chunks.append(struct.pack("<I8f", slots[patch.terrain.resource], *matrix[:, 0], *matrix[:, 1]))
+    args = [str(Path(gpu).resolve(strict=True))]
+    if encode:
+        args.append("--encode")
+    if vista is not None:
+        args.append("--vista")
+        chunks.append(struct.pack("<ffH", *vista))
+    result = subprocess.run(args, input=b"".join(chunks), stdout=subprocess.PIPE, check=True)
+    return np.frombuffer(result.stdout, "<u2" if encode else "<f4").reshape(base.shape)

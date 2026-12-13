@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from generation_height import Patch, Terrain, encode_height, material_coverage, merge_height
+from generation_height import Patch, Terrain, encode_height, material_coverage, merge_height, render_patches
 from generation_height_mesh import base_triangles, fine_triangles, render_height
 from generation_voronoi import Diagram, Edge
 from generation_voronoi_mask import sample_mask, scalar_field
@@ -53,3 +53,23 @@ class HeightTests(unittest.TestCase):
         np.testing.assert_array_equal(encode_height(np.array([-500, 500], np.float32)), [0, 65535])
         mixed = np.array([31 << 26 | 128 << 8, 31 << 21 | 128 << 8], np.uint32)
         np.testing.assert_allclose(material_coverage(mixed), [128/255, 127/255], atol=1e-7)
+
+    @unittest.skipUnless(Path("build/generation_height_patch_gpu.exe").exists(), "Optional D3D11 helper")
+    def test_patch_render(self):
+        gpu = Path("build/generation_height_patch_gpu.exe")
+        height = np.full((64, 64), 65535, "<u2")
+        material = np.zeros_like(height, dtype="<u4")
+        base = np.full((4096, 4096), -100, "<f4")
+        pose = np.eye(4)
+        pose[3, :2] = 8, 16
+        with self.assertRaisesRegex(ValueError, "mip chain"):
+            render_patches(base, [Patch(Terrain(1, height, material), pose)], gpu)
+        mips = b"".join(height[:w, :w].tobytes() for w in (64, 32, 16, 8, 4, 2, 1))
+        patch = Patch(Terrain(1, height, material, mips), pose)
+        merged = render_patches(base, [patch], gpu, vista=(620., 60., 32768))
+        np.testing.assert_array_equal(merged[1984:2048, 2032:2096], 400.)
+        self.assertEqual(merged[2048, 2048], -100.)
+        self.assertAlmostEqual(merged[0, 0], -5 + 10000/65535, delta=.01)
+        encoded = render_patches(base, [patch], gpu, encode=True)
+        self.assertEqual(encoded.dtype, np.dtype("<u2"))
+        self.assertAlmostEqual(int(encoded[2016, 2064]), .9*65535, delta=1)

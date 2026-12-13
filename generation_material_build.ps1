@@ -10,8 +10,10 @@ Push-Location $build
 try {
     $setup = 'call "' + $devcmd + '" -no_logo -arch=amd64 -host_arch=amd64 && cl.exe'
     $flags = ' /nologo /std:c++17 /EHsc /utf-8 /W4 /O2 /MT'
-    & $env:ComSpec /d /c "$setup$flags `"$PSScriptRoot\generation_material_gpu.cpp`" /Fe:generation_material_gpu.exe"
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to build the D3D11 raster helper' }
+    foreach ($helper in 'generation_material_gpu', 'generation_height_patch_gpu') {
+        & $env:ComSpec /d /c "$setup$flags `"$PSScriptRoot\$helper.cpp`" /Fe:$helper.exe"
+        if ($LASTEXITCODE -ne 0) { throw "Failed to build $helper" }
+    }
 } finally {
     Pop-Location
 }
