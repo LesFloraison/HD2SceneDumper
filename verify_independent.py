@@ -3,14 +3,14 @@
 Run only after generation. No reference input is forwarded to the generator.
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
 from subprocess import SubprocessError
 
 from compare_generation import Capture, compare, _pose
-from generation_seed import decode_seed, load_seed
+from generation_seed import decode_seed, derive_fields, load_seed
 
 
 def _read(path):
@@ -49,6 +49,22 @@ def _stable(reference, control, generated):
     return result
 
 
+def _contact_errors(reference, generated, resources):
+    """Measure Z only for unique, otherwise bit-exact grounded placements."""
+    def index(rows):
+        values = defaultdict(list)
+        for (level, resource, pose), count in rows.items():
+            if not level and resource in resources:
+                values[resource, pose[:14]].extend([pose[14]]*count)
+        return values
+    a, b = index(reference), index(generated)
+    errors = [abs(heights[0]-b[k][0]) for k, heights in a.items()
+              if len(heights) == 1 and len(b.get(k, ())) == 1]
+    return dict(reference=sum(map(len, a.values())), generated=sum(map(len, b.values())),
+                unique_pairs=len(errors), exact_heights=errors.count(0),
+                max_error_mm=max(errors)*1000 if errors else None)
+
+
 def _validate_manifest(folder, seed):
     manifest = _read(folder/"independent.json")
     request = decode_seed(seed)
@@ -57,6 +73,12 @@ def _validate_manifest(folder, seed):
             manifest["attempts"][0] != request["mission_seed"] or
             manifest["effective_seed"] != manifest["attempts"][-1]):
         raise ValueError("Generation manifest does not match the requested operation")
+    if "operation" in manifest:
+        op = manifest["operation"]
+        context = manifest.get("context")
+        if (derive_fields(op["recipe"]) != request or
+                (context is not None and context["territory_index"] != op["territory_index"])):
+            raise ValueError("Operation recipe or territory disagrees with the generated scene")
     files = ["height.u16", "zone.u32", "material.u32"]
     if "static_inputs" in manifest:
         files.extend(("scene.json", "stamps.json", "terrain.json", "sky.json", "water.json", "scatter.bin"))
@@ -79,8 +101,11 @@ def _compare(folder, reference, generated):
                     not a.info["issues"] and not b.info["issues"] and a.info["build"] == b.info["build"] and
                     all(row["exact"] for row in raw["terrain"].values()))
     numbered = _counts(units, generated)
+    from generation_markers import _PAIRS
+    contacts = {f"0x{resource:016x}" for resource, ground in _PAIRS.values() if ground}
     summary = dict(ordered_stamps_exact=ordered, scatter_bytes_exact=same_scatter,
                    terrain_stamps_scatter_exact=exact_fields, level_resource_counts=numbered,
+                   contact_heights=_contact_errors(units, generated, contacts),
                    all_placed_unit_roots=_totals(units, generated),
                    all_compared_raw_records_exact=exact_fields and units == generated)
     return dict(summary=summary, raw=raw), units

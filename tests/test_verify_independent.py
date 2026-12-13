@@ -7,10 +7,19 @@ import unittest
 from unittest.mock import patch
 
 from generation_seed import load_seed, decode_seed, encode_seed
-from verify_independent import _counts, _stable, _validate_manifest, verify
+from verify_independent import _contact_errors, _counts, _stable, _validate_manifest, verify
 
 
 class StandaloneVerificationTests(unittest.TestCase):
+    def test_contact_diagnostic_rejects_ambiguous_locations(self):
+        def item(x, z):
+            return (0, "prop", (0.,)*12+(x, 0., z, 1.))
+        a = Counter([item(1, 2), item(2, 1), item(3, 4), item(3, 4), item(5, 6)])
+        b = Counter([item(1, 2), item(2, 1.25), item(3, 4), item(4, 6)])
+        self.assertEqual(_contact_errors(a, b, {"prop"}),
+                         dict(reference=5, generated=4, unique_pairs=2, exact_heights=1, max_error_mm=250))
+        self.assertIsNone(_contact_errors(a, b, {"other"})["max_error_mm"])
+
     def test_repeat_must_be_a_separate_run_with_matching_controls(self):
         with TemporaryDirectory() as temp:
             path = Path(temp)
@@ -64,6 +73,16 @@ class StandaloneVerificationTests(unittest.TestCase):
             self.assertEqual(_validate_manifest(path, seed), manifest)
             with self.assertRaises(ValueError):
                 _validate_manifest(path, encode_seed(dict(fields, mission_seed=mission+1)))
+            recipe = json.loads((Path(__file__).resolve().parents[1]/"examples/seeds/20261213_020622_348.json").read_bytes())
+            manifest["operation"] = dict(recipe=recipe, territory_index=178)
+            manifest["context"] = dict(territory_index=178)
+            (path/"independent.json").write_text(json.dumps(manifest))
+            self.assertEqual(_validate_manifest(path, seed), manifest)
+            manifest["context"]["territory_index"] += 1
+            (path/"independent.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "territory"):
+                _validate_manifest(path, seed)
+            manifest["context"]["territory_index"] -= 1
             manifest["static_inputs"] = None
             for key in ("scene.json", "stamps.json", "terrain.json", "sky.json", "water.json", "scatter.bin"):
                 (path/key).write_bytes(key.encode())
