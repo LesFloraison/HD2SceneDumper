@@ -10,6 +10,15 @@ import numpy as np
 F = np.float32
 
 
+def quarter_height(full, gpu):
+    """Op 92 GPU reduction of any independently computed 4096² R32 surface."""
+    if full.shape != (4096, 4096) or full.dtype != F or not np.isfinite(full).all():
+        raise ValueError("Expected finite 4096 squared R32 heights")
+    result = subprocess.run([str(Path(gpu).resolve(strict=True)), "quarter"], input=full.tobytes(),
+                            stdout=subprocess.PIPE, check=True)
+    return np.frombuffer(result.stdout, dtype="<f4").reshape(1024, 1024)
+
+
 def base_triangles(grid, heights, flags):
     """Fan around the arithmetic mean of edge midpoints. Heights are in metres."""
     if len(heights) != len(grid.vertices) or len(flags) != len(heights):

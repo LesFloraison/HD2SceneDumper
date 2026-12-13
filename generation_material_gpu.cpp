@@ -1,7 +1,8 @@
-// Independent D3D11 rasterizer for ops 60 and 76. No game libraries or bytecode.
+// Independent D3D11 rasterizer for ops 60, 63, 64, 76 and 92. No game libraries or bytecode.
 // Input stream: uint32 side, uint32 vertex count, followed by Vertex records.
 // Output: side^2 uint32 zone pixels, float32 heights for "height", or
 // (side/4)^2 float32 filtered heights for "smooth", all top row first.
+// The separate "quarter" mode reads the full float32 height surface directly.
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -81,6 +82,117 @@ float quarter(Screen p) : SV_Target {
     v += plane.SampleLevel(linearClamp, p.uv + d, 0);
     return v * .25;
 }
+// Independent analytic stamp shader. Shape buffers use 3 float4 records per
+// stamp primitive. All positions, radii and distances here are in texels.
+Buffer<float4> patches : register(t2);
+Buffer<uint> neighbors : register(t3);
+Texture2D<float> referenceHeight : register(t4);
+Texture2D<float> flatten : register(t5);
+Texture2D<float> stampNoise : register(t6);
+SamplerState linearWrap : register(s1);
+
+float2 lengthFactors(float2 v) {
+    float d2 = dot(v, v);
+    float inv = asfloat(0x5f375a86 - (asint(d2) >> 1));
+    return float2(d2, inv * (1.5 - .5*d2*(inv*inv)));
+}
+float approxLength(float2 v) {
+    float2 factors = lengthFactors(v);
+    return factors.x * factors.y;
+}
+float2 direction(float2 v) { return v * (1 / approxLength(v)); }
+float2 turn(float2 p, float angle) {
+    float s, c;
+    sincos(angle, s, c);
+    return float2(c*p.x-s*p.y, c*p.y+s*p.x);
+}
+float2 boxDistance(float2 p, float4 box, float angle, out bool inside) {
+    float2 q = turn(p-box.xy, angle);
+    inside = all(abs(q) <= box.zw);
+    float2 a = clamp(q, -box.zw, box.zw);
+    return lengthFactors(p - (box.xy + turn(a, -angle)));
+}
+float signedAngle(float2 axis, float2 ray) {
+    return atan2(axis.x*ray.x-axis.y*ray.y, dot(axis.yx, ray));
+}
+float occlusion(float2 center, float2 ray, float2 gap, float2 p, uint index) {
+    float4 body = patches[3*index];
+    float4 props = patches[3*index+1];
+    bool inside;
+    // Keep rectangle distances in factored form for the final fused sum.
+    float span;
+    if (props.w == 0) {
+        float d = approxLength(body.xy-p);
+        span = mad(gap.x, gap.y, d-body.z);
+        inside = d <= body.z;
+    } else {
+        float2 other = boxDistance(p, body, props.y, inside);
+        span = mad(other.x, other.y, gap.x*gap.y);
+    }
+    if (inside) return 0;
+    float ratio = 1-(1-saturate((gap.x*gap.y)/span));
+    float limit = 1-ratio*ratio;
+    float2 axis = direction(body.xy-center);
+    float2 tangent = float2(-axis.x, axis.y) - 4.371139e-8*axis.yx;
+    float2 edge = direction(body.yx + tangent*max(body.z,body.w) - center.yx);
+    float arc = signedAngle(axis, edge);
+    if (dot(tangent, ray) < 0)
+        ray = turn(ray, 2*signedAngle(axis, ray));
+    float t = 1-saturate((arc-signedAngle(axis,ray))/(arc+1.570796326795));
+    return lerp(limit, 1, 1-t*t);
+}
+float fade(float t) {
+    t = saturate(t);
+    return 1-(t*t)*(3-2*t);
+}
+float4 stamp(Point input) : SV_Target {
+    uint index = uint(input.labels.x);
+    float2 p = input.uv;
+    float4 body = patches[3*index];
+    float4 props = patches[3*index+1];
+    float4 skirt = patches[3*index+2];
+    float2 delta = p-body.xy;
+    float2 gap;
+    float w;
+    bool blend;
+    if (props.w == 0) {
+        // The falloff uses XY order. Occlusion measures the same distance in
+        // YX order. Holding both is significant with fused multiply-add.
+        float edge = approxLength(body.xy-p) - body.z;
+        w = props.z * fade(edge/(skirt.x-body.z));
+        blend = edge > 0;
+        gap = float2(approxLength(delta.yx) - body.z, 1);
+    } else {
+        float2 local = turn(delta, props.y);
+        float2 t = (abs(local)-body.zw)/skirt.xy;
+        w = props.z * (fade(t.x)*fade(t.y));
+        bool inside;
+        gap = boxDistance(p, body, props.y, inside);
+        blend = dot(p-local, p-local) >= .01;
+    }
+    if (blend) {
+        float2 ray = direction(delta.yx);
+        float least = 1;
+        [loop] for (uint j = uint(skirt.z); j < uint(skirt.w); ++j)
+            least = min(least, occlusion(body.xy, ray, gap, p, neighbors[j]));
+        float inverse = 1-least;
+        float t = 1-inverse;
+        float a = inverse*t;
+        float k = t+a*(1+.5213624835*a);
+        w *= k*k;
+    }
+    float2 uv = p * float2(1./4096,-1./4096) + float2(0,1);
+    float m = 1-flatten.SampleLevel(linearClamp, uv, 0);
+    w = lerp(w * (m*m*(3-2*m)), w, pow(saturate(w),16));
+    float dz = max(.001, abs(props.x-referenceHeight.SampleLevel(linearClamp, uv, 0)));
+    float3 weights = min(1, float3(1,5,10)/dz);
+    float sum = max(.001, weights.x+weights.y);
+    float n = stampNoise.SampleLevel(linearWrap, p*.005, 0);
+    n = lerp(n, stampNoise.SampleLevel(linearWrap, p*.0025, 0), weights.y/sum);
+    n = lerp(n, stampNoise.SampleLevel(linearWrap, p*.00125, 0), weights.z/(sum+weights.z));
+    return float4(props.xxx, w*lerp(n, 1, w*w));
+}
+
 void exchange(inout uint a, inout uint b, inout float wa, inout float wb) {
     if (a >= b) {
         uint id = a;
@@ -125,7 +237,8 @@ ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
 
 using Surface = ComPtr<ID3D11Texture2D>;
 
-Surface smooth(ID3D11Device* dev, ID3D11DeviceContext* ctx, Surface full, UINT side, bool quarter) {
+Surface smooth(ID3D11Device* dev, ID3D11DeviceContext* ctx, Surface full, UINT side,
+               bool quarter, bool blur = true) {
     auto code = compile("cover", "vs_5_0");
     ComPtr<ID3D11VertexShader> vertex;
     check(dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex));
@@ -163,6 +276,7 @@ Surface smooth(ID3D11Device* dev, ID3D11DeviceContext* ctx, Surface full, UINT s
         ctx->Draw(3, 0);
         return output;
     };
+    if (!blur) return pass("quarter", side/4, full);
     full = pass("vertical", side, pass("horizontal", side, full));
     Surface half = pass("reduce", side/2, full);
     half = pass("vertical", side/2, pass("horizontal", side/2, half));
@@ -175,13 +289,111 @@ Surface smooth(ID3D11Device* dev, ID3D11DeviceContext* ctx, Surface full, UINT s
     return quarter ? pass("quarter", side/4, combined) : combined;
 }
 
-void render(UINT side, const std::vector<Vertex>& vertices, bool height, bool filtered, bool quarter) {
+void stampInputs(ID3D11Device* dev, ID3D11DeviceContext* ctx, Surface target, UINT count) {
+    auto read = [](size_t size) {
+        std::vector<uint8_t> data(size);
+        if (size && std::fread(data.data(), 1, size, stdin) != size)
+            throw std::runtime_error("Missing stamp data");
+        return data;
+    };
+    auto buffer = [&](UINT elements, DXGI_FORMAT format, UINT stride, std::vector<uint8_t> data) {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = elements * stride;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial{data.data(), 0, 0};
+        ComPtr<ID3D11Buffer> buf;
+        check(dev->CreateBuffer(&desc, &initial, &buf));
+        D3D11_SHADER_RESOURCE_VIEW_DESC info{};
+        info.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        info.Format = format;
+        info.Buffer.NumElements = elements;
+        ComPtr<ID3D11ShaderResourceView> view;
+        check(dev->CreateShaderResourceView(buf.Get(), &info, &view));
+        return view;
+    };
+    auto load = [&](UINT width, DXGI_FORMAT format, UINT step) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = desc.Height = width;
+        desc.Format = format;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        auto data = read(width*width*step);
+        D3D11_SUBRESOURCE_DATA initial{data.data(), width*step, 0};
+        Surface texture;
+        check(dev->CreateTexture2D(&desc, &initial, &texture));
+        ComPtr<ID3D11ShaderResourceView> view;
+        check(dev->CreateShaderResourceView(texture.Get(), nullptr, &view));
+        return view;
+    };
+    auto shapes = buffer(count*3, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, read(count*48));
+    uint32_t links;
+    if (std::fread(&links, 4, 1, stdin) != 1 || links > count*count)
+        throw std::runtime_error("Invalid stamp link count");
+    auto indices = buffer(links ? links : 1, DXGI_FORMAT_R32_UINT, 4,
+                           links ? read(links*4) : std::vector<uint8_t>(4));
+    ctx->UpdateSubresource(target.Get(), 0, nullptr, read(4096u*4096*4).data(), 4096*4, 0);
+    auto height = load(1024, DXGI_FORMAT_R32_FLOAT, 4);
+    auto lookup = load(512, DXGI_FORMAT_R8_UNORM, 1);
+    auto noise = load(128, DXGI_FORMAT_R8_UNORM, 1);
+    ID3D11ShaderResourceView* views[] = {shapes.Get(), indices.Get(), height.Get(), lookup.Get(), noise.Get()};
+    ctx->PSSetShaderResources(2, 5, views);
+    D3D11_SAMPLER_DESC desc{};
+    desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    desc.MaxLOD = D3D11_FLOAT32_MAX;
+    for (UINT i = 0; i < 2; ++i) {
+        desc.AddressU = desc.AddressV = desc.AddressW = i ? D3D11_TEXTURE_ADDRESS_WRAP : D3D11_TEXTURE_ADDRESS_CLAMP;
+        ComPtr<ID3D11SamplerState> state;
+        check(dev->CreateSamplerState(&desc, &state));
+        ctx->PSSetSamplers(i, 1, state.GetAddressOf());
+    }
+}
+
+void writePixels(ID3D11Device* device, ID3D11DeviceContext* context, Surface target) {
+    Surface staging;
+    D3D11_TEXTURE2D_DESC tex;
+    target->GetDesc(&tex);
+    tex.BindFlags = 0;
+    tex.Usage = D3D11_USAGE_STAGING;
+    tex.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(device->CreateTexture2D(&tex, nullptr, &staging));
+    context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE read{};
+    check(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &read));
+    for (UINT row = 0; row < tex.Height; ++row) {
+        const auto* data = static_cast<const uint8_t*>(read.pData) + row * read.RowPitch;
+        if (std::fwrite(data, sizeof(uint32_t), tex.Width, stdout) != tex.Width)
+            throw std::runtime_error("Short pixel write");
+    }
+    context->Unmap(staging.Get(), 0);
+}
+
+void render(UINT side, const std::vector<Vertex>& vertices, bool height, bool filtered, bool quarter, bool stamp) {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                             D3D11_SDK_VERSION, &device, nullptr, &context));
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D11_TEXTURE2D_DESC tex{};
+    tex.Width = tex.Height = side;
+    tex.MipLevels = tex.ArraySize = tex.SampleDesc.Count = 1;
+    tex.Format = height ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32_UINT;
+    tex.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (filtered) tex.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    Surface target;
+    if (vertices.empty()) {
+        std::vector<float> data(side*side);
+        if (std::fread(data.data(), sizeof(float), data.size(), stdin) != data.size())
+            throw std::runtime_error("Incomplete full-size heightmap");
+        D3D11_SUBRESOURCE_DATA initial{data.data(), side*4, 0};
+        check(device->CreateTexture2D(&tex, &initial, &target));
+        target = smooth(device.Get(), context.Get(), target, side, true, false);
+        return writePixels(device.Get(), context.Get(), target);
+    }
     auto vs = compile("project", "vs_5_0");
-    auto ps = compile(height ? "height" : "pack", "ps_5_0");
+    auto ps = compile(stamp ? "stamp" : height ? "height" : "pack", "ps_5_0");
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel;
     check(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex));
@@ -196,7 +408,6 @@ void render(UINT side, const std::vector<Vertex>& vertices, bool height, bool fi
     ComPtr<ID3D11InputLayout> layout;
     check(device->CreateInputLayout(desc, 3, vs->GetBufferPointer(), vs->GetBufferSize(), &layout));
     context->IASetInputLayout(layout.Get());
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D11_BUFFER_DESC vb{};
     vb.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(Vertex));
     vb.Usage = D3D11_USAGE_IMMUTABLE;
@@ -216,14 +427,8 @@ void render(UINT side, const std::vector<Vertex>& vertices, bool height, bool fi
     D3D11_VIEWPORT viewport{0, 0, static_cast<float>(side), static_cast<float>(side), 0, 1};
     context->RSSetViewports(1, &viewport);
 
-    D3D11_TEXTURE2D_DESC tex{};
-    tex.Width = tex.Height = side;
-    tex.MipLevels = tex.ArraySize = tex.SampleDesc.Count = 1;
-    tex.Format = height ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32_UINT;
-    tex.BindFlags = D3D11_BIND_RENDER_TARGET;
-    if (filtered) tex.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-    ComPtr<ID3D11Texture2D> target, staging;
     check(device->CreateTexture2D(&tex, nullptr, &target));
+    if (stamp) stampInputs(device.Get(), context.Get(), target, static_cast<UINT>(vertices.size()/6));
     ComPtr<ID3D11RenderTargetView> rtv;
     check(device->CreateRenderTargetView(target.Get(), nullptr, &rtv));
     context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
@@ -234,42 +439,33 @@ void render(UINT side, const std::vector<Vertex>& vertices, bool height, bool fi
         rt.BlendEnable = TRUE;
         rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
         rt.SrcBlendAlpha = rt.DestBlendAlpha = rt.DestBlend = D3D11_BLEND_ONE;
+        if (stamp) rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
         rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         check(device->CreateBlendState(&settings, &blend));
         context->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
     }
     const float clear[] = {height ? 0.0f : float(0x1f07f), 0, 0, 0};
-    context->ClearRenderTargetView(rtv.Get(), clear);
+    if (!stamp) context->ClearRenderTargetView(rtv.Get(), clear);
     context->Draw(static_cast<UINT>(vertices.size()), 0);
-    if (filtered) {
-        target = smooth(device.Get(), context.Get(), target, side, quarter);
-        if (quarter) side /= 4;
-        tex.Width = tex.Height = side;
-    }
-    tex.BindFlags = 0;
-    tex.Usage = D3D11_USAGE_STAGING;
-    tex.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    check(device->CreateTexture2D(&tex, nullptr, &staging));
-    context->CopyResource(staging.Get(), target.Get());
-    D3D11_MAPPED_SUBRESOURCE read{};
-    check(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &read));
-    for (UINT row = 0; row < side; ++row) {
-        const auto* data = static_cast<const uint8_t*>(read.pData) + row * read.RowPitch;
-        if (std::fwrite(data, sizeof(uint32_t), side, stdout) != side)
-            throw std::runtime_error("Short pixel write");
-    }
-    context->Unmap(staging.Get(), 0);
+    if (filtered) target = smooth(device.Get(), context.Get(), target, side, quarter);
+    writePixels(device.Get(), context.Get(), target);
 }
 }
 
 int main(int argc, char** argv) try {
     bool quarter = argc == 2 && std::strcmp(argv[1], "smooth") == 0;
     bool filtered = quarter || (argc == 2 && std::strcmp(argv[1], "smooth-full") == 0);
-    bool height = filtered || (argc == 2 && std::strcmp(argv[1], "height") == 0);
-    if (argc != 1 && !height) throw std::runtime_error("Expected height, smooth, smooth-full, or no arguments");
+    bool stamp = argc == 2 && std::strcmp(argv[1], "stamp") == 0;
+    bool height = filtered || stamp || (argc == 2 && std::strcmp(argv[1], "height") == 0);
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
+    if (argc == 2 && std::strcmp(argv[1], "quarter") == 0) {
+        render(4096, {}, true, true, true, false);
+        return 0;
+    }
+    if (argc != 1 && !height)
+        throw std::runtime_error("Expected height, stamp, smooth, smooth-full, quarter, or no arguments");
     uint32_t header[2]{};
     if (std::fread(header, sizeof(uint32_t), 2, stdin) != 2 ||
         header[0] == 0 || header[0] > 8192 || header[1] == 0 || header[1] > 3000000 || header[1] % 3)
@@ -278,7 +474,9 @@ int main(int argc, char** argv) try {
     if (std::fread(vertices.data(), sizeof(Vertex), vertices.size(), stdin) != vertices.size())
         throw std::runtime_error("Missing zone geometry");
     if (filtered && header[0] % 8) throw std::runtime_error("Smooth requires a multiple of eight");
-    render(header[0], vertices, height, filtered, quarter);
+    if (stamp && (header[0] != 4096 || header[1] % 6 || header[1] > 4096*6))
+        throw std::runtime_error("Invalid stamp geometry header");
+    render(header[0], vertices, height, filtered, quarter, stamp);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
