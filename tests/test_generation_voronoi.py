@@ -12,7 +12,9 @@ from generation_grid import predict_grid
 from generation_routes import predict_routes
 from generation_voronoi import build_diagram
 from generation_voronoi_check import compare, fingerprint, rows, verify
-from generation_voronoi_regions import basic_heights, paint_corners
+from generation_voronoi_heights import boundary_distance, cell_heights
+from generation_voronoi_regions import _queue_index, basic_heights, paint_corners
+from generation_voronoi_segments import height_sites, route_segments
 
 
 class TestVoronoi(unittest.TestCase):
@@ -99,6 +101,43 @@ class TestVoronoi(unittest.TestCase):
                                     (heights["noise"], "<f4"), (heights["groups"], "<i4")):
                     sha.update(np.asarray(data, dtype=dtype).tobytes())
                 self.assertEqual(sha.hexdigest(), digest)
+
+    def test_path_queue_uses_last_midpoint(self):
+        queue = [(10., 1), (7., 2), (4., 3), (1., 4)]
+        self.assertEqual([_queue_index(queue, c) for c in (11., 8., 6., 4., 0.)],
+                         [0, 0, 1, 2, 3])
+
+    def test_boundary_width_and_unknown_mask(self):
+        distances = boundary_distance([(3, 4), (0, 1)], [(0, 0)], [3])
+        np.testing.assert_array_equal(distances, [4, 0])
+        settings = bytearray(0x688)
+        struct.pack_into("<6f", settings, 12, 0, 0, 2, 1, 2, .25)
+        struct.pack_into("<4f", settings, 0x28, .1, 10, 0, 1)
+        region = DLRecord(bytes(settings), 0, 0, len(settings))
+        xy = [(x, 1024) for x in range(1000, 1250, 10)]
+        args = (0x2392a894, region, xy, [1, 1], [(1100, 1060)], [2])
+        self.assertTrue(np.any(np.isnan(cell_heights(*args))))
+        np.testing.assert_array_equal(cell_heights(*args, mask=1), np.ones(len(xy)))
+
+    def test_first_southern_polygon(self):
+        # This isolated polygon and its merged boundary have no mission
+        # locations or priority roads. Its 32 heights are mask-independent.
+        settings = bytearray(0x688)
+        struct.pack_into("<6f", settings, 12, 0, 0, 2, 1, 2, .25)
+        struct.pack_into("<4f", settings, 0x28, .1, 10, 0, 1)
+        region = DLRecord(bytes(settings), 0, 0, len(settings))
+        seed = 0xa587eaa0
+        p = predict_routes(seed, mission_fraction=.38, margin=174)
+        routes = build_diagram(p["sites"], p["bounds"], routes=True)
+        groups = basic_heights(seed, routes, routes, region)["groups"]
+        paths = route_segments(routes, [i for i in routes.cells[0] if -1 in routes.edges[i].cells
+                                        or any(groups[j] != groups[0] for j in routes.edges[i].cells)])
+        sites, = height_sites(seed, routes, paths, [10])
+        self.assertEqual(len(sites), 32)
+        points = [p for path in paths.values() for p in path]
+        heights = cell_heights(seed, region, sites, [0] + [-.5] * 18, points, 2.)
+        digest = hashlib.sha256(heights.astype("<f4").tobytes()).hexdigest()
+        self.assertEqual(digest, "43a887c8ba0c2d4996a8db80ccb97e1464c2f52c9514fe1aa34705f5294981b8")
 
     def test_diagnostic_detects_different_geometry_and_link_order(self):
         graph = build_diagram([(2, 2), (8, 3), (3, 7), (9, 8), (5, 9)], (0, 10), routes=True)
