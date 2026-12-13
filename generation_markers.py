@@ -22,6 +22,9 @@ _PAIRS = {
     id_string64("content/markers/ammo_box_marker"):
         (id_string64("content/fac_helldivers/discoverables/ammo_box_discoverable_01/ammo_box_discoverable_01"),
          False),
+    id_string64("content/markers/health_pack_marker"):
+        (id_string64("content/fac_helldivers/discoverables/health_pack_discoverable_01/health_pack_discoverable_01"),
+         False),
 }
 
 

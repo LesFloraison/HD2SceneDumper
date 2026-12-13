@@ -40,6 +40,14 @@ class MarkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             marker_units({}, [], height=np.zeros((4096, 4096), np.float32))
 
+    @patch("generation_markers._models", return_value={0xb4ca4c5b922f7965: (10, 2)})
+    def test_health_pack_pickup(self, models):
+        marker = item(5, "0x10957c02fc99dd00")
+        pack, = marker_units({}, [marker])
+        self.assertEqual(pack["marker_id"], 5)
+        self.assertEqual(pack["hash"], "0xb4ca4c5b922f7965")
+        self.assertEqual(pack["pose"], marker["pose"])
+
     @patch("generation_markers._models", return_value={
         0x9d4935fa69b6b41a: (2, 1), 0x79ccffd281e3f3a9: (4, 8)})
     def test_super_samples_swap_last_and_keep_original_supply_pose(self, models):
