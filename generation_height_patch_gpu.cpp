@@ -50,7 +50,8 @@ Texture2D<float> heights : register(t0);
 SamplerState linearClamp : register(s0);
 float add_height(Vertex v) : SV_Target {
     precise float z = heights.Sample(linearClamp, v.uv) * 1000;
-    return z - 500;
+    precise float result = z - 500;
+    return result;
 }
 Vertex fullscreen(uint id : SV_VertexID) {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -76,8 +77,8 @@ float4 vista(Vertex v) : SV_Target {
     w = mad(t,p,w);
     float2 center = mid + t*p / w;
     float2 a = mid - 1, b = mid + 2;
-    float h = (w.x * lookup(center.x,a.y)) * left.y;
-    h = mad(left.x * lookup(a.x,a.y), left.y, h);
+    float h = (left.x * lookup(a.x,a.y)) * left.y;
+    h = mad(w.x * lookup(center.x,a.y), left.y, h);
     h = mad(right.x * lookup(b.x,a.y), left.y, h);
     h = mad(left.x * lookup(a.x,center.y), w.y, h);
     h = mad(w.x * lookup(center.x,center.y), w.y, h);
