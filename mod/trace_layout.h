@@ -9,6 +9,17 @@ static void export_generation_config(const HfApi *api, const fs::path &folder) {
     const auto release = read<void (*)(void*)>(api, files + 0x20);
     if (!load || !release) throw std::runtime_error("Missing file reader");
     fs::create_directory(folder);
+    auto save_table = [&](const fs::path &destination, const char *name, uint32_t limit) {
+        std::ofstream out(destination / name, std::ios::binary);
+        uint32_t size = 0;
+        auto data = load(name, &size);
+        if (!data) throw std::runtime_error(std::string("Cannot read ") + name);
+        const bool valid = size && size <= limit;
+        if (valid) out.write(static_cast<const char*>(data), size);
+        release(data);
+        out.close();
+        if (!valid || !out) throw std::runtime_error(std::string("Cannot export ") + name);
+    };
     for (const auto name : {
         "generated_generation_settings.dl_bin", "generated_region_settings.dl_bin",
         "generated_planet_data.dl_bin", "generated_planet_types_settings.dl_bin",
@@ -21,15 +32,16 @@ static void export_generation_config(const HfApi *api, const fs::path &folder) {
         "generated_environment_settings.dl_bin", "generated_solar_system_settings.dl_bin",
         "generated_layer_package_indirection_settings.dl_bin"
     }) {
-        std::ofstream out(folder / name, std::ios::binary);
-        uint32_t size = 0;
-        auto data = load(name, &size);
-        if (!data) throw std::runtime_error(std::string("Cannot read ") + name);
-        const bool valid = size && size <= (16u << 20);
-        if (valid) out.write(static_cast<const char*>(data), size);
-        release(data);
-        out.close();
-        if (!valid || !out) throw std::runtime_error(std::string("Cannot export ") + name);
+        save_table(folder, name, 16u << 20);
+    }
+    if (run.tables_only) {
+        // These have a different container layout from the generation LDLD tables.
+        const auto extra = folder / "visibility";
+        fs::create_directory(extra);
+        for (const auto name : {"generated_entities.dl_bin", "generated_destruction_settings.dl_bin",
+                                "generated_entity_deltas.dl_bin"}) {
+            save_table(extra, name, 64u << 20);
+        }
     }
     std::vector<char> sandy(0x4d000);
     if (api->read(run.base + 0x2a42000, sandy.data(), sandy.size()))

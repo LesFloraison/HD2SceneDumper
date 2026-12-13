@@ -45,6 +45,15 @@ def prepare(source, destination, settings):
         if "0x"+name not in raw:
             raise ValueError(f"Missing unplaced level {name}")
         publish(levels / name, raw["0x"+name])
+    # Ordinary generation tables and presentation component tables have
+    # different container formats. Keep the latter separate and optional.
+    extra = Path(source)/"visibility"
+    if extra.is_dir():
+        visibility = destination/"visibility"
+        visibility.mkdir(exist_ok=True)
+        for name in ("entities", "destruction_settings", "entity_deltas"):
+            file = extra/f"generated_{name}.dl_bin"
+            publish(visibility/file.name, file.read_bytes())
     manifest = dict(build=25480438, tables=len(inputs), levels=len(keys), sha256=digests)
     (destination / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
