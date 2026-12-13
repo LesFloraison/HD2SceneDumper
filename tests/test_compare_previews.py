@@ -1,0 +1,65 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from PIL import Image
+
+from compare_previews import render
+
+
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root/"verification.json"
+        pair = dict(reference=10, generated=11, exact_matches=9)
+        self.raw = dict(stamps=pair, level_units=pair, unassociated_units=pair,
+                        scatter=dict(procedural=pair, static_trees=pair),
+                        terrain={k: dict(different_samples=2) for k in ("height", "zone", "material")})
+        self.ue = dict(same_job=False, instances=pair)
+        for i, side in enumerate(("reference", "generated")):
+            folder = self.root/(side+" #")/("Mission_"+side)
+            folder.mkdir(parents=True)
+            self.ue[side] = dict(job=str(folder/"job.json"))
+            self.raw[side] = dict(path=str(folder.parent))
+            flags = (f"LogInit: Command Line: /Game/Captures/{folder.name}/Scene -ScenePreview "
+                     "-ScenePreviewNoFog -ViewX=0 -ViewY=0 -ViewZ=5000 -ViewYaw=0 -ViewPitch=-90 -ViewRoll=0")
+            for mode in ("Lit", "Unlit"):
+                self.log = folder/("Independent"+mode+"-editor.log")
+                self.log.write_text(flags+(" -ScenePreviewUnlit" if mode == "Unlit" else ""))
+                self.png = folder/("Independent"+mode+".png")
+                Image.new("RGB", (3, 2), (i*12, 0, 0)).save(self.png)
+
+    def page(self):
+        self.path.write_text(json.dumps(dict(ue=self.ue, manifest=dict(build=25480438, effective_seed=255),
+                                             all_compared_records_exact=False, history=dict(raw=self.raw),
+                                             control=dict(raw=self.raw))))
+        return render(self.path)
+
+    def test_compared_metrics_and_relative_urls(self):
+        page = self.page()
+        self.assertIn("4.000 / 255", page)
+        self.assertIn("0.00%", page)
+        self.assertIn("reference%20%23/Mission_reference/IndependentLit.png", page)
+        self.assertIn("0x000000ff", page)
+        self.assertIn("9 / 10", page)
+        self.assertIn("仍有差异", page)
+        self.assertNotIn(str(self.root), page)
+
+    def test_require_same_pose_and_mode(self):
+        flags = self.log.read_text()
+        for bad in (flags.replace("ViewZ=5000", "ViewZ=5100"), flags.replace("-ScenePreviewUnlit", ""),
+                    flags.replace("ViewX", "Missing"), flags+" -VerticalFOV=40"):
+            self.log.write_text(bad)
+            with self.assertRaises(ValueError):
+                self.page()
+
+    def test_reject_unrelated_previews_and_dimensions(self):
+        Image.new("RGB", (2, 3)).save(self.png)
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            self.page()
+        self.ue["reference"]["job"] = self.ue["generated"]["job"]
+        with self.assertRaisesRegex(ValueError, "directories"):
+            self.page()

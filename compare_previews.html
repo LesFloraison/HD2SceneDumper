@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UE 场景核验 · $seed</title>
+<style>
+:root {color-scheme: light dark; --rule:color-mix(in srgb, CanvasText 18%, Canvas);
+ --sub:color-mix(in srgb, CanvasText 74%, Canvas); --highlight:light-dark(#81580b,#ffcf67)}
+* {box-sizing:border-box}
+body {margin:0;background:Canvas;color:CanvasText;font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;
+ font-variant-numeric:tabular-nums}
+main {max-width:1540px;margin:auto;padding:clamp(14px,2.5vw,40px)}
+header,.controls,.split {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+header {padding-bottom:18px;border-bottom:1px solid var(--rule);margin-bottom:20px}
+h1 {font-size:clamp(21px,2.4vw,32px);font-weight:600;letter-spacing:.02em;margin:0}
+h2 {font-size:18px;margin:0 0 10px}
+p {margin:.6em 0}
+small,.note {font-size:13px;color:var(--sub)}
+a {color:inherit;text-underline-offset:4px}
+header small {font-family:ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em}
+.grid {display:grid;grid-template-columns:minmax(0,1fr) minmax(315px,28%);gap:clamp(20px,2.6vw,40px)}
+fieldset {display:flex;gap:3px;border:0;padding:0;margin:0}
+fieldset label {display:inline-flex;align-items:center;gap:4px;padding:6px;cursor:pointer}
+input {accent-color:var(--highlight);margin:0}
+.controls {padding-bottom:8px}
+.split {flex-wrap:nowrap;padding:.7em 0;font-size:14px}
+.split label,.split span {white-space:nowrap}
+#position {flex:1;min-width:40px;cursor:ew-resize}
+#viewer {position:relative;isolation:isolate;overflow:hidden;touch-action:pan-y;cursor:ew-resize;--cut:50%}
+#viewer img {display:block;width:100%;pointer-events:none;user-select:none}
+#old {position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#viewer:after {content:"";position:absolute;inset:0 auto 0 var(--cut);width:2px;background:#fff;
+ box-shadow:0 0 3px #000;pointer-events:none}
+#viewer:before {content:"‹ ›";position:absolute;left:var(--cut);top:50%;transform:translate(-50%,-50%);
+ padding:0 7px;background:#fff;color:#161616;z-index:1;white-space:nowrap;font-size:20px;border-radius:12px;box-shadow:0 0 4px #0007}
+table {width:100%;border-collapse:collapse;font-size:14px}
+th,td {text-align:right;border-bottom:1px solid var(--rule);padding:8px 0}
+th {text-align:left;font-weight:500}
+td {padding-left:4px}
+thead {color:var(--sub)}
+aside section {margin-top:23px}
+b {font-weight:600}
+.verdict {color:var(--highlight)}
+@media(max-width:1020px){.grid{grid-template-columns:1fr}}
+@media(max-width:440px){table{font-size:12px}th,td{padding-block:10px}header{gap:6px}}
+</style>
+<main>
+<header>
+<div><small>HD2 &nbsp; / &nbsp; BUILD $build &nbsp; · &nbsp; 0x$seed</small>
+<h1>历史还原与独立生成</h1></div>
+<a href="$report">核验数据 JSON ↗</a>
+</header>
+<div class="grid">
+<section>
+<div class="controls">
+<fieldset aria-label="UE 预览模式">
+<label><input name="mode" type="radio" value="Lit" checked>有光</label>
+<label><input name="mode" type="radio" value="Unlit">无光</label>
+</fieldset>
+<span class="note">UE 同机位 · 关闭雾效 · $width × $height</span>
+</div>
+<div id="viewer">
+<img id="fresh" src="$Litgenerated" data-lit="$Litgenerated" data-unlit="$Unlitgenerated" alt="独立生成的 UE 预览">
+<img id="old" src="$Litreference" data-lit="$Litreference" data-unlit="$Unlitreference" alt="历史 F9 还原的 UE 预览">
+</div>
+<div class="split"><label for="position">历史 F9</label>
+<input type="range" id="position" aria-label="历史画面占比" min="0" max="100" value="50">
+<span>独立生成</span></div>
+<div aria-live="polite">
+<p id="Lit">RGB 平均绝对误差 <b>$Literror / 255</b>，<b>$Litsimilar</b> 的像素各通道差值均不超过 5。</p>
+<p id="Unlit" hidden>RGB 平均绝对误差 <b>$Unliterror / 255</b>，<b>$Unlitsimilar</b> 的像素各通道差值均不超过 5。</p>
+</div>
+<p class="note">UE 相机位置（米） $camera。俯仰、偏航、翻滚（度） $angles。画面误差包含实时渲染产生的变化。</p>
+</section>
+<aside>
+<h2>源数据比较</h2>
+<table>
+<thead><tr><th>检查项</th><td>原生早期</td><td>历史 F9</td></tr></thead>
+<tbody>$rows</tbody>
+</table>
+<p class="note">前三行统计不同像素数。其他行按资源与变换精确匹配，显示匹配条数 / 对照总数，保留重复项。</p>
+<section><h2>UE 导入实例</h2>
+<p>独立场景共 <b>$count</b> 个实例。与历史 F9 导入数据精确匹配 <b>$overlap</b>。</p>
+<p class="note">两张地图均通过 UE 存盘回读。实例根据资源、网格部件、实例矩阵及隐藏状态比较。</p>
+</section>
+<section><h2>严格核验　<span class="verdict">$verdict</span></h2>
+<p class="note">此项合并栅格、地块、散布、单位根变换及 UE 导入数据的比较。光照、动画和屏幕像素另行观察。</p></section>
+</aside>
+</div>
+</main>
+<script>
+const get = id => document.getElementById(id);
+const slider = get('position'), viewer = get('viewer');
+function update() {
+  viewer.style.setProperty('--cut', slider.value + '%');
+  slider.setAttribute('aria-valuetext', '历史画面 ' + slider.value + '%');
+}
+slider.oninput = update;
+function drag(e) {
+  const box = viewer.getBoundingClientRect();
+  slider.value = Math.round((e.clientX - box.left) * 100 / box.width);
+  update();
+}
+viewer.onpointerdown = e => {
+  if (e.button !== 0) return;
+  viewer.setPointerCapture(e.pointerId);
+  drag(e);
+};
+viewer.onpointermove = e => {if (viewer.hasPointerCapture(e.pointerId)) drag(e)};
+function switchMode() {
+  const mode = document.querySelector('input[name="mode"]:checked').value;
+  for (const img of viewer.querySelectorAll('img')) img.src = img.dataset[mode.toLowerCase()];
+  for (const key of ['Lit', 'Unlit']) get(key).hidden = key !== mode;
+}
+document.querySelectorAll('input[name="mode"]').forEach(el => el.onchange = switchMode);
+update();
+switchMode();
+</script>
+</html>
