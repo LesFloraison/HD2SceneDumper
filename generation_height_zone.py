@@ -77,8 +77,8 @@ def noise_layers(config, zone):
         yield tuple(values[i] for i in ids)
 
 
-def zone_triangles(grid, labels, *, world=2048):
-    """+F4A420. Return per-zone UV, weight triples in draw order."""
+def zone_triangles(grid, labels, *, world=2048, centered=False):
+    """Return zone UV and weight triples, or centered XY for material projection."""
     if len(labels) != len(grid.vertices) or not 0 < world <= 65536:
         raise ValueError("Invalid zone labels or world extent")
     points = np.asarray(grid.vertices, F)
@@ -105,7 +105,10 @@ def zone_triangles(grid, labels, *, world=2048):
         raise ValueError("Empty grid")
 
     uv = points / F(world)
-    uv[:, 1] = F(1)-uv[:, 1]
+    if centered:
+        uv -= F(.5)
+    else:
+        uv[:, 1] = F(1)-uv[:, 1]
     groups = {}
     for edges in grid.cells:
         if not edges:
@@ -118,7 +121,10 @@ def zone_triangles(grid, labels, *, world=2048):
         x /= F(len(pairs))
         y /= F(len(pairs))
         label = labels[nearest(x, y)]
-        center = x / F(world), F(1) - y / F(world)
+        if centered:
+            center = x / F(world) - F(.5), y / F(world) - F(.5)
+        else:
+            center = x / F(world), F(1) - y / F(world)
         for a, b in pairs:
             kinds = label, labels[a], labels[b]
             if min(kinds) <= 0:
