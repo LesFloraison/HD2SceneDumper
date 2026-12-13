@@ -4,6 +4,7 @@ import numpy as np
 from decal_bindings import _pose
 from generation_alignment import _scale, quaternion
 from generation_caches import CACHE_MARKER, cache_props
+from generation_collision import rock_contacts
 from generation_contact import terrain_contact
 from generation_entities import _models
 from generation_samples import SAMPLE_MARKERS, allocate_samples
@@ -33,8 +34,8 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
                  generation_settings=None, forge_credits_chance=30):
     """Return additional units only. Leave source markers and their IDs intact.
 
-    Ground height is sampled from the final u16 terrain. This approximates
-    ground contact and does not include collision with other scene geometry.
+    Ground contacts use the final u16 terrain and, when game resources are
+    available, nearby static stone hulls. Dynamic bodies are not simulated.
     Pass the mission fields and successful retry seed for sample allocation.
     Pass the static generation settings for cache rewards.
     """
@@ -78,7 +79,11 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
     if height is not None:
         ground = np.array([r[1] for r in rows], bool)
         if ground.any():
-            poses[ground, 3, 2] = terrain_contact(height, poses[ground, 3, :3])
+            xyz = poses[ground, 3, :3]
+            z = terrain_contact(height, xyz)
+            if settings.get("game") and settings.get("filediver"):
+                z = rock_contacts(settings, units, xyz[:, :2], z)
+            poses[ground, 3, 2] = z
     result = []
     for i, (resource, _, marker_id, _) in enumerate(rows):
         nodes, meshes = metadata[resource]

@@ -17,6 +17,20 @@ def item(uid, resource):
 
 
 class MarkerTests(unittest.TestCase):
+    @patch("generation_markers.rock_contacts", return_value=np.array([32.], np.float32))
+    @patch("generation_markers._models", return_value={0x946f4ee6c568bc37: (3, 8)})
+    def test_terrain_contact_then_scene_contact(self, models, rocks):
+        units = [item(5, "0x5bfc213facf94697")]
+        settings = dict(game="static", filediver="tool")
+        height = np.full((4096, 4096), 34000, dtype="<u2")
+        placed, = marker_units(settings, units, height=height)
+        self.assertEqual(placed["pose"][12:], [4., -6., 32., 1.])
+        self.assertEqual(units[0]["pose"][14], 15.)
+        rocks.assert_called_once()
+        self.assertIs(rocks.call_args.args[1], units)
+        np.testing.assert_array_equal(rocks.call_args.args[2], [[4., -6.]])
+        self.assertAlmostEqual(rocks.call_args.args[3][0], 18.806, places=3)
+
     @patch("generation_markers._models", return_value={
         0xa57ae2a703c02899: (7, 21), 0x946f4ee6c568bc37: (3, 8)})
     def test_spawn_and_ground_attachment(self, models):
