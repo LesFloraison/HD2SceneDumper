@@ -34,6 +34,22 @@ class MarkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             marker_units({}, [], height=np.zeros((4096, 4096), np.float32))
 
+    @patch("generation_markers._models", return_value={
+        0x9d4935fa69b6b41a: (2, 1), 0x79ccffd281e3f3a9: (4, 8)})
+    def test_super_samples_swap_last_and_keep_original_supply_pose(self, models):
+        sites = [dict(item(i, "0xc77dd1523a5597a0"), level=4) for i in range(1, 9)]
+        crate = item(12, "0x60dab156a0696448")
+        rows = marker_units({}, sites+[crate], fields={"difficulty": 8})
+        self.assertEqual([r["marker_id"] for r in rows], [12, 1, 8, 7, 6, 5])
+        self.assertEqual([r["id"] for r in rows], list(range(13, 19)))
+        self.assertEqual(rows[0]["hash"], "0x79ccffd281e3f3a9")
+        self.assertEqual(rows[0]["pose"], crate["pose"])
+        self.assertTrue(all(r["hash"] == "0x9d4935fa69b6b41a" for r in rows[1:]))
+        self.assertEqual(marker_units({}, sites), [])
+        self.assertEqual(marker_units({}, sites, fields={"difficulty": 7}), [])
+        sites[1]["level"] = 3
+        self.assertEqual(marker_units({}, sites, fields={"difficulty": 8}), [])
+
 
 if __name__ == "__main__":
     unittest.main()
