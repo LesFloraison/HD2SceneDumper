@@ -183,7 +183,7 @@ def explorations(config, fields, seed, locations, grid, routes, owners, areas, *
                     choices.append((t, angle, t.weight * t.zones.get(zone, F(1))))
             if choices:
                 choice, angle = _select(rng, choices)
-                loc = replace(choice.location, x=float(x), y=float(y), angle=angle)
+                loc = replace(choice.location, x=float(x), y=float(y), angle=angle, exploration_tag=tag)
                 result.append(loc)
                 placed.append((choice.shape, loc))
                 used[choice.limit_id] += 1

@@ -24,6 +24,7 @@ class Location:
     objective: int = 0
     layer: int = 0
     z: float = 0.
+    exploration_tag: int = 0
 
 
 class Random:
