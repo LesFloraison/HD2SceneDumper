@@ -5,6 +5,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from generation_contact import _reciprocal
+from generation_transforms import compose
 from stingray_hash import id_string64
 from terrain_materials import _pattern, _resource, _run
 from unit_bindings import _u32, prepare_bindings
@@ -47,7 +49,7 @@ def _convex_shapes(tag, transform):
             raise ValueError("Invalid Havok item bounds")
         return offset, count
 
-    def visit(i, parent, ancestors):
+    def visit(i, path, ancestors):
         if i in ancestors or len(ancestors) > 8:
             raise ValueError("Invalid collision shape hierarchy")
         origin, count = item(i, 0x48)
@@ -55,7 +57,7 @@ def _convex_shapes(tag, transform):
             raise ValueError("Expected a single collision shape")
         kind = data[origin+0x1a]
         if kind == 19:  # hknpLodShape, child item indices start at +0x40.
-            yield from visit(_u32(data, origin+0x48), parent, ancestors | {i})
+            yield from visit(_u32(data, origin+0x48), path, ancestors | {i})
         elif kind == 11:  # hknpCompoundShape
             first, n = item(_u32(data, origin+0x40), 0x70)
             for j in range(n):
@@ -65,8 +67,10 @@ def _convex_shapes(tag, transform):
                     local = np.frombuffer(data, "<f4", 16, p).reshape(4, 4).astype(float)
                     # Havok packs flags and indices into the unused W components.
                     local[:, 3] = (0, 0, 0, 1)
-                    local[:3, :3] *= np.frombuffer(data, "<f4", 3, p+0x40)[:, None]
-                    yield from visit(child, local @ parent, ancestors | {i})
+                    scale = np.frombuffer(data, "<f4", 3, p+0x40)
+                    if not np.isfinite(scale).all() or np.any(scale == 0):
+                        raise ValueError("Invalid collision shape scale")
+                    yield from visit(child, path+((local, scale),), ancestors | {i})
         elif kind == 0:  # hknpConvexShape
             radius, = struct.unpack_from("<f", data, origin+0x20)
             first, n = item(_u32(data, origin+0x44), 16)
@@ -75,11 +79,11 @@ def _convex_shapes(tag, transform):
                     or not np.allclose(np.linalg.norm(planes[:, :3], axis=1), 1, atol=1.e-4)):
                 raise ValueError("Invalid convex hull planes")
             planes[:, 3] -= radius
-            yield parent, planes
+            yield path, planes
         else:
             raise ValueError(f"Unsupported stone collision shape type {kind}")
 
-    yield from visit(1, transform, set())
+    yield from visit(1, (transform,), set())
 
 
 def _rock_shapes(data):
@@ -147,8 +151,18 @@ def _load(settings, keys):
         if model is None or np.count_nonzero(model.names == _COLLISION) != 1:
             raise ValueError(f"Missing or ambiguous collision joint for {key}")
         node, = np.flatnonzero(model.names == _COLLISION)
-        shapes[key] = [(local @ model.bind[node], planes) for local, planes in hulls]
+        shapes[key] = [((path[0] @ model.bind[node], *path[1:]), planes)
+                       for path, planes in hulls]
     return shapes
+
+
+def _world(path, pose):
+    world = path[0] @ pose
+    for local, scale in path[1:]:
+        child = local.copy()
+        child[:3, :3] *= scale[:, None]
+        world = child @ world
+    return world
 
 
 def _tops(planes, pose, xy):
@@ -163,11 +177,61 @@ def _tops(planes, pose, xy):
     return np.where(inside & np.isfinite(upper), upper, -np.inf)
 
 
+def _dot(rows, v):
+    return (rows[..., 0]*v[0]+rows[..., 1]*v[1])+rows[..., 2]*v[2]
+
+
+def _cast(planes, path, pose, xyz, limit):
+    """One downward cast in shape space. Return fraction and world Z on entry."""
+    # A shortened ray still uses the original start and direction for the hit.
+    top = np.asarray(xyz, np.float32).copy()
+    bottom = top[2]-np.float32(500)
+    top[2] += np.float32(500)
+    world = compose(path[0], pose)
+    inverse = world[:3, :3]
+    if not np.allclose(inverse @ inverse.T, np.eye(3), atol=1.e-5):
+        inverse = np.linalg.inv(inverse).T
+    origin = _dot(inverse, top-world[3, :3])
+    delta = inverse[:, 2]*(bottom-top[2])
+    # +D81F8F..+D8217A applies the reciprocal estimate even for unit scale.
+    for local, scale in path[1:]:
+        local = local.astype(np.float32)
+        reciprocal = np.sign(scale)*_reciprocal(np.abs(scale))
+        origin = _dot(local[:3, :3], origin-local[3, :3])*reciprocal
+        delta = _dot(local[:3, :3], delta)*reciprocal
+        local[:3, :3] *= scale[:, None]
+        world = compose(local, world)
+
+    p = planes.astype(np.float32)
+
+    def distance(v):
+        # +D2CCE4..+D2CD65 groups X/Y and Z/adjusted plane constant.
+        return (p[:, 0]*v[0]+p[:, 1]*v[1]) + (p[:, 2]*v[2]+p[:, 3])
+
+    start, end = distance(origin), distance(origin+delta*limit)
+    if np.any((start >= 0) & (end >= 0)):
+        return None
+    entering, exiting = start >= 0, end >= 0
+    if not entering.any():
+        return None
+    # +D2CD73..+D2CFB3. Take the last entry and first exit across all faces.
+    enter = np.max(start[entering]*_reciprocal(start[entering]-end[entering]))
+    if exiting.any():
+        leave = np.min(-start[exiting]*_reciprocal(end[exiting]-start[exiting]))
+        if enter > leave:
+            return None
+    fraction = enter*limit
+    # +D2D341..+D2D3A9 constructs the hit locally before returning to world.
+    z = _dot(world[:3, 2], origin+delta*fraction)+world[3, 2]
+    return fraction, z
+
+
 def rock_heights(settings, units, xy):
-    """Highest static stone intersection in world metres, or -inf on a miss."""
-    xy = np.asarray(xy, float)
-    if xy.ndim != 2 or xy.shape[1] != 2 or not np.isfinite(xy).all():
-        raise ValueError("Expected finite XY pairs")
+    """Return stone Z or -inf. XY casts an infinite line, XYZ the game's segment."""
+    points = np.asarray(xy, float)
+    if points.ndim != 2 or points.shape[1] not in (2, 3) or not np.isfinite(points).all():
+        raise ValueError("Expected finite XY or XYZ points")
+    xy = points[:, :2]
     result = np.full(len(xy), -np.inf, np.float32)
     candidates = []
     for unit in units:
@@ -181,9 +245,19 @@ def rock_heights(settings, units, xy):
             candidates.append((unit["hash"], pose, nearby))
     shapes = _load(settings, (key for key, _, _ in candidates))
     for key, pose, nearby in candidates:
-        for local, planes in shapes.get(key, ()):
-            tops = _tops(planes, local @ pose, xy[nearby])
-            result[nearby] = np.maximum(result[nearby], tops)
+        limits = {}
+        for path, planes in shapes.get(key, ()):
+            tops = _tops(planes, _world(path, pose), xy[nearby])
+            if points.shape[1] == 2:
+                result[nearby] = np.maximum(result[nearby], tops)
+                continue
+            # Reuse the current fraction across children of the same actor.
+            # The world broad-phase visit order between actors is unknown.
+            for j in nearby[np.isfinite(tops)]:
+                hit = _cast(planes, path, pose, points[j], limits.get(j, np.float32(1)))
+                if hit is not None:
+                    limits[j], z = hit
+                    result[j] = max(result[j], z)
     return result
 
 

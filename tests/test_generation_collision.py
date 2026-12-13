@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from generation_collision import (_convex_shapes, _rock_shapes, _tops, rock_contacts,
+from generation_collision import (_cast, _convex_shapes, _rock_shapes, _tops, _world, rock_contacts,
                                   rock_heights)
 from stingray_hash import id_string64
 
@@ -56,15 +56,34 @@ class CollisionTests(unittest.TestCase):
         a, b = _rock_shapes(physics(hull_tag()))
         xy = np.array([[0., 0.], [1.1, 1.1], [1.13, 0.], [6., 0.]])
         # The radius is added to local planes before scaling by two in Z.
-        np.testing.assert_array_equal(_tops(a[1], a[0], xy), [3.25, 3.25, -np.inf, -np.inf])
-        np.testing.assert_array_equal(_tops(b[1], b[0], xy), [-np.inf, -np.inf, -np.inf, 3.25])
+        left, right = (_tops(planes, _world(path, np.eye(4)), xy) for path, planes in (a, b))
+        np.testing.assert_array_equal(left, [3.25, 3.25, -np.inf, -np.inf])
+        np.testing.assert_array_equal(right, [-np.inf, -np.inf, -np.inf, 3.25])
 
     def test_tilted_body_and_disjoint_intervals(self):
-        pose, planes = next(_rock_shapes(physics(hull_tag(radius=0))))
+        path, planes = next(_rock_shapes(physics(hull_tag(radius=0))))
         c = np.sqrt(.5)
         rotate = np.array([[c, 0, c, 0], [0, 1, 0, 0], [-c, 0, c, 0], [0, 0, 0, 1]])
         xy = np.array([[-c, 0.], [2., 0.]])
-        np.testing.assert_allclose(_tops(planes, pose @ rotate, xy), [3*c, -np.inf])
+        np.testing.assert_allclose(_tops(planes, _world(path, rotate), xy), [3*c, -np.inf])
+        _, z = _cast(planes, path, rotate, [-c, 0., 5.], np.float32(1))
+        self.assertAlmostEqual(z, 3*c, delta=.0001)
+
+    def test_finite_segment_and_fraction_reuse_in_compound(self):
+        first, last = _rock_shapes(physics(hull_tag()))
+        # Both instances overlap the same vertical line. Visiting the lower
+        # hull first changes rounding in the second hull's distance ratio.
+        (_, (local, _)), _ = last
+        local[3, :3] = [0, 0, 4]
+        units = [dict(hash="stone", meshes=1, pose=np.eye(4).ravel())]
+        xyz = [[0, 0, 10], [0, 0, 600], [0, 0, -600]]
+        with patch("generation_collision._load", return_value={"stone": [first, last]}):
+            z = rock_heights({}, units, xyz)
+            np.testing.assert_array_equal(z, [6.25-2.**-15, -np.inf, -np.inf])
+            z = rock_contacts({}, units, xyz, [0., 7., 8.])
+            np.testing.assert_array_equal(z, [6.25-2.**-15, 7., 8.])
+        with patch("generation_collision._load", return_value={"stone": [last]}):
+            self.assertEqual(rock_heights({}, units, xyz)[0], 6.25+2.**-15)
 
     def test_terrain_competition_and_independent_underground_hits(self):
         pose = np.eye(4)
