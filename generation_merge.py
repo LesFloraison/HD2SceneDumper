@@ -28,7 +28,8 @@ def merge_subregions(config, fields, seed, routes, areas, edge_types, edge_flags
             break
         chances[rule.u32(0)] = rule.f32(0x14)
     ids = areas["ids"]
-    if len(ids) != len(routes.cells) or len(edge_types) != len(routes.edges) or len(edge_flags) != len(routes.edges):
+    if (len(ids) != len(routes.cells) or len(edge_types) != len(routes.edges)
+            or len(edge_flags) != len(routes.edges)):
         raise ValueError("Inconsistent route graph dimensions")
     rng = Random(seed, "merge_subregions")
     flags = list(edge_flags)

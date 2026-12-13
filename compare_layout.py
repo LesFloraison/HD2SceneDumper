@@ -94,6 +94,11 @@ def verify(layout, folder, stamp_folder=None):
             row = sample(stamps, 51, 88, "stamps")
             result["location_stamps"] = _compare(
                 pred["location_stamps"], row["stamps"] if row else [], _predicted_stamp, _stamp)
+            if pred.get("terrain_stamps"):
+                row = sample(stamps, 92, 104, "stamps")
+                result["all_stamps"] = _compare(
+                    pred["location_stamps"] + pred["terrain_stamps"], row["stamps"] if row else [],
+                    _predicted_stamp, _stamp)
             row = sample(oriented, 51, 88, "connection_counts")
             result["connections"] = _compare(
                 [0] * len(pred["locations"]), row["connection_counts"] if row else [], int)
@@ -117,13 +122,15 @@ def verify(layout, folder, stamp_folder=None):
             result["segments"] = _compare(expected, row["segments"] if row else [],
                                           lambda t: struct.pack("<BB" + "f"*(len(t)-2), *t))
             later_slots = {"reattach": 39, 8: 42, 134: 47, 19: 57, 9: 71, 135: 88}
+            if pred.get("terrain_stamps"):
+                later_slots[43] = 91
             if pred["height_sites"]:
                 row = sample(heights, 67, 76, "cells")
                 result["height_sites"] = _compare(
                     [xy for group in pred["height_sites"] for xy in group], row["cells"] if row else [],
                     lambda t: struct.pack("<2f", *t[:2]))
                 later_slots[3] = 66
-            row = sample(oriented, 89, 176, "states")
+            row = sample(oriented, max(later_slots.values())+1, 176, "states")
             result["state_mismatches"].extend(op for op, pos in later_slots.items()
                                               if not row or row["states"][pos] != pred["states"][str(op)])
         result["verified"] = not result["state_mismatches"] and all(

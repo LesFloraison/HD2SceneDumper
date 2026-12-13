@@ -4,7 +4,7 @@ import unittest
 
 from generation_config import GenerationConfig
 from generation_locations import retry_scale
-from generation_outposts import _counts, outposts
+from generation_outposts import _counts, outposts, secondary_outposts
 from generation_passes import retry_seed
 from generation_seed import decode_seed, load_seed
 
@@ -18,6 +18,8 @@ class OutpostTests(unittest.TestCase):
     def test_counts(self):
         fields = decode_seed(load_seed(DURGEN))
         self.assertEqual(_counts(fields), [1, 1, 2, 0])
+        self.assertEqual(_counts(fields, secondary=True), [3, 2, 1, 0])
+        self.assertEqual(_counts(fields | {"difficulty": 9}, secondary=True), [2, 2, 2, 0])
         self.assertEqual(_counts(fields | {"difficulty": 10}), [0, 1, 2, 1])
         self.assertEqual(_counts(fields | {"difficulty": 1}), [0, 0, 0, 0])
         self.assertEqual(_counts(fields | {"difficulty": 1, "objective_ids": [0xE4D3D6FA]}),
@@ -53,3 +55,7 @@ class OutpostTests(unittest.TestCase):
             seed = retry_seed(seed)
         self.assertEqual([p.stamp_id for p in posts],
                          [0xF1348C9C384DA96B, 0xD891DAE0A78F89A9, 0x49EC23007868515, 0x31BCA70805DFAA8A])
+        queue = secondary_outposts(cfg, fields, fields["mission_seed"])
+        self.assertEqual([(p.category, p.variant) for p in queue],
+                         [(6, 1), (5, 3), (5, 0), (4, 6), (4, 9), (4, 0)])
+        self.assertTrue(all(p.angle == 0. for p in queue))

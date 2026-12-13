@@ -12,6 +12,7 @@ from generation_config import GenerationConfig
 from generation_convoy import convoy
 from generation_exploration import explorations
 from generation_grid import predict_grid
+from generation_grid_heights import corner_fields
 from generation_locations import Catalogue
 from generation_math import stamp_pose
 from generation_merge import merge_subregions, route_stamps
@@ -23,6 +24,7 @@ from generation_seed import decode_seed, load_seed
 from generation_spread import freeze_and_link, spread, spread_secondary
 from generation_stamps import unconnected_stamps
 from generation_voronoi import build_diagram
+from generation_voronoi_heights import site_heights
 from generation_voronoi_priority import priority_routes
 from generation_voronoi_regions import (attach_locations, basic_heights, link_locations, paint_corners,
                                         select_regions, special_regions)
@@ -34,7 +36,7 @@ def _location(loc, world):
             "pose": stamp_pose(loc.x, loc.y, loc.angle, world) if loc.stamp_id else None}
 
 
-def attempts(config, fields, count=128, *, all_sites=False):
+def attempts(config, fields, count=128, *, all_sites=False, include_levels=False):
     """Emit predictions, without a capture, trace, or an observed successful seed."""
     if not 1 <= count <= 128:
         raise ValueError("Expected an attempt limit between 1 and 128")
@@ -96,18 +98,28 @@ def attempts(config, fields, count=128, *, all_sites=False):
         # No height-dependent routing cost in this mode. Only materialize
         # rejected attempts' terrain geometry when requested for validation.
         paths = route_segments(routes, merge["active"])
-        samples = []
+        samples, metres, terrain = [], [], []
         if all_sites or not decision["retry"]:
             stats = {}
             samples = list(height_sites(seed, routes, paths, height_spacing(config, areas2), stats=stats))
             states[3] = stats["end_state"]
+            metres = site_heights(seed, config, fields, routes, areas2, merge, paths,
+                                  priority["widths"], samples)
+        location_stamps = [s.record(world) for s in stamps]
+        if include_levels and not decision["retry"]:
+            from generation_subregion_stamps import subregion_stamps
+            corners, _ = corner_fields(config, fields, dict(final_height_groups=areas2["groups"],
+                                        route_owners=owners, locations=[_location(t, world) for t in locations],
+                                        location_stamps=location_stamps), grid=grid, routes=routes)
+            terrain, states[43] = subregion_stamps(config, fields, seed, routes, areas2, merge, paths,
+                                                   locations, flags, widths, grid=grid, corner_heights=corners)
         yield dict(index=index, seed=seed, parameters=params, states=states,
                    initial=[_location(t, world) for t in initial],
                    clusters=[asdict(g) for g in groups],
                    spread=[_location(t, world) for t in placed],
                    exploration=[_location(t, world) for t in exploration],
                    locations=[_location(t, world) for t in locations],
-                   location_stamps=[s.record(world) for s in stamps],
+                   location_stamps=location_stamps,
                    route_bounds=boxes, route_owners=owners, grid_noise=heights["noise"],
                    special_indices=special["indices"], height_groups=areas["groups"],
                    subregion_ids=areas["ids"], cell_types=areas["cells"],
@@ -116,12 +128,27 @@ def attempts(config, fields, count=128, *, all_sites=False):
                    priority_flags=priority["flags"], road_types=priority["types"],
                    merged=merge["merged"], merged_flags=merge["flags"], merge_order=merge["order"],
                    road_segments=paths, height_sites=samples, convoy=decision,
+                   height_values=metres, terrain_stamps=[s.record(world) for s in terrain],
                    road_flags=flags, road_widths=widths,
                    secondary_templates=[f"{v.stamp_id:016x}" for v in queue])
         if not decision["retry"]:
             return
         seed = retry_seed(seed)
     raise RuntimeError(f"No valid convoy layout in {count} attempts")
+
+
+def level_origins(config, fields, result):
+    """Op 49 and op 50. Use the selected variant's vista at the world origin."""
+    if result["convoy"]["retry"] or not result["terrain_stamps"]:
+        raise ValueError("Need an accepted layout with terrain stamps")
+    stamps = result["location_stamps"] + result["terrain_stamps"]
+    levels = [dict(world_index=i, hash="0x"+s["stamp_id"], pose=s["pose"])
+              for i, s in enumerate(stamps)]
+    variant, _, _ = config.selection(fields)
+    vista = variant.u64(0x18)
+    if vista:
+        levels.append(dict(world_index=len(levels), hash=f"0x{vista:016x}", pose=np.eye(4).ravel().tolist()))
+    return dict(level_count=len(levels), levels=levels, source="standalone_layout")
 
 
 def _json(value):
@@ -136,15 +163,24 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
     parser.add_argument("--max-attempts", type=int, default=128)
     parser.add_argument("--all-sites", action="store_true", help="Include height sites on rejected layouts")
+    parser.add_argument("--levels", type=Path, help="Also place terrain stamps and save level origins")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     fields = decode_seed(load_seed(args.seed))
     config = GenerationConfig(args.config / "data")
-    rows = list(attempts(config, fields, args.max_attempts, all_sites=args.all_sites))
+    if args.levels and args.output.resolve() == args.levels.resolve():
+        parser.error("Choose separate paths for --levels and --output")
+    rows = list(attempts(config, fields, args.max_attempts, all_sites=args.all_sites,
+                         include_levels=bool(args.levels)))
     result = dict(build=25480438, fields=fields, attempts=rows, stage="convoy_layout",
                   effective_seed=rows[-1]["seed"])
     args.output.parent.mkdir(exist_ok=True, parents=True)
     args.output.write_text(json.dumps(result, default=_json, allow_nan=False) + "\n", encoding="utf-8")
+    if args.levels:
+        output = level_origins(config, fields, rows[-1])
+        args.levels.parent.mkdir(exist_ok=True, parents=True)
+        args.levels.write_text(json.dumps(output, allow_nan=False) + "\n", encoding="utf-8")
+        print(f"Wrote {output['level_count']} level origins to {args.levels}")
     print(f"Selected 0x{rows[-1]['seed']:08x} after {len(rows)} attempts. Wrote {args.output}")
 
 
