@@ -9,8 +9,11 @@ import struct
 
 import numpy as np
 
-from decal_bindings import _hash, _id, _levels, _local, _pose, _u32
+from decal_bindings import _entries, _hash, _id, _levels, _local, _pose, _prefab, _roots, _u32
 from generation_height import _extract
+from generation_scatter import RECORD
+from generation_scatter_static import _direct, _table
+from mission_objectives import _advance, _fraction, _f32
 from stingray_hash import id_string64
 
 
@@ -49,13 +52,14 @@ class Layer:
         return _EXPLORATION not in self.tags or bool(exploration and exploration in self.tags)
 
 
-def layers(key, data):
-    """Read the parallel name, range, flags and 32-tag arrays of a .level."""
+def layers(key, data, section=0x84):
+    """Read unit (84), referenced (94) or embedded (98) layer ranges."""
     if len(data) < 256 or _u32(data, 0) != 0x014a1a7f or _id(data, 0xf0) != key:
         raise ValueError(f"Wrong level header or ID for {key}")
-    count, ranges, info = (_u32(data, a) for a in (4, 0x84, 0xb8))
-    if not 256+96*count <= ranges < info < len(data):
-        raise ValueError("Invalid level unit table")
+    count, ranges, info = (_u32(data, a) for a in ({0x84: 4, 0x94: 0x6c, 0x98: 0x74}[section],
+                                                   section, 0xb8))
+    if not 256+96*_u32(data, 4) <= ranges < info < len(data):
+        raise ValueError("Invalid level layer table")
     n = _u32(data, info)
     if info+4+144*n != _u32(data, 0xcc) or info+4+144*n > len(data):
         raise ValueError("Invalid layer metadata")
@@ -73,7 +77,7 @@ def layers(key, data):
         if name not in names:
             raise ValueError("Unknown level layer")
         offset = table+4*names[name]
-        if (_u32(data, offset+4*n), _u32(data, offset+8*n)) != (last-first, first):
+        if section == 0x84 and (_u32(data, offset+4*n), _u32(data, offset+8*n)) != (last-first, first):
             raise ValueError("Conflicting layer unit range")
         tags = struct.unpack_from("<32I", data, table+16*n+128*names[name])
         yield Layer(name, first, last, _u32(data, offset+12*n), tuple(t for t in tags if t))
@@ -94,7 +98,7 @@ def _models(keys, cfg):
     return result
 
 
-def _rows(stamps, cfg, level_dir, fields, locations):
+def _level_data(stamps, cfg, level_dir):
     keys = {_hash(s["hash"]) for s in stamps}
     payloads = {}
     if level_dir is not None:
@@ -105,6 +109,11 @@ def _rows(stamps, cfg, level_dir, fields, locations):
     payloads.update(_levels(keys-payloads.keys(), cfg))
     if payloads.keys() != keys:
         raise ValueError("Missing static level resources")
+    return payloads
+
+
+def _rows(stamps, cfg, level_dir, fields, locations):
+    payloads = _level_data(stamps, cfg, level_dir)
     groups = {key: list(layers(key, data)) for key, data in payloads.items()}
     tags = [loc.get("exploration_tag", 0) for loc in locations if int(loc["stamp_id"], 16)]
     for i, stamp in enumerate(stamps):
@@ -179,3 +188,256 @@ def level_units(stamps, cfg, level_dir=None, height=None, *, fields=None, locati
         yield dict(id=first_id+k, hash=f"0x{resource:016x}", unit_id=f"0x{source:016x}",
                    meshes=meshes, terrains=0, nodes=nodes, level=i+1,
                    pose=poses[k].astype(np.float32).ravel().tolist(), source_index=j)
+
+
+class _Choices:
+    """Engine prefab stream. The accepted attempt seed is used directly."""
+
+    def __init__(self, seed):
+        if type(seed) is not int or not 0 <= seed < 1 << 32:
+            raise ValueError("Expected a uint32 level seed")
+        self.state = seed
+        self.draws = 0
+
+    def select(self, data):
+        """Emit (kind, source index) for one prefab, in expansion order.
+
+        Each 60-byte group has six [first, count] pairs in the order units,
+        meshes, references, trees, subgroups and choices. The last 12 bytes
+        select a run of weighted entries and supply its total weight.
+        """
+        weights = _table(data, 0x24, 12)
+        groups = _table(data, 0x28, 60)
+
+        def visit(index, random, trail=()):
+            if index in trail or index >= len(groups):
+                raise ValueError("Invalid prefab group graph")
+            trail += (index,)
+            row = struct.unpack_from("<14If", data, groups[index])
+            if random:
+                # An empty random group still consumes one draw.
+                self.draws += 1
+                self.state = _advance(self.state)
+                start, count, total = row[12:]
+                if start+count > len(weights) or total < 0 or not np.isfinite(total):
+                    raise ValueError("Invalid prefab weight range")
+                if not count:
+                    return
+                threshold = _f32(_fraction(self.state)*total)
+                acc = 0.
+                for off in weights[start:start+count]:
+                    weight, target, kind = struct.unpack_from("<fII", data, off)
+                    if not np.isfinite(weight) or weight < 0 or kind > 5:
+                        raise ValueError("Invalid prefab choice")
+                    acc = _f32(acc+weight)
+                    if acc >= threshold:
+                        if kind in (4, 5):
+                            yield from visit(target, kind == 5, trail)
+                        else:
+                            yield kind, target
+                        return
+                raise ValueError("Incomplete prefab weight table")
+            for j, kind in ((0, 0), (2, 1), (6, 2), (4, 3), (8, 4), (10, 5)):
+                start, count = row[j:j+2]
+                if count > len(data):
+                    raise ValueError("Invalid prefab group length")
+                for target in range(start, start+count):
+                    if kind in (4, 5):
+                        yield from visit(target, kind == 5, trail)
+                    else:
+                        yield kind, target
+
+        yield from visit(0, bool(_u32(data, 4)))
+
+
+def _vista(data, stream):
+    """The vista's embedded prefabs consume the very first draws."""
+    if _u32(data, 0x6c):
+        raise ValueError("External vista references are unsupported")
+    for root, (_, parent, obj) in enumerate(_roots(_id(data, 0xf0), data)):
+        prefab = memoryview(data)[obj.base:]
+        units = _entries(prefab, 0x10, 112)
+        for kind, index in stream.select(prefab):
+            if kind == 1:
+                continue
+            if kind or index >= len(units):
+                raise ValueError("Unexpected vista prefab record")
+            pos = units[index]
+            local = _local(struct.unpack_from("<10f", prefab, pos+32))
+            yield dict(hash=_id(prefab, pos+8), root_index=root, source_index=index,
+                       pose=(local @ parent).astype(np.float32).ravel().tolist())
+
+
+def vista_units(data: bytes, seed: int):
+    """Resolve the authored vista .level using the successful retry seed."""
+    yield from _vista(data, _Choices(seed))
+
+
+def _active_roots(stamps, levels, fields, locations):
+    tags = [loc.get("exploration_tag", 0) for loc in locations if int(loc["stamp_id"], 16)]
+    cache = {}
+    for i, stamp in enumerate(stamps):
+        key = _hash(stamp["hash"])
+        tag = tags[i] if i < len(tags) else 0
+        if (key, tag) not in cache:
+            data = levels[key]
+            refs = _roots(key, data)
+            n = _u32(data, 0x6c)
+            active = []
+            for section, group in ((0x98, refs[n:]), (0x94, refs[:n])):
+                for layer in layers(key, data, section):
+                    if layer.active(fields, tag):
+                        active.extend(group[layer.first:layer.last])
+            cache[key, tag] = active
+        yield cache[key, tag]
+
+
+def _external(roots, cfg):
+    wanted = set()
+    for group in roots:
+        for _, _, obj in group:
+            if isinstance(obj, str):
+                wanted.add(obj)
+            else:
+                wanted.update(child for _, _, child in obj.links)
+    result = {}
+    while wanted:
+        payloads = _levels(wanted, cfg, "prefab")
+        if payloads.keys() != wanted:
+            raise ValueError("Missing prefab payloads")
+        objs = {key: _prefab(data, key) for key, data in payloads.items()}
+        result.update({key: (payloads[key], obj) for key, obj in objs.items()})
+        wanted = {child for obj in objs.values() for _, _, child in obj.links} - result.keys()
+    return result
+
+
+@dataclass
+class _Instance:
+    resource: int
+    pose: np.ndarray
+    align: int
+    normal: tuple
+    pivot: tuple | None
+    scale: float = 1.
+    source: int = 0
+    index: int = 0
+
+
+def _tree(resource, data, offset, parent, pivot=None, direct=False):
+    x, y, z, scale, *rot = struct.unpack_from("<8f", data, offset)
+    local = _local((x, y, z, *rot, 1., 1., 1.))
+    if direct:
+        align, *normal = struct.unpack_from("<I3f", data, offset+32)
+    else:
+        *normal, align = struct.unpack_from("<3fI", data, offset+32)
+    return _Instance(resource, local @ parent, align, tuple(normal), pivot, scale)
+
+
+def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
+    sources = _entries(data, 0x10, 112)
+    vegetation = _table(data, 0x1c, 56)
+    for kind, index in stream.select(data):
+        if kind == 0:
+            if index >= len(sources):
+                raise ValueError("Invalid prefab unit reference")
+            pos = sources[index]
+            record, resource = struct.unpack_from("<QQ", data, pos)
+            values = list(struct.unpack_from("<10f", data, pos+32))
+            if not any(values[3:7]):
+                # Some external authoring tools leave identity quaternions zeroed.
+                values[6] = 1.
+            normal = struct.unpack_from("<3f", data, pos+72)
+            align = _u32(data, pos+92)
+            units.append(_Instance(resource, _local(values) @ parent, align, normal, pivot,
+                                   source=record ^ int(obj.key, 16), index=index))
+        elif kind == 2:
+            if index >= len(vegetation):
+                raise ValueError("Invalid prefab tree reference")
+            pos = vegetation[index]
+            resource, = struct.unpack_from("<Q", data, pos)
+            trees.append(_tree(resource, data, pos+8, parent, pivot))
+        elif kind == 3:
+            if index >= len(obj.links):
+                raise ValueError("Invalid prefab link")
+            _, pose, key = obj.links[index]
+            if key in trail:
+                raise ValueError("Cyclic prefab reference")
+            # Only a level root can rotate its whole subtree about a pivot.
+            _expand(stream, *external[key], external, pose @ parent, pivot, units, trees, trail+(key,))
+        # Kind 1 is a mesh batch, neither a unit nor a tree.
+
+
+def _attach(items, height):
+    if not items:
+        return np.empty((0, 4, 4), np.float32)
+    poses = np.stack([item.pose for item in items])
+    if height is not None:
+        if any(item.align not in (0, 1) for item in items):
+            raise ValueError("Invalid prefab alignment")
+        pivot = np.array([item.pivot is not None for item in items])
+        if pivot.any():
+            parents = [item.pivot for item in items if item.pivot is not None]
+            basis = np.stack([matrix for matrix, _ in parents])
+            local = poses[pivot] @ np.linalg.inv(basis)
+            _place(basis, np.ones(len(parents), bool), np.array([n for _, n in parents]), height)
+            poses[pivot] = local @ basis
+        if not pivot.all():
+            direct = poses[~pivot]
+            align = np.array([item.align for item in items if item.pivot is None], bool)
+            normal = np.array([item.normal for item in items if item.pivot is None])
+            _place(direct, align, normal, height)
+            poses[~pivot] = direct
+    return poses.astype(np.float32)
+
+
+def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, locations, first_id=1):
+    """Generate prefab units (including vista), static SpeedTrees and total draws.
+
+    Use the accepted retry seed, all generated stamps ending with the vista,
+    and optionally the op94 raster. Unit IDs are source identifiers. The
+    returned units precede op109 culling and exclude mesh-only prefab rows.
+    """
+    if not stamps:
+        raise ValueError("Expected a stamp list ending with the vista")
+    levels = _level_data(stamps, cfg, level_dir)
+    stream = _Choices(seed)
+    vista = list(_vista(levels[_hash(stamps[-1]["hash"])], stream))
+    roots = list(_active_roots(stamps[:-1], levels, fields, locations))
+    external = _external(roots, cfg)
+    units, trees = [], []
+    for stamp, group in zip(stamps, roots):
+        world = _pose(stamp["pose"])
+        data = levels[_hash(stamp["hash"])]
+        for tree in _direct(data):
+            trees.append(_tree(tree.resource, data, tree.source_offset, world, direct=True))
+        for pos, local, obj in group:
+            if isinstance(obj, str):
+                prefab, obj = external[obj]
+                info = pos+56
+            else:
+                prefab = memoryview(data)[obj.base:]
+                info = pos+48
+            *normal, align = struct.unpack_from("<3fI", data, info)
+            if align not in (0, 1):
+                raise ValueError("Invalid level prefab alignment")
+            parent = local @ world
+            pivot = (parent, normal) if align else None
+            _expand(stream, prefab, obj, external, parent, pivot, units, trees)
+    scatter = np.zeros(len(trees), RECORD)
+    matrices = _attach(trees, height)
+    scatter["id"] = [tree.resource for tree in trees]
+    scatter["v"][:, :3] = matrices[:, 3, :3]
+    scatter["v"][:, 3] = [tree.scale for tree in trees]
+    scatter["v"][:, 4:7] = matrices[:, 2, :3]
+    scatter["v"][:, 8:11] = matrices[:, 0, :3]
+    matrices = _attach(units, height)
+    rows = [dict(hash=f"0x{unit.resource:016x}", pose=pose.ravel().tolist(),
+                 unit_id=f"0x{unit.source:016x}", source_index=unit.index)
+            for unit, pose in zip(units, matrices)]
+    rows.extend(vista)
+    metadata = _models({int(row["hash"], 16) for row in rows}, cfg)
+    for i, row in enumerate(rows):
+        nodes, meshes = metadata[int(row["hash"], 16)]
+        row.update(id=first_id+i, level=0, nodes=nodes, meshes=meshes, terrains=0)
+        row.setdefault("unit_id", "0x0000000000000000")
+    return rows, scatter, stream.draws

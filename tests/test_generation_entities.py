@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from generation_entities import Layer, layers, level_units, _place
+from generation_entities import Layer, layers, level_units, vista_units, _Choices, _Instance, _attach, _place
 from stingray_hash import id_string64
 
 
@@ -21,6 +21,20 @@ def sample():
                      5., 7., 2., 0., 0., 0., 1., 1., -2., 1.)
     struct.pack_into("<4I", raw, 0x160, 1, 7, 0, 1)
     struct.pack_into("<6I", raw, 0x170, 1, 7, 1, 0, 0, id_string64("cyborg") >> 32)
+    return raw
+
+
+def choices(groups, entries, random=True):
+    raw = bytearray(72+12*len(entries)+60*len(groups))
+    struct.pack_into("<IIQ", raw, 0, 0x401b, int(random), 0x55)
+    pos = 64+12*len(entries)
+    struct.pack_into("<II", raw, 0x24, 56, pos)
+    struct.pack_into("<II", raw, 56, len(entries), 8)
+    struct.pack_into("<II", raw, pos, len(groups), 8)
+    for i, row in enumerate(entries):
+        struct.pack_into("<fII", raw, 64+12*i, *row)
+    for i, row in enumerate(groups):
+        struct.pack_into("<14If", raw, pos+8+60*i, *row)
     return raw
 
 
@@ -68,3 +82,52 @@ class TestEntities(unittest.TestCase):
         np.testing.assert_allclose(poses[1, :3, :3], np.eye(3))
         with self.assertRaises(ValueError):
             _place(poses, None, None, image[:1024])
+
+    def test_random_group_and_empty_draw(self):
+        stream = _Choices(0)
+        empty = choices([[0]*15], [])
+        self.assertEqual(list(stream.select(empty)), [])
+        weights = [(1., 0, 0), (1., 1, 0), (1., 2, 0)]
+        group = choices([[0]*13+[3, 3.]], weights)
+        # MMIX(0) starts with 0.0782 then 0.1017, followed by 0.6053.
+        self.assertEqual(list(stream.select(group)), [(0, 0)])
+        self.assertEqual(list(stream.select(group)), [(0, 1)])
+        self.assertEqual(stream.draws, 3)
+        with self.assertRaises(ValueError):
+            list(stream.select(choices([[0]*13+[1, 1.]], [(1., 0, 4)])))
+
+    def test_fixed_parent_and_random_child(self):
+        outer = [5, 2, 0, 0, 2, 1, 4, 1, 0, 0, 1, 1, 0, 0, 0.]
+        group = choices([outer, [0]*13+[1, 1.]], [(1., 7, 0)], random=False)
+        stream = _Choices(93)
+        self.assertEqual(list(stream.select(group)), [(0, 5), (0, 6), (2, 4), (3, 2), (0, 7)])
+        self.assertEqual(stream.draws, 1)
+
+    def test_vista_root_transform(self):
+        prefab = choices([[0]*13+[1, 1.]], [(1., 0, 0)])
+        offset = len(prefab)
+        prefab.extend(bytes(120))
+        struct.pack_into("<I", prefab, 0x10, offset)
+        struct.pack_into("<IIQQ", prefab, offset, 1, 8, 0x19, 0x72)
+        struct.pack_into("<10f", prefab, offset+40, 2, 4, 6, 0, 0, 0, 1, 1, 1, 1)
+        raw = sample()[:0x154] + prefab
+        struct.pack_into("<III", raw, 0x6c, 0, 0x100, 1)
+        struct.pack_into("<III", raw, 0x7c, 0x148, 0x14c, len(raw))
+        struct.pack_into("<III", raw, 0x148, 0x100, 0x154, len(prefab))
+        struct.pack_into("<10f", raw, 0x108, 0, 0, -100, 0, 0, 0, 1, 1, 1, 1)
+        unit, = vista_units(raw, 123)
+        self.assertEqual(unit["pose"][12:], [2., 4., -94., 1.])
+        self.assertEqual(int(unit["hash"], 16), 0x72)
+        self.assertEqual((unit["root_index"], unit["source_index"]), (0, 0))
+
+    def test_whole_prefab_rotates_around_root(self):
+        image = np.zeros((4096, 4096), np.float32)
+        image[2048, 2048] = 2
+        image[2049, 2047] = 1
+        image[2047, 2048] = .5
+        pose = np.eye(4)
+        pose[3, 0] = 3.
+        pivot = (np.eye(4), (0., 0., 1.))
+        child = _Instance(1, pose, 0, (0., 0., 1.), pivot)
+        result, = _attach([child], image)
+        np.testing.assert_allclose(result[3, :3], [3/np.sqrt(2), 0., 2-3/np.sqrt(2)])

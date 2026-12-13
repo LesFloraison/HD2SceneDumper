@@ -1,8 +1,8 @@
 """Expand authored Default-layer SpeedTree alternatives for Durgen stamps.
 
 Only a preceding stamp list and the original level/prefab resources are read.
-The random branch seed and terrain attachment are unresolved. A branch set
-can be checked for coverage, but must not be appended to the procedural file.
+Use generation_entities.prefab_scene for seeded decisions and terrain attachment.
+These branch sets serve only to check coverage of the authored alternatives.
 """
 from dataclasses import dataclass
 import itertools
