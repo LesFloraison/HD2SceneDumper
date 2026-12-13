@@ -54,10 +54,11 @@
 ```powershell
 python -B generation_clock.py --source build/clock-input.json --output build/clock-context.json
 python -B generate_independent.py --seed examples/seeds/20261213_020622_348.json --context build/clock-context.json --output build/clock-scene
+python -B generate_independent.py --seed examples/seeds/20261213_020622_348.json --context build/clock-input.json --output build/clock-scene-full
 python -B -m unittest discover -s tests -p test_generation_clock.py -v
 ```
 
-示例的天空初始时间和观察时间分别是 84024081.25、84024081.359375。写出上下文时，`mission_start_elapsed_ms` 取首个天空帧的模拟时间减原点后四舍到最近毫秒，`view_elapsed_ms` 取末帧模拟时间减原点后舍入，结果为 1250 与 1359。仅在这一步有最多 0.5 毫秒的量化误差。若直接调用 Python，给 `clock_times` 传入上表中除领土和活跃槽位外的各项，可将返回的双精度时间作为 `**kwargs` 传给 `sky_context` 和 `sky_units`。天气从天空上下文读取同一观察时钟。
+示例的天空初始时间和观察时间分别是 84024081.25、84024081.359375。写出上下文时，`mission_start_elapsed_ms` 取首个天空帧的模拟时间减原点后四舍到最近毫秒，`view_elapsed_ms` 取末帧模拟时间减原点后舍入，结果为 1250 与 1359。仅在这一步有最多 0.5 毫秒的量化误差。独立生成器的 `--context` 可直接接收包含 `frame_seconds` 的源文件。上方 `clock-scene-full` 命令在双精度下把时钟交给天空和天气，不经过毫秒量化。若直接调用 Python，给 `clock_times` 传入上表中除领土和活跃槽位外的各项，可将返回的双精度时间作为 `**kwargs` 传给 `sky_context` 和 `sky_units`。天气从天空上下文读取同一观察时钟。
 
 ## 历史样本的约束
 

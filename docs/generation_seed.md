@@ -4,10 +4,16 @@
 
 ## 从后端的两份请求开始
 
-[operation_source.py](../operation_source.py) 可在本机直接使用行动创建和任务开始请求。它只读这两份开局 JSON、离线战争静态 JSON 与游戏静态表，不调用游戏、后端或生成器。下例中的相对时间只用于恢复指定时刻的天空，可同时省略最后三个时间与槽位选项。输出目录须为新目录。
+[独立生成器](../generate_independent.py) 与 [operation_source.py](../operation_source.py) 共用行动创建和任务开始请求解析器。它只读这两份开局 JSON、离线战争静态 JSON 与游戏静态表，不调用游戏、后端或生成器。下例中的相对时间只用于恢复指定时刻的天空，可同时省略最后三个时间与槽位选项。输出目录须为新目录。
 
 ```powershell
 $requests = 'build/session-archive/0b8422d7da704b34bbdefd2e8ab64e97/backend/mission-bodies'
+python -B generate_independent.py --requests "$requests/180445277-Operation_Create.json" "$requests/180537769-Operation_Mission_Start.json" --mission-ms 201197 --view-ms 245776 --active-slots 0 --output build/independent/from-original --ue
+```
+
+`--requests` 与 `--seed` 二选一。直接生成时，`independent.json` 下的 `operation.recipe` 是七项输入，同行保留战争效果来源、行星序号与领土序号。用 `--context` 指定[帧时钟或经过毫秒数](standalone_clock.md)时，程序核对领土与战争起始秒数，并要求省略 `--mission-ms`、`--view-ms` 和 `--active-slots`。也可以先单独导出七项输入。
+
+```powershell
 $inputDir = 'build/independent/from-requests'
 python -B operation_source.py --create "$requests/180445277-Operation_Create.json" --start "$requests/180537769-Operation_Mission_Start.json" --mission-ms 201197 --view-ms 245776 --active-slots 0 --output $inputDir
 python -B generate_independent.py --seed "$inputDir/recipe.json" --context "$inputDir/context.json" --output build/independent/from-requests-scene --ue
@@ -17,7 +23,7 @@ python -B generate_independent.py --seed "$inputDir/recipe.json" --context "$inp
 * 默认从本机 `app/backend/HellForge.LocalBackend.exe` 读取内嵌的冻结战争 JSON。`--war` 也接受相同结构的 JSON 或带 `snapshot` 外层的快照。核对战争编号，按 `warInfo.planetInfos[].index` 取 `settingsHash`。这份冻结数据的 `status.time` 是 84024080 秒，另一个时间点下载的战争快照可能不同。
 * `territoryIndex` 178 查静态领土表，取 `TerritoryCell+0x78` 的 u32 与 0 比较得到 `flag_c5`。`placementNodeIndex` 22 不是领土格子号。后台操作、行星与静态表足以确定这个分支。
 * 本局按未加自定义效果的离线战争计算。该行星没有激活的行星、空间站、选举或全局效果，得 `effect_ids=[]`。若存在可能改变任务的效果，当前入口要求用 `--effects` 明确提供最终的有序游戏效果键。后端的效果序号不能直接代替游戏效果键。服务器私有修改不一定保存在两份请求中。
-* 输出的 `recipe.json` 是下文七项，`source.json` 含逐字段推导结果与 F3FB。可选的 `context.json` 使用战争时钟、领土和经过毫秒数，`active_sky_slots` 是观察时刻可见的背景船槽位。本局请求只有一位参与者，按离线单人场景取槽位 0。详见[天空推导](standalone_sky.md)与[天气周期](standalone_weather.md)。
+* 分步运行时输出的 `recipe.json` 是下文七项，`source.json` 含逐字段推导结果与 F3FB。可选的 `context.json` 使用战争时钟、领土和经过毫秒数，`active_sky_slots` 是观察时刻可见的背景船槽位。本局请求只有一位参与者，按离线单人场景取槽位 0。详见[天空推导](standalone_sky.md)与[天气周期](standalone_weather.md)。
 
 本机已从两份原始请求独立得到本页示例，计算出的 75 字节与历史引擎记录完全相同。旧的 `generation_seed.py --capture` 用于反查与核验，单独提供七项输入时无需保留会话文件。
 
