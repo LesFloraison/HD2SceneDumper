@@ -42,6 +42,26 @@ class SubregionTests(unittest.TestCase):
         self.assertFalse(paths.cuts_convoy(0, 0, 3))
         self.assertFalse(_Paths({}, graph, [0], [10]).cuts_convoy(0, 0, 1))
 
+    def test_wider_road_preserves_original_registration(self):
+        graph = SimpleNamespace(edges=[SimpleNamespace(points=((35., 16.), (36., 16.)))])
+        roads = _Paths({0: graph.edges[0].points}, graph, [16], [10], [2])
+        def body(x):
+            return SimpleNamespace(box=(x-2, 14., x+2, 18.), circles=[(F(x), F(16), F(2))])
+        # The original radius of 1 puts both endpoints in bin 1 only.
+        # A query reaching x=32 uses the new radius of 5 for contact.
+        self.assertIsNone(roads.collision(body(29.5)))
+        self.assertEqual(roads.collision(body(30.)), (2., 0.))
+
+    def test_rounded_tangent_does_not_mask_second_road(self):
+        dx, dy = F(48.57861328125), F(43.18701171875)
+        self.assertLess(dx*dx+dy*dy, 65**2)
+        self.assertEqual(np.sqrt(dx*dx+dy*dy), 65)
+        paths = {0: [(F(100)-dx, F(100)-dy), (F(50), F(55))],
+                 1: [(F(40), F(100)), (F(39), F(100))]}
+        roads = _Paths(paths, SimpleNamespace(edges=[]), [0, 0], [2, 2])
+        body = SimpleNamespace(box=(36., 36., 164., 164.), circles=[(F(100), F(100), F(64))])
+        np.testing.assert_allclose(roads.collision(body), (-5., 0.))
+
     def test_corner_samples_count_duplicates_and_exclude_index_zero(self):
         points = [(100., 100.), (104., 100.), (108., 100.), (112., 100.)]
         edges = [Edge((i, i+1), (0, 1), tuple(points[i:i+2])) for i in range(3)]

@@ -112,7 +112,8 @@ def attempts(config, fields, count=128, *, all_sites=False, include_levels=False
                                         route_owners=owners, locations=[_location(t, world) for t in locations],
                                         location_stamps=location_stamps), grid=grid, routes=routes)
             terrain, states[43] = subregion_stamps(config, fields, seed, routes, areas2, merge, paths,
-                                                   locations, flags, widths, grid=grid, corner_heights=corners)
+                                                   locations, flags, widths, grid=grid, corner_heights=corners,
+                                                   registered_widths=priority["widths"])
         yield dict(index=index, seed=seed, parameters=params, states=states,
                    initial=[_location(t, world) for t in initial],
                    clusters=[asdict(g) for g in groups],

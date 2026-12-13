@@ -129,22 +129,28 @@ def _collision(body, others, tolerance):
 
 
 class _Paths:
-    def __init__(self, paths, routes, flags, widths):
+    def __init__(self, paths, routes, flags, widths, registered_widths=None):
         self.bins = {}
         self.segments = []
         self.widths = widths
+        if registered_widths is None:
+            registered_widths = widths
         self.convoy = [(F(x), F(y), F(u-x), F(v-y)) for i, edge in enumerate(routes.edges)
                        if flags[i] & 16 for (x, y), (u, v) in [edge.points]]
         for index in sorted(paths):
             path = paths[index]
             radius = F(widths[index])*F(.5)
+            registered = F(registered_widths[index])*F(.5)
             for (x, y), (u, v) in zip(path, path[1:]):
                 left, right = min(x, u)-radius, max(x, u)+radius
                 bottom, top = min(y, v)-radius, max(y, v)+radius
                 key = len(self.segments)
                 self.segments.append((left, bottom, right, top, F(x), F(y), F(u), F(v), radius))
-                for i in range(int(left)//32, int(right)//32+1):
-                    for j in range(int(bottom)//32, int(top)//32+1):
+                # Op 15 (+F384DC, +FCADC0) registers the original widths in
+                # a spatial grid. Op 135 can widen a convoy road afterwards.
+                # Op 43 queries the old bins but tests the live segment width.
+                for i in range(int(min(x, u)-registered)//32, int(max(x, u)+registered)//32+1):
+                    for j in range(int(min(y, v)-registered)//32, int(max(y, v)+registered)//32+1):
                         self.bins.setdefault((i, j), []).append(key)
 
     def collision(self, body):
@@ -167,7 +173,10 @@ class _Paths:
                         return F(0), radius
                     f = F(1)/length
                     delta = radius-length
-                    return i*f*delta, j*f*delta
+                    # sqrtf can round up to the radius after the squared
+                    # comparison succeeded. +F30DD8 ignores zero depth.
+                    if delta > 0:
+                        return i*f*delta, j*f*delta
         return None
 
     def cuts_convoy(self, x, y, radius):
@@ -495,14 +504,14 @@ def _root(root, state, permutation, zones, areas, merge, cells, shapes, params, 
 
 
 def subregion_stamps(config, fields, seed, routes, areas, merge, paths, locations, flags, widths,
-                     *, grid, corner_heights):
+                     *, grid, corner_heights, registered_widths=None):
     """Place stamps in root index order. Supply regular-grid heights in metres for offsets."""
     params = config.parameters(fields)
     if params["region_name"] != "region_sandy_mountain_islands":
         raise ValueError("Unsupported subregion stamp settings")
     zones = config.records("zone_data")
     state, permutation = _shuffle(seed, len(routes.cells))
-    obstacles = _Paths(paths, routes, flags, widths)
+    obstacles = _Paths(paths, routes, flags, widths, registered_widths)
     # +F88856 registers satellite obstacles during op142. The regular
     # locations enter the same collision grid at +F788AD in op141. A
     # collision resolves the first obstacle encountered, even on a retry.
