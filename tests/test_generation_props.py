@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 
 from generation_props import (_CATEGORY, _FORCED, _MODEL, _Site, _WEIGHT,
-                              _metadata, _overrides, _quotas, _select, scene_props)
+                              _metadata, _overrides, _quotas, _root, _select, scene_props)
 from stingray_hash import id_string64
 
 
@@ -69,6 +69,13 @@ class PropTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _quotas("table", 0)
 
+    def test_prop_pose_reconstructs_scale_from_normalized_basis(self):
+        pose = np.eye(4, dtype=np.float32)
+        c, s = np.float32([np.cos(.9), np.sin(.9)])
+        pose[:2, :2] = [[c, s], [-s, c]]
+        world = _root(dict(pose=pose.ravel()))
+        np.testing.assert_array_equal(world[0, :2], [0.6216098666191101, 0.7833269834518433])
+
     def test_weighted_swap_and_forced_pool(self):
         sites = [_Site({}, i, np.float32(w), i in (3, 7))
                  for i, w in enumerate((.25, .75, .5, 1., .25, .25, .5, .5))]
@@ -112,6 +119,12 @@ class PropTests(unittest.TestCase):
         self.assertEqual(child[:2], (2, 7))
         np.testing.assert_allclose(root[2], pose, atol=1e-6)
         np.testing.assert_allclose(child[2][3], [2.5, 4, 5, 1], atol=1e-6)
+        # At this magnitude a +.4 translation rounds separately from the
+        # subsequent -.2. Multiplying the two local matrices first differs.
+        pose[3, 0] = 2.**22
+        extract.return_value = {1: model(0x4d25685a, -.4), 2: model(0x90812728, -.2)}
+        _, child = scene_props({}, [], [], {"difficulty": 1}, 0, "table")
+        self.assertEqual(child[2][3, 0], 2.**22+.5)
 
 
 if __name__ == "__main__":

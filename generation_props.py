@@ -234,7 +234,10 @@ def _binds(data):
 def _root(unit):
     pose = _pose(unit["pose"]).astype(np.float32)
     rot = matrix(quaternion(pose[None, :3, :3]))
-    pose[:3, :3] = (rot*(1/_scale(rot))[:, :, None])[0]
+    # The normalized basis is converted back into a pose. Preserve its
+    # measured single-precision scale when rebuilding from the rotation.
+    normalized = rot*(1/_scale(rot))[:, :, None]
+    pose[:3, :3] = (rot*_scale(normalized)[:, :, None])[0]
     return pose
 
 
@@ -266,9 +269,12 @@ def scene_props(settings, units, levels, fields, seed, entities, level_dir=None)
             local = binds[site.model].get(parent)
             if local is None:
                 continue
+            # Resolve the parent node in world space before applying the
+            # child's inverse bind. Reassociating changes float32 translation.
+            world = compose(local, pose)
             if child is not None:
                 anchor = binds[resource].get(child)
                 if anchor is None:
                     continue
-                local = compose(np.linalg.inv(anchor), local)
-            yield resource, site.unit["id"], compose(local, pose)
+                world = compose(np.linalg.inv(anchor), world)
+            yield resource, site.unit["id"], world
