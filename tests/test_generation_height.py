@@ -65,11 +65,12 @@ class HeightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mip chain"):
             render_patches(base, [Patch(Terrain(1, height, material), pose)], gpu)
         mips = b"".join(height[:w, :w].tobytes() for w in (64, 32, 16, 8, 4, 2, 1))
+        pose[3, 2] = -1.25
         patch = Patch(Terrain(1, height, material, mips), pose)
         merged = render_patches(base, [patch], gpu, vista=(620., 60., 32768))
-        np.testing.assert_array_equal(merged[1984:2048, 2032:2096], 400.)
+        np.testing.assert_array_equal(merged[1984:2048, 2032:2096], 398.75)
         self.assertEqual(merged[2048, 2048], -100.)
         self.assertAlmostEqual(merged[0, 0], -5 + 10000/65535, delta=.01)
         encoded = render_patches(base, [patch], gpu, encode=True)
         self.assertEqual(encoded.dtype, np.dtype("<u2"))
-        self.assertAlmostEqual(int(encoded[2016, 2064]), .9*65535, delta=1)
+        self.assertAlmostEqual(int(encoded[2016, 2064]), .89875*65535, delta=1)

@@ -264,9 +264,10 @@ def render_patches(base, patches, gpu, *, encode=False, vista=None):
     for patch in patches:
         matrix = np.asarray(patch.world, dtype=F)
         if matrix.shape != (4, 4) or not np.isfinite(matrix).all() or not np.array_equal(
-                matrix[:, 2], [0, 0, 1, 0]):
+                matrix[:3, 2], [0, 0, 1]):
             raise ValueError("Only unscaled, flat relative terrain is supported")
-        chunks.append(struct.pack("<I8f", slots[patch.terrain.resource], *matrix[:, 0], *matrix[:, 1]))
+        chunks.append(struct.pack("<I9f", slots[patch.terrain.resource], *matrix[:, 0], *matrix[:, 1],
+                                  matrix[3, 2]-F(500)))
     args = [str(Path(gpu).resolve(strict=True))]
     if encode:
         args.append("--encode")

@@ -24,6 +24,7 @@ cbuffer Placement : register(b0) {
     float inverseResolution;
     float chunk;
     float count;
+    float verticalOffset;
 };
 struct Vertex {
     float4 position : SV_POSITION;
@@ -82,7 +83,7 @@ Texture2D<float> heights : register(t0);
 SamplerState linearClamp : register(s0);
 float add_height(Vertex v) : SV_Target {
     precise float z = heights.Sample(linearClamp, v.uv) * 1000;
-    precise float result = z - 500;
+    precise float result = z + verticalOffset;
     return result;
 }
 Vertex fullscreen(uint id : SV_VertexID) {
@@ -398,20 +399,22 @@ void process(bool encode, bool vista, bool material) {
         check(dev->CreateBlendState(&mask, &maskBlend));
     }
     D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = 12*sizeof(float);
+    desc.ByteWidth = 16*sizeof(float);
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     ComPtr<ID3D11Buffer> constants;
     check(dev->CreateBuffer(&desc, nullptr, &constants));
     ctx->VSSetConstantBuffers(0, 1, constants.GetAddressOf());
+    ctx->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
     Grid grids[65]{};
     std::vector<Tile> tiles(header[1]);
     for (auto& tile : tiles) tile.load(dev.Get(), material);
     for (UINT index = 0; index < header[2]; ++index) {
         uint32_t id;
-        float args[12];
+        float args[16]{};
         read(&id, 1);
         require(id < tiles.size(), "Invalid height patch texture");
         read(args, 8);
+        if (!material) read(args+12, 1);
         auto& tile = tiles[id];
         std::copy_n(tile.args, 4, args+8);
         ctx->UpdateSubresource(constants.Get(), 0, nullptr, args, 0, 0);
@@ -453,7 +456,7 @@ void process(bool encode, bool vista, bool material) {
         ctx->Draw(3, 0);
     }
     if (vista) {
-        float args[12]{};
+        float args[16]{};
         uint16_t z;
         read(args, 2);
         read(&z, 1);
