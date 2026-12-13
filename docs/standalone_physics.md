@@ -28,6 +28,16 @@ python -B verify_independent.py $out --seed $seed --control $control --repeat $r
 * 主体表 `AR  ` 的 `+4` 为 u32 主体数，`+8` 起为相对表首的 u32 偏移数组。每项按 16 字节对齐。主体 `+0` 为名称键，`+4` 为物理类型键，`+8` 为绑定节点名键，`+0xC` 为标志。后者按原值保留。
 * 主体 `+0x38` 为 u32 碰撞形状数，`+0x3C` 起为相对主体首地址的 u32 偏移数组。每个形状头长 0x90 字节。`+0x88` 和 `+0x8C` 分别为附加数据的字节数、相对形状头的偏移。存在附加数据时校验 `SH  ` 标记和边界。程序不做碰撞求解。
 
+## 无原生记录的姿态回归测试
+
+```powershell
+python -B tests/check_independent.py build/independent/standalone-09 build/independent/holdout-r6 build/independent/convoy-test-r6 --physics-settings settings.json
+```
+
+[原生摘要](../tests/independent_controls.json)的 `authored_without_dynamic_root_collision` 取自三份早期原生场景。先从独立布局收集关卡和预制体用到的模型键，再以这些键筛选两侧所有单位，按同一套原始物理表分类。筛选时不检查坐标与朝向。只剔除下文 `dynamic_root_collision` 的键，其他类别一律保留。每个剩余实例按 `<IQ16f` 写入关卡号、模型资源键和行向量矩阵，正负零统一成正零。按完整记录的字节序排序，保留重复项，拼接后计算 SHA-256。测试还核对关卡号非零及为零的两部分数量。
+
+这一项对三局各 14,172、15,025、14,417 条记录通过。它只检验选定资源的姿态和数量。关卡号为零的原生单位缺少预制体来源，当其他生成物使用同一个模型时也会进入该集合。它无法发现独立场景完全漏掉的其他模型键。`verify_independent.py` 的全场景比较仍包括全部资源和动态碰撞根。
+
 ## 区分根和子部件
 
 判断依据是主体名、类型和骨架中的节点序号。报告内 `physics.resources.dynamic_root_resources` 保留所有含根动态主体的资源及其根主体信息。

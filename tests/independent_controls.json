@@ -1,6 +1,11 @@
 [
   {
     "operation_seed": 1343994926,
+    "authored_without_dynamic_root_collision": {
+      "numbered_roots": 8459,
+      "unnumbered_roots": 5713,
+      "sha256": "2b3c1176762b6e56d483ec48f8e901d45cb7cf6eaabfe15216f7fef85682c2d7"
+    },
     "seed": "f3fb2392a89415d0f65a03085e221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a0eb04e4aab4f05c9c46443b2b454d9caf1969b14f981c2c70302010800000300000000",
     "sha256_and_counts": {
       "build": 25480438,
@@ -16,6 +21,11 @@
   },
   {
     "operation_seed": 1343995090,
+    "authored_without_dynamic_root_collision": {
+      "numbered_roots": 8878,
+      "unnumbered_roots": 6147,
+      "sha256": "e0836e4ac9c0284140ab0af9724db44689cf248bdd7c69434eb9366661251306"
+    },
     "seed": "f3fbad81787315d0f65a0308d2221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a0eb04e4ac46443b2b454d9ca81af60fa6cac3f284c10b12e0302010800000300000000",
     "sha256_and_counts": {
       "build": 25480438,
@@ -31,6 +41,11 @@
   },
   {
     "operation_seed": 1343995382,
+    "authored_without_dynamic_root_collision": {
+      "numbered_roots": 8381,
+      "unnumbered_roots": 6036,
+      "sha256": "e87fc7c20fffade8c61c491dfd4f993bee4c98c777836dc3c16fffe20cd68af2"
+    },
     "seed": "f3fbee05357e15d0f65a030865221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a0eb04e4a81af60fa86cfeedbf1969b146cac3f28f981c2c70302010800000300000000",
     "sha256_and_counts": {
       "build": 25480438,
