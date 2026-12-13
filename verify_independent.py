@@ -56,7 +56,10 @@ def _validate_manifest(folder, seed):
             manifest["attempts"][0] != request["mission_seed"] or
             manifest["effective_seed"] != manifest["attempts"][-1]):
         raise ValueError("Generation manifest does not match the requested operation")
-    for name in ("height.u16", "zone.u32", "material.u32"):
+    files = ["height.u16", "zone.u32", "material.u32"]
+    if "static_inputs" in manifest:
+        files.extend(("scene.json", "stamps.json", "terrain.json", "sky.json", "water.json", "scatter.bin"))
+    for name in files:
         with (folder/name).open("rb") as fp:
             if hashlib.file_digest(fp, "sha256").hexdigest() != manifest["sha256"][name]:
                 raise ValueError(f"Generated field changed after generation: {name}")

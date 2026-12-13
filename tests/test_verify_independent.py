@@ -39,6 +39,15 @@ class StandaloneVerificationTests(unittest.TestCase):
             self.assertEqual(_validate_manifest(path, seed), manifest)
             with self.assertRaises(ValueError):
                 _validate_manifest(path, encode_seed(dict(fields, mission_seed=mission+1)))
+            manifest["static_inputs"] = None
+            for key in ("scene.json", "stamps.json", "terrain.json", "sky.json", "water.json", "scatter.bin"):
+                (path/key).write_bytes(key.encode())
+                manifest["sha256"][key] = hashlib.sha256(key.encode()).hexdigest()
+            (path/"independent.json").write_text(json.dumps(manifest))
+            self.assertEqual(_validate_manifest(path, seed), manifest)
+            (path/"sky.json").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "sky"):
+                _validate_manifest(path, seed)
             (path/"height.u16").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "height"):
                 _validate_manifest(path, seed)

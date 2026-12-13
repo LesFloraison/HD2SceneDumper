@@ -18,6 +18,7 @@ from generation_seed import decode_seed, load_seed
 from generation_sky import sky_context, sky_units
 from generation_terrain import synthesize, write_rasters
 from generation_weather import weather_context
+from prepare_generation import verify_inputs
 from stingray_hash import id_string64
 
 
@@ -161,6 +162,7 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
 def run(seed, config_dir, settings, tools, output, *, intermediates=False, density_tier=2, context=None,
         forge_credits_chance=30):
     fields = decode_seed(seed)
+    inventory = verify_inputs(config_dir)
     config = GenerationConfig(config_dir / "data")
     params = config.parameters(fields)
     sky_args = sky_inputs(config, fields, context)
@@ -191,7 +193,11 @@ def run(seed, config_dir, settings, tools, output, *, intermediates=False, densi
                       density_tier=density_tier, sky_args=sky_args,
                       active_sky_slots=(context or {}).get("active_sky_slots", ()),
                       forge_credits_chance=forge_credits_chance)
+    for name in ("scene.json", "stamps.json", "terrain.json", "sky.json", "water.json", "scatter.bin"):
+        with (output/name).open("rb") as fp:
+            hashes[name] = hashlib.file_digest(fp, "sha256").hexdigest()
     report = dict(build=25480438, source="independent_generation", seed=seed, fields=fields,
+                  static_inputs=inventory,
                   context=context, forge_credits_chance=forge_credits_chance,
                   attempts=[r["seed"] for r in rows], effective_seed=row["seed"], density_tier=density_tier,
                   sha256=hashes, terrain_patches=len(terrain.patches), levels=terrain.levels["level_count"],

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from decal_bindings import _levels
 from generation_config import GenerationConfig
@@ -11,6 +12,30 @@ from generation_config import GenerationConfig
 def required_levels(config):
     return sorted({v.u64(8) for g in config.locations.values()
                    for c in g.array(0x28, 24) for v in c.array(8, 456) if v.u64(8)})
+
+
+def verify_inputs(directory):
+    """Check the prepared static files without opening any mission or result."""
+    directory = Path(directory)
+    manifest = directory / "inputs.json"
+    if not manifest.exists():  # A manually extracted configuration has no manifest.
+        return None
+    raw = manifest.read_bytes()
+    doc = json.loads(raw)
+    expected = doc["sha256"]
+    tables = {p.relative_to(directory).as_posix() for p in (directory/"data").glob("generated_*.dl_bin")}
+    extras = {p.relative_to(directory).as_posix() for p in (directory/"visibility").glob("generated_*.dl_bin")}
+    levels = {p.relative_to(directory).as_posix() for p in (directory/"levels").glob("*")
+              if re.fullmatch("[0-9a-f]{16}", p.name)}
+    if (doc["build"] != 25480438 or not levels or not tables or len(levels) != doc["levels"]
+            or len(tables) != doc["tables"] or set(expected) != tables | extras | levels):
+        raise ValueError("Static input inventory does not match inputs.json")
+    for name, digest in expected.items():
+        with (directory/name).open("rb") as fp:
+            if hashlib.file_digest(fp, "sha256").hexdigest() != digest:
+                raise ValueError(f"Static input changed: {name}")
+    return dict(tables=len(tables), levels=len(levels), component_tables=len(extras),
+                manifest_sha256=hashlib.sha256(raw).hexdigest())
 
 
 def prepare(source, destination, settings):
