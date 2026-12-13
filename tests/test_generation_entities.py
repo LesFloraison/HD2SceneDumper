@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 from generation_entities import (Layer, layers, level_units, vista_units, cull_units, _Choices,
-                                 _Instance, _attach, _model_half_extents, _models, _place)
+                                 _Instance, _attach, _expand, _model_half_extents, _models, _place)
 from stingray_hash import id_string64
 
 
@@ -122,6 +122,33 @@ class TestEntities(unittest.TestCase):
         self.assertEqual(int(unit["hash"], 16), 0x72)
         self.assertEqual((unit["root_index"], unit["source_index"]), (0, 0))
 
+    def test_prefab_culling_position_can_reference_an_inactive_unit(self):
+        prefab = choices([[0]*13+[1, 1.]], [(1., 0, 0)])
+        table = len(prefab)
+        prefab.extend(bytes(12+224))
+        struct.pack_into("<I", prefab, 0x10, table)
+        struct.pack_into("<III", prefab, table, 2, 12, 124)
+        first = table+12
+        struct.pack_into("<QQ", prefab, first, 0x19, 0x72)
+        struct.pack_into("<10f", prefab, first+32, 100, 0, 0, 0, 0, 0, 1, 1, 1, 1)
+        struct.pack_into("<I", prefab, first+88, 1)
+        struct.pack_into("<3f", prefab, first+112+32, 690, 0, 0)
+        parent = np.eye(4)
+        parent[3, :2] = [10, 20]
+        root = np.eye(4)
+        root[3, :2] = [50, 48]
+        units = []
+        def expand():
+            _expand(_Choices(1), prefab, SimpleNamespace(key=KEY), {}, parent,
+                    (root, (0., 0., 1.)), units, [])
+        expand()
+        item, = units
+        self.assertEqual((item.resource, item.index, item.cull_xy), (0x72, 0, (750., 68.)))
+        np.testing.assert_array_equal(_attach(units, None)[0, 3], [160, 68, 0, 1])
+        struct.pack_into("<I", prefab, first+88, 2)
+        with self.assertRaises(ValueError):
+            expand()
+
     def test_whole_prefab_rotates_around_root(self):
         image = np.zeros((4096, 4096), np.float32)
         # Exactly Y=0 maps to row 2047 after integer conversion and flip.
@@ -190,10 +217,13 @@ class TestEntities(unittest.TestCase):
         def item(level, key, x):
             return dict(level=level, hash=hex(key), pose=[0.]*12+[x, 0., 0., 1.])
         rows = [item(1, 1, 900.), item(2, 1, 200.), item(2, 1, 950.)]
-        prefabs = [dict(item(0, 2, 900.), stamp_index=1), item(0, 1, 1000.)]
+        prefabs = [dict(item(0, 2, 900.), stamp_index=1), item(0, 1, 1000.),
+                   dict(item(0, 1, 200.), stamp_index=1, cull_xy=(950., 0.)),
+                   dict(item(0, 1, 900.), stamp_index=1, cull_xy=(100., 0.))]
         params = dict(region_name="region_sandy_mountain_islands", world=2048, margin=100,
                       mission_fraction=.38)
         row = dict(seed=15, parameters=params, location_stamps=[{}])
         direct, nested = cull_units(config, {}, row, [rows[0], rows[2], {}], {}, rows, prefabs)
         self.assertEqual(direct, rows[:2])
-        self.assertEqual(nested, prefabs)
+        self.assertEqual(nested, prefabs[:2]+[dict(item(0, 1, 900.), stamp_index=1)])
+        self.assertIn("cull_xy", prefabs[-1])

@@ -295,6 +295,7 @@ class _Instance:
     scale: float = 1.
     source: int = 0
     index: int = 0
+    cull_xy: tuple | None = None
 
 
 def _tree(resource, data, offset, parent, pivot=None, direct=False):
@@ -322,8 +323,23 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
                 values[6] = 1.
             normal = struct.unpack_from("<3f", data, pos+72)
             align = _u32(data, pos+92)
-            units.append(_Instance(resource, compose(local_pose(values), parent), align, normal, pivot,
-                                   source=record ^ int(obj.key, 16), index=index))
+            local = local_pose(values)
+            pose = compose(local, parent)
+            # The prefab pose getter at +F25ABE looks up the original unit
+            # index in the grouped table. This can point at a different
+            # (even inactive) entry. Only the culling position is affected.
+            lookup = _u32(data, pos+88)
+            if lookup >= len(sources):
+                raise ValueError("Invalid prefab unit position index")
+            cull_xy = None
+            if lookup != index or pivot is not None:
+                local[3, :3] = struct.unpack_from("<3f", data, sources[lookup]+32)
+                position = compose(local, parent)
+                if pivot is not None:
+                    position = compose(position, pivot[0])
+                cull_xy = tuple(position[3, :2].tolist())
+            units.append(_Instance(resource, pose, align, normal, pivot,
+                                   source=record ^ int(obj.key, 16), index=index, cull_xy=cull_xy))
         elif kind == 2:
             if index >= len(vegetation):
                 raise ValueError("Invalid prefab tree reference")
@@ -414,6 +430,9 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
     rows = [dict(hash=f"0x{unit.resource:016x}", pose=pose.ravel().tolist(),
                  unit_id=f"0x{unit.source:016x}", source_index=unit.index, stamp_index=index)
             for unit, pose, index in zip(units, matrices, indices)]
+    for row, unit in zip(rows, units):
+        if unit.cull_xy is not None:
+            row["cull_xy"] = unit.cull_xy
     rows.extend(vista)
     metadata = _models({int(row["hash"], 16) for row in rows}, cfg)
     for i, row in enumerate(rows):
@@ -472,7 +491,8 @@ def _cull_candidates(config, stamps, start, direct, prefabs, center, radius):
         if np.hypot(x, y)+footprint[key] <= radius:
             continue
         for prefab, index, item in grouped[stamp]:
-            x, y = (np.asarray(item["pose"][12:14], np.float32)+center)-center
+            position = item.get("cull_xy", item["pose"][12:14])
+            x, y = (np.asarray(position, np.float32)+center)-center
             d2 = x*x+y*y
             if d2 > radius*radius:
                 yield prefab, index, int(item["hash"], 16), np.sqrt(d2)
@@ -514,5 +534,12 @@ def cull_units(config, fields, row, stamps, cfg, direct, prefabs):
         state = _advance(state)
         if _fraction(state) > sizes[key]+falloff-fade:
             removed[prefab].add(index)
-    return ([v for i, v in enumerate(direct) if i not in removed[0]],
-            [v for i, v in enumerate(prefabs) if i not in removed[1]])
+    kept = []
+    for i, item in enumerate(prefabs):
+        if i in removed[1]:
+            continue
+        if "cull_xy" in item:
+            item = item.copy()
+            del item["cull_xy"]
+        kept.append(item)
+    return [v for i, v in enumerate(direct) if i not in removed[0]], kept
