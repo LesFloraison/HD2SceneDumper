@@ -44,6 +44,13 @@ Filediver 按 `geleta` 类型提取资源 `0x8105986402e7f076` 的 main 流。�
 
 [export_scene.py](../export_scene.py) 发现 `source = independent_generation` 时跳过 `read_nodes`。只有模型、网格、节点和材质槽能唯一对应的 GLB 部件才应用隐藏行。行号相同的部件合并导入，所有原始根变换都保留。作业中的 `generated_visibility` 保存部件、生成单位 ID 和预测隐藏行，和历史 `unit_components` 分开。[check_capture.py](../check_capture.py) 核验导入作业是否忠实保留这些预测，预测本身需要另与历史记录比较。
 
+[compare_visibility.py](../compare_visibility.py) 先从已生成的场景和本机静态资源重新计算全部预测，再打开历史目录。要求两侧带网格的直接关卡单位全部配对且所有网格的零值状态一致，否则保存报告后返回 1。关卡号零的单位单独报告。`levels` 按关卡号列出明细。名称、节点或读取标志不完整的配对计入 `unresolved_roots`，从网格命中统计中剔除。
+
+```powershell
+$out = 'build/independent/standalone-06'
+python -B compare_visibility.py captures/20261213_020622_348 $out --output "$out/visibility-comparison.json"
+```
+
 目标局 `20261213_020622_348` 的本机独立导入 `standalone-06` 使用示例任务上下文。按关卡号和模型键一一配对，根位置容差 1 毫米，基矩阵每元素容差 `1e−5`。8,373 个带网格的直接关卡单位中配上 8,309 个，其 56,717 条 CPU 记录全部同为零或同为非零，其中隐藏 2,763 条。未配上的 64 个单位不进入该比率。关卡号零的单位包含预制体和动态物件，配上的 5,993 个根中有 5,958 个全部相符，少预测了 38 条隐藏记录。
 
 同次导入中有 47 个资源按预测分组，涉及 268 个隐藏的分组实例。展开 GLB 部件名后，共有 628 个隐藏部件实例。在两侧都能解析的 496 种非辅助资源内，按模型和部件名对照，同一模型各副本的掩码不同时再核对根矩阵，628 项均与历史记录相符。该检查不能证明所有根的位置、动画姿态或最终渲染结果一致。未绑定的网格、内嵌预制体的标记、动态实体的事件和后续物理过程仍可能造成差异。
