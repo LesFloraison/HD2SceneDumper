@@ -4,11 +4,11 @@
 
 ## 本机复算
 
-首次准备需要游戏的原始资源。配置读取器在飞船阶段保存尚未重定位的 LDLD 表，原生诊断另存于同级目录。准备脚本只接收其中的 `config` 目录，从游戏资源库按位置表里的 ID 另取原始关卡，并将输入 SHA-256 写入 `inputs.json`。本机已准备好 18 张表和 847 个资源。配置和游戏内容不提交到 Git。
+首次准备需要游戏的原始资源。配置读取器在飞船阶段保存尚未重定位的 LDLD 表，原生诊断另存于同级目录。准备脚本只接收其中的 `config` 目录，从游戏资源库按位置表里的 ID 另取原始关卡，并将输入 SHA-256 写入 `inputs.json`。本机已准备好 19 张生成表、3 张组件表和 847 个资源。配置和游戏内容不提交到 Git。
 
 ```powershell
 python -B generate_scene.py --tables-only
-python -B prepare_generation.py --tables build/generation/20261213_124609_919517/config
+python -B prepare_generation.py --tables build/generation/20261213_132000_776618/config
 python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --output build/independent/layout.json --all-sites --levels build/independent/stamps.json
 ```
 

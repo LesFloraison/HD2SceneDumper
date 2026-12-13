@@ -2,6 +2,25 @@
 
 适用本机离线 HellForge，游戏 build `25480438`。这版游戏给关卡生成器的直接输入是 **F3FB 十六进制串**。它在生成前已经包含有序的任务目标、星球和难度等选择。后端的 `Operation_Create.seed` 只决定其中一部分。两个同星球、同阵营的行动也可以有完全不同的任务和地形。
 
+## 从后端的两份请求开始
+
+[operation_source.py](../operation_source.py) 可在本机直接使用行动创建和任务开始请求。它只读这两份开局 JSON、离线战争静态 JSON 与游戏静态表，不调用游戏、后端或生成器。下例中的相对时间只用于恢复指定时刻的天空，可同时省略最后三个时间与槽位选项。输出目录须为新目录。
+
+```powershell
+$requests = 'build/session-archive/0b8422d7da704b34bbdefd2e8ab64e97/backend/mission-bodies'
+$inputDir = 'build/independent/from-requests'
+python -B operation_source.py --create "$requests/180445277-Operation_Create.json" --start "$requests/180537769-Operation_Mission_Start.json" --mission-ms 201197 --view-ms 245776 --active-slots 0 --output $inputDir
+python -B generate_independent.py --seed "$inputDir/recipe.json" --context "$inputDir/context.json" --output build/independent/from-requests-scene --ue
+```
+
+* `Operation_Mission_Start.operationId`、`planetIndex`、`warId` 联合选中 `Operation_Create.operations[]` 中唯一一项，取 `seed`、`difficulty`、`operationSettingsId`。用 `missionIndex` 在其 `missions[]` 中核对任务，当前支持非联合行动、非特殊区域的普通任务。目标局的行星序号为 152，战争序号为 801，任务序号为 2。程序不导出参与者标识。
+* 默认从本机 `app/backend/HellForge.LocalBackend.exe` 读取内嵌的冻结战争 JSON。`--war` 也接受相同结构的 JSON 或带 `snapshot` 外层的快照。核对战争编号，按 `warInfo.planetInfos[].index` 取 `settingsHash`。这份冻结数据的 `status.time` 是 84024080 秒，另一个时间点下载的战争快照可能不同。
+* `territoryIndex` 178 查静态领土表，取 `TerritoryCell+0x78` 的 u32 与 0 比较得到 `flag_c5`。`placementNodeIndex` 22 不是领土格子号。后台操作、行星与静态表足以确定这个分支。
+* 本局按未加自定义效果的离线战争计算。该行星没有激活的行星、空间站、选举或全局效果，得 `effect_ids=[]`。若存在可能改变任务的效果，当前入口要求用 `--effects` 明确提供最终的有序游戏效果键。后端的效果序号不能直接代替游戏效果键。服务器私有修改不一定保存在两份请求中。
+* 输出的 `recipe.json` 是下文七项，`source.json` 含逐字段推导结果与 F3FB。可选的 `context.json` 使用战争时钟、领土和经过毫秒数，`active_sky_slots` 是观察时刻可见的背景船槽位。本局请求只有一位参与者，按离线单人场景取槽位 0。详见[天空推导](standalone_sky.md)与[天气周期](standalone_weather.md)。
+
+本机已从两份原始请求独立得到本页示例，计算出的 75 字节与历史引擎记录完全相同。旧的 `generation_seed.py --capture` 用于反查与核验，单独提供七项输入时无需保留会话文件。
+
 ## 如何复算
 
 从仓库根目录运行以下命令。第一条只用精简输入和代码中的规则表，第二条单独找历史引擎日志，第三条执行回归测试。
@@ -30,9 +49,9 @@ python -B generate_scene.py --seed examples/seeds/20261213_020622_348.json --ref
 |`mission_index`|2|`Operation_Mission_Start.missionIndex`，这批三任务行动的索引 0、1 或 2，决定取行动随机序列中的哪一项|
 |`difficulty`|8|`Operation_Create` 中的难度等级。决定主目标数量、可用候选与可选和次要目标额度|
 |`operation_settings_id`|2807074392|后端 `Operation_Create.operations[].operationSettingsId`，行动配置 u32 表键。决定可用任务、类别配额与抽取权重|
-|`planet_settings`|572242261|行星设置 u32 表键。取自 F3FB，并与离线战争快照 `snapshot.warInfo.planetInfos[index=152].settingsHash` 核对。控制加载的行星配置|
-|`flag_c5`|0|0 或 1，保留实际 F3FB 中的领土标记。运行时节点 `+0x7C` 对应原始 TerritoryCell `+0x78`，决定使用哪套地域配置|
-|`effect_ids`|[]|有序的 u32 列表，最多 8 项。保留实际 F3FB 传入的效果键。Crucible 两局的 `0x959a0ca1` 为战争快照 `galacticWarEffects` 中 id 1309、effectType 71 的 `values[0]`|
+|`planet_settings`|572242261|行星设置 u32 表键。通过离线战争快照 `snapshot.warInfo.planetInfos[index=152].settingsHash` 取得，控制加载的行星配置|
+|`flag_c5`|0|0 或 1，由后端任务请求的领土格子计算。运行时节点 `+0x7C` 对应原始 TerritoryCell `+0x78`，决定使用哪套地域配置|
+|`effect_ids`|[]|有序的 u32 列表，最多 8 项。本局无生效的任务效果。Crucible 两局的 `0x959a0ca1` 为战争快照 `galacticWarEffects` 中 id 1309、effectType 71 的 `values[0]`|
 
 命令从上述七项计算整串，包括任务 ID、任务种类和有序目标，不读取现场的地形、位置、散布、子关卡、镜头或目标结果。**领土节点标记和当前生效的效果仍作为上游输入**。目前不能仅凭后端行动种子恢复这些值。选择降落点、落地后的玩家行为、损坏、动态实例、天气时间和相机也没有完整包含在该串中。
 

@@ -4,7 +4,7 @@
 
 ## 静态资源的来源
 
-`GenerationConfig(directory)` 读取已解包、尚未做地址重定位的 `generated_*.dl_bin`。本机的 18 张表由 [开发诊断器](../mod/trace_layout.h) 在生成前调用原版资源读取器导出，保存在 `build/independent-config/data` 下。安装目录里直接可见的同名文件另有封装，不能当作 LDLD 输入。首次取得这些明文配置仍需能读取原始资源的环境。仓库不分发游戏数据。导出后可以单独复制配置，读取时无需运行 HellForge、载入游戏 DLL、读取场景或过程记录。代码中的字段布局取自此版本的 `dl_library.dl_typelib` 和原版读取逻辑。运行 Python 不再需要类型库。
+`GenerationConfig(directory)` 读取已解包、尚未做地址重定位的 `generated_*.dl_bin`。本机的 19 张表由 [开发诊断器](../mod/trace_layout.h) 在生成前调用原版资源读取器导出，保存在 `build/independent-config/data` 下。安装目录里直接可见的同名文件另有封装，不能当作 LDLD 输入。首次取得这些明文配置仍需能读取原始资源的环境。仓库不分发游戏数据。导出后可以单独复制配置，读取时无需运行 HellForge、载入游戏 DLL、读取场景或过程记录。代码中的字段布局取自此版本的 `dl_library.dl_typelib` 和原版读取逻辑。运行 Python 不再需要类型库。
 
 从仓库根目录用下列代码复算区域。示例只读取七项行动参数和静态表。
 
@@ -32,6 +32,7 @@ print(cfg.territory(fields["planet_settings"], 178).u32(0x78))
 | region_settings | 两段各带条数，先 75 个 GenerationRegionSettings，再 13 个 GenerationRegionGroup |
 | planet_data、planet_region_settings、route_settings | 438、369、3 条。所有正文之后另有每条一个连续的 u64 键。planet_data 用高 32 位作为 planet_settings |
 | zone_data | 版本 u32 = 3，然后是 90 条 ZoneSettings。末尾有两段各带 u32 长度的数组，元素宽度分别为 1 和 4 字节 |
+| weather_color_set_settings | 1 条 WeatherColorSets，正文 +0 指向 118 项颜色数组，步长 212 字节 |
 | planet_territory_graphs | 11 个图。按布局标识查找 |
 | location_groups、satellite_groups | 14 个地点组和 38 个附属地点组 |
 
