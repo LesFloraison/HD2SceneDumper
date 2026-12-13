@@ -31,7 +31,7 @@ python -B generate_scene.py --seed examples/seeds/20261213_020622_348.json --ref
 |`difficulty`|8|`Operation_Create` 中的难度等级。决定主目标数量、可用候选与可选和次要目标额度|
 |`operation_settings_id`|2807074392|后端 `Operation_Create.operations[].operationSettingsId`，行动配置 u32 表键。决定可用任务、类别配额与抽取权重|
 |`planet_settings`|572242261|行星设置 u32 表键。取自 F3FB，并与离线战争快照 `snapshot.warInfo.planetInfos[index=152].settingsHash` 核对。控制加载的行星配置|
-|`flag_c5`|0|0 或 1，保留实际 F3FB 中的领土标记。构建器检查所选领土图节点 `+0x7C` 是否非零|
+|`flag_c5`|0|0 或 1，保留实际 F3FB 中的领土标记。运行时节点 `+0x7C` 对应原始 TerritoryCell `+0x78`，决定使用哪套地域配置|
 |`effect_ids`|[]|有序的 u32 列表，最多 8 项。保留实际 F3FB 传入的效果键。Crucible 两局的 `0x959a0ca1` 为战争快照 `galacticWarEffects` 中 id 1309、effectType 71 的 `values[0]`|
 
 命令从上述七项计算整串，包括任务 ID、任务种类和有序目标，不读取现场的地形、位置、散布、子关卡、镜头或目标结果。**领土节点标记和当前生效的效果仍作为上游输入**。目前不能仅凭后端行动种子恢复这些值。选择降落点、落地后的玩家行为、损坏、动态实例、天气时间和相机也没有完整包含在该串中。
@@ -66,7 +66,7 @@ python -B generate_scene.py --seed examples/seeds/20261213_020622_348.json --ref
 |AD、AE|`field_ad`|u8 计数 + u8[≤2]|构造参数 `+0x50/+0x58`，由 `+0x12D2370` 查询后取条目 `+0x34` 的非零值。这批为空|
 |B0|`subfaction`|u8|公司子阵营，索引原生公司表|
 |C4、B4|`field_c4`|u8 计数 + u32[≤4]|单独存储的 ID 列表。这批为空，具体用途未核实|
-|C5|`flag_c5`|u8|领土图记录 `+0x7C` 对零的比较结果，见 `+0x12D290C`。具体后续影响未核实|
+|C5|`flag_c5`|u8|运行时领土图记录 `+0x7C` 对零的比较结果，见 `+0x12D290C`。按此选择行星 `+0x60` 或 `+0x88` 的地域引用，见[静态配置](standalone_config.md)|
 |C6|`flag_c6`|u8|由 `+0x1756660` 转成目标选择参数 `+0x14` 的布尔值，这批均为 0，未证实会改变选择|
 |C7、C8|`effect_ids`|u8 计数 + u32[≤8]|供 `+0x1267A00` 解析为候选过滤等效果。缺少其他效果组合的验证|
 

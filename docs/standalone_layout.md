@@ -1,6 +1,6 @@
 # 由行动参数独立推算杜尔根布局
 
-适用本机离线版 build `25480438`，普通任务、单活动分区、`region_sandy_mountain_islands`。代码从[七项输入](generation_seed.md)推导任务与各轮随机流，查阅该版本的[静态表](standalone_config.md)和未实例化的关卡资源。没有读取历史场景、游戏过程记录或预先选好的成功种子。此处验证的范围包括道路、任务地块、地形采样点和分区图，尚未覆盖完整的地形合成和实体实例化。
+适用本机离线版 build `25480438`，普通任务、单活动分区、`region_sandy_mountain_islands`。代码从[七项输入](generation_seed.md)推导任务与各轮随机流，查阅该版本的[静态表](standalone_config.md)和未实例化的关卡资源。没有读取历史场景、游戏过程记录或预先选好的成功种子。此页单独验证布局。后续地形合成、地块展开、散布与 UE 导入见[独立场景生成](standalone_scene.md)。
 
 ## 本机复算
 
@@ -8,8 +8,8 @@
 
 ```powershell
 python -B generate_scene.py --tables-only
-python -B prepare_generation.py --tables build/generation/20261213_112450_413105/config
-python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --output build/independent/layout.json --all-sites
+python -B prepare_generation.py --tables build/generation/20261213_124609_919517/config
+python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --output build/independent/layout.json --all-sites --levels build/independent/stamps.json
 ```
 
 前两条只需在首次准备资源时执行。第一条借助本机离线版读取静态表，停在飞船阶段，不传入种子或发起任务。第二条的路径换成第一条实际打印的路径。第三条只使用 Python、NumPy、仓库内规则和 `build/independent-config`。可用 `--config` 指向另一份静态资源目录。默认在首个通过护送路线检查的布局结束。达到 `--max-attempts` 会报错。此上限用于约束独立程序的运行时间。省略 `--all-sites` 时跳过失败轮次中不影响寻路的地形采样。结果包含各轮的 `states`、中间图、地点、资源编号、姿态和道路数据。长度单位为米，角度为弧度，`pose` 是行向量使用的 4×4 矩阵。
@@ -17,7 +17,7 @@ python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --ou
 ## 从任务到布局
 
 1. 以 `mission_seed` 选定地域和模式，再用当前尝试的种子分别初始化各步骤。步骤名用 Stingray 64 位散列的高 32 位，和种子相加后取低 32 位。抽数采用 64 位 MMIX，乘数为 `0x5851f42d4c957f2d`，增量为 `0x14057b7ef767814f`。选择、洗牌、固定朝向并不总是消耗相同数量的随机数。
-2. 关卡头标识为小端 `0x014a1a7f`，`+0xf0` 保存资源 ID。单元数量在 `+4`，数组在 `+0x110`，步长 96，首字段是单元资源 ID。`+0x84` 指向层列表，每项三个 u32，依次为层散列和半开索引区间的起止值。用目标名称推导标记资源 ID，关联到层与地点模板。按阵营、行星、任务标签、难度区间、分区、权重和 `+0x15c` 次数上限筛选，再放置关联地块与撤离点。该任务的原始标记匹配 62 个候选，游戏运行时列表还有 5 个由配置扩展而来的候选，其最低难度为 11，未参与本局选择。尚未覆盖这类高难度扩展。
+2. 关卡头标识为小端 `0x014a1a7f`，`+0xf0` 保存资源 ID。单元数量在 `+4`，记录从 `+0x100` 起，步长 96，记录的 `+0x10` 为单元资源 ID。`+0x84` 指向层列表，每项三个 u32，依次为层散列和半开索引区间的起止值。用目标名称推导标记资源 ID，关联到层与地点模板。按阵营、行星、任务标签、难度区间、分区、权重和 `+0x15c` 次数上限筛选，再放置关联地块与撤离点。该任务的原始标记匹配 62 个候选，游戏运行时列表还有 5 个由配置扩展而来的候选，其最低难度为 11，未参与本局选择。尚未覆盖这类高难度扩展。
 3. 初始目标在距地图边缘 900 米的范围内取样，另留模板半径。中心据点按难度表和重试权重选取。各组围绕地图中心排列，先按模板大小与种类分配，再按间距 16 米的泊松候选尝试位置。判断旋转矩形与圆的实际间距，保留需要沿边缘移动的目标。之后按[两种沃罗诺伊图](standalone_voronoi.md)分配分区和高度类别。依次选择必需探索点、第二批据点、可选探索点、附属地点和边界占位符，再次挂接路线区域。
 4. 地点到道路的连接先在模板覆盖的细网格顶点中查找路区，按 X 优先的空间桶顺序去重。需要优先连接的地点按第一次寻路的边数排序，第二次搜索会优先复用已选道路。对该局，没有需要据此重新对准的地块入口。未冻结的地块取第一个最优角度 0，冻结地块保留原角度。创建地块时计算旋转后的最小包围盒，将生成器坐标减去半幅世界宽度得到关卡中心。
 5. 区域合并时保留深度优先的发现顺序，每个路区指向其中一个半开区间。按路段长度和单纯形噪声生成折线，用闭合多边形裁剪地形泊松采样点。此时有地形采样位置，仍需后续步骤计算高度。
@@ -28,7 +28,7 @@ python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --ou
 以下命令在布局文件已经生成后读取对照。诊断按帧抽样，可能错过某一步。验证器要求抽样位于对应步骤的有效区间内。这里两次诊断使用完全相同的初始字段，后者增补了道路与地块观测。若要新采集，参照 [原生诊断流程](scene_generation.md) 追加 `--raw-only --trace-layout`。
 
 ```powershell
-python -B compare_layout.py build/independent/layout.json build/generation/20261213_035645_384180 --stamps build/generation/20261213_041609_056961
+python -B compare_layout.py build/independent/layout.json build/generation/20261213_035645_384180 --stamps build/generation/20261213_041609_056961 --levels build/independent/stamps.json captures/20261213_020622_348/stamps.json
 .\generation_material_build.ps1
 $seed = (Get-Content -Raw build/independent/layout.json | ConvertFrom-Json).effective_seed
 python -B generation_material_check.py build/independent/layout.json --seed $seed --gpu build/generation_material_gpu.exe --output build/independent/zone.u32 --reference captures/20261213_020622_348

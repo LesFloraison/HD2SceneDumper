@@ -4,7 +4,16 @@
 
 ## 从行动输入正向生成
 
-[独立布局生成器](docs/standalone_layout.md)可从行动参数和本地静态资源计算杜尔根样例的布局、重试、道路、地形采样点和区域图。准备好静态资源后，执行 `python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --output build/independent/layout.json`。这条命令不启动游戏。完整场景和 UE 的原生对照流程见下文。
+[独立场景生成器](docs/standalone_scene.md)从[七项行动输入](examples/seeds/20261213_020622_348.json)和本地静态资源推算杜尔根样例，输出场景并导入 UE。准备好静态表后，生成阶段不启动游戏，不读历史场景或过程记录。使用新的输出目录。
+
+```powershell
+.\generation_material_build.ps1
+python -B generate_independent.py --seed examples/seeds/20261213_020622_348.json --output build/independent/durgen --ue
+```
+
+目标局和两组变更种子的对照中，高度、区域、初始材质、全部植被和子关卡均精确匹配。适用范围为当前版本已验证的沙地任务分支。完整运行时状态、物理物件和落地后地表变化仍有差异。详见[字段与格式](docs/generation_seed.md)、[布局](docs/standalone_layout.md)及[独立验证](docs/standalone_scene.md)。
+
+### 原生对照模式
 
 若保留了行动和行星参数，可让本机离线 HD2 重新生成关卡并导入 UE。以下命令从[七项输入](examples/seeds/20261213_020622_348.json)生成 Durgen 样例，无需历史场景文件。请先退出游戏，确保已完成下方的本机安装。
 
@@ -12,7 +21,7 @@
 python -B generate_scene.py --seed examples/seeds/20261213_020622_348.json
 ```
 
-可追加 `--reference captures/20261213_020622_348` 对照原来的 F9 记录。结果写入 `build/generation/` 与独立的 UE 地图。参见[输入字段与推导](docs/generation_seed.md)和[生成算法、验证结果及局限](docs/scene_generation.md)。本机还可打开[两张 UE 地图的同视角对照](build/generation/20261213_024126_407062/Compare.html)。完整地形与布置仍依赖本机原生生成器，落地后的动态状态和日照可能不同。
+可追加 `--reference captures/20261213_020622_348` 对照原来的 F9 记录。结果写入 `build/generation/` 与独立的 UE 地图。参见[输入字段与推导](docs/generation_seed.md)和[生成算法、验证结果及局限](docs/scene_generation.md)。本机还可打开[两张 UE 地图的同视角对照](build/generation/20261213_024126_407062/Compare.html)。此对照模式调用本机原生生成器，落地后的动态状态和日照可能不同。
 
 ## 日常使用
 
