@@ -17,6 +17,24 @@ class IndependentTests(unittest.TestCase):
     def setUp(self):
         self.seed = load_seed(Path(__file__).resolve().parents[1]/"examples/seeds/20261213_020622_348.json")
 
+    def test_optional_sky_clock_and_player_slots(self):
+        context = dict(war_time_at_start=100, mission_start_elapsed_ms=500,
+                       view_elapsed_ms=1002, territory_index=4, active_sky_slots=[1, 3])
+        fields = dict(planet_settings=13, flag_c5=1)
+        with patch.object(independent, "GenerationConfig") as config:
+            self.assertEqual(independent.sky_inputs(config, fields, None), {})
+            config.territory.return_value.u32.return_value = 1
+            self.assertEqual(independent.sky_inputs(config, fields, context),
+                             dict(war_seconds=101.002, sky_start_seconds=100.5, territory_index=4))
+            config.territory.assert_called_once_with(13, 4)
+            for bad in (dict(view_elapsed_ms=499), dict(war_time_at_start=True), dict(territory_index=-1),
+                        dict(active_sky_slots=[3, 3]), dict(active_sky_slots=[4]), dict(sun_color=[1.]*3)):
+                with self.assertRaises(ValueError):
+                    independent.sky_inputs(config, fields, dict(context, **bad))
+            config.territory.return_value.u32.return_value = 0
+            with self.assertRaises(ValueError):
+                independent.sky_inputs(config, fields, context)
+
     def test_species_gating_and_counts(self):
         records = np.zeros(3, RECORD)
         records["id"] = independent.SANDY_DEFAULT[0][0]
@@ -55,6 +73,9 @@ class IndependentTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as temp,
               patch.object(independent, "GenerationConfig") as factory,
               patch.object(independent, "generate", return_value=proc) as scatter,
+              patch.object(independent, "sky_context", return_value={"source": "planet_settings"}),
+              patch.object(independent, "sky_units", return_value=[dict(id=5, sky_slot=2)]) as sky,
+              patch.object(independent, "_models", return_value={55: (32, 31)}),
               patch.object(independent, "level_units", return_value=[dict(id=1), dict(id=2)]),
               patch.object(independent, "prefab_scene", return_value=([dict(id=3)], static, 7)) as prefab,
               patch.object(independent, "cull_units", return_value=([dict(id=1)], [dict(id=3)])),
@@ -62,21 +83,28 @@ class IndependentTests(unittest.TestCase):
             root = Path(temp)
             cfg = factory.return_value
             cfg.directory = root/"data"
+            cfg.records.return_value = [cfg]
+            cfg.u64.return_value = 55
             cfg.planet.return_value.u32.return_value = id_string64("sandy") >> 32
             cfg.region.return_value.f32.return_value = 0.
             material = object()
             fields = dict(race=3, planet_settings=10)
-            counts = independent.snapshot(cfg, fields, row, terrain, material, {}, root)
+            counts = independent.snapshot(cfg, fields, row, terrain, material, {}, root, active_sky_slots=[2])
             self.assertEqual(scatter.call_args.args, (terrain.height, material, terrain.zone))
             self.assertEqual(scatter.call_args.kwargs["radius_m"], 680.)
             self.assertIs(prefab.call_args.args[4], terrain.placement)
             self.assertEqual(prefab.call_args.kwargs["first_id"], 3)
             self.assertIs(markers.call_args.kwargs["height"], terrain.height)
             self.assertEqual(counts["marker_units"], 1)
+            self.assertEqual(sky.call_args.args[3], 5)
+            self.assertEqual(counts["sky_units"], 1)
             scene = json.loads((root/"scene.json").read_text())
             self.assertEqual(scene["source"], "independent_generation")
             self.assertNotIn("session", scene)
-            self.assertEqual([r["id"] for r in scene["units"]], [1, 3, 4])
+            self.assertEqual([r["id"] for r in scene["units"]], [1, 3, 4, 5, 6])
+            self.assertIs(scene["units"][-2]["sky_active"], True)
+            self.assertEqual(scene["units"][-1]["hash"], "0x0000000000000037")
+            self.assertEqual(scene["units"][-1]["pose"], np.eye(4).ravel().tolist())
             self.assertEqual((root/"scatter.bin").read_bytes(), proc.tobytes()+static.tobytes())
             meta = json.loads((root/"terrain.json").read_text())
             self.assertEqual(meta["scatter_count"], 3)

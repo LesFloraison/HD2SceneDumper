@@ -8,13 +8,14 @@ import numpy as np
 
 from generate_layout import _json, attempts
 from generation_config import GenerationConfig
-from generation_entities import cull_units, level_units, prefab_scene
+from generation_entities import _models, cull_units, level_units, prefab_scene
 from generation_markers import marker_units
 from generation_material_patch import merge_materials
 from generation_material_weights import material_weights, route_distance
 from generation_scatter import CELL, generate
 from generation_scatter_rules import SANDY_DEFAULT
 from generation_seed import decode_seed, load_seed
+from generation_sky import sky_context, sky_units
 from generation_terrain import synthesize, write_rasters
 from stingray_hash import id_string64
 
@@ -23,6 +24,28 @@ def _write(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, default=_json, allow_nan=False, separators=(",", ":"))
         stream.write("\n")
+
+
+def sky_inputs(config, fields, context):
+    """Convert the optional campaign clock and territory into planetary inputs."""
+    if context is None:
+        return {}
+    keys = {"war_time_at_start", "mission_start_elapsed_ms", "view_elapsed_ms", "territory_index"}
+    if (not isinstance(context, dict) or set(context) - {"active_sky_slots"} != keys or
+            any(type(context[k]) is not int or not 0 <= context[k] <= 0xffffffff for k in keys)):
+        raise ValueError("Expected uint32 territory, session war time and two elapsed millisecond values")
+    slots = context.get("active_sky_slots", [])
+    if (not isinstance(slots, list) or any(type(n) is not int or n not in range(4) for n in slots)
+            or len(set(slots)) != len(slots)):
+        raise ValueError("Expected unique background player slots in the range 0 to 3")
+    index = context["territory_index"]
+    if config.territory(fields["planet_settings"], index).u32(0x78) != fields["flag_c5"]:
+        raise ValueError("Territory disagrees with F3FB region flag")
+    if context["view_elapsed_ms"] < context["mission_start_elapsed_ms"]:
+        raise ValueError("View precedes the requested mission")
+    origin = context["war_time_at_start"]
+    return dict(territory_index=index, war_seconds=origin+context["view_elapsed_ms"]/1000,
+                sky_start_seconds=origin+context["mission_start_elapsed_ms"]/1000)
 
 
 def _water(config, fields, row):
@@ -81,7 +104,16 @@ def material_field(config, settings, row, terrain, tools):
     return merge_materials(weights, terrain.patches, tools / "generation_height_patch_gpu.exe")
 
 
-def snapshot(config, fields, row, terrain, material, settings, output, *, density_tier=2):
+def master_projector(config, settings, unit_id):
+    generation, = config.records("generation_settings")
+    key = generation.u64(0x58)
+    nodes, meshes = _models({key}, settings)[key]
+    return dict(id=unit_id, hash=f"0x{key:016x}", unit_id="0x0000000000000000",
+                meshes=meshes, nodes=nodes, terrains=0, level=0, pose=np.eye(4).ravel().tolist())
+
+
+def snapshot(config, fields, row, terrain, material, settings, output, *, density_tier=2,
+             sky_args=None, active_sky_slots=()):
     """Write the UE importer's interchange files, without simulating a live registry."""
     params = row["parameters"]
     procedural = generate(terrain.height, material, terrain.zone,
@@ -95,8 +127,18 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
                                          fields=fields, locations=row["locations"], first_id=len(direct)+1)
     direct, nested = cull_units(config, fields, row, levels, settings, direct, nested)
     units = direct + nested
-    markers = marker_units(settings, units, height=terrain.height)
+    entities = config.directory.parent/"visibility"/"generated_entities.dl_bin"
+    markers = marker_units(settings, units, height=terrain.height, fields=fields, seed=row["seed"],
+                           entities=entities)
     units.extend(markers)
+    first_id = 1 + max((u["id"] for u in units), default=0)
+    sky = list(sky_units(config, fields, settings, first_id, **(sky_args or {})))
+    for unit in sky:
+        if "sky_slot" in unit:
+            unit["sky_active"] = unit["sky_slot"] in active_sky_slots
+    units.extend(sky)
+    units.append(master_projector(config, settings, first_id+len(sky)))
+    _write(output / "sky.json", sky_context(config, fields, **(sky_args or {})))
     scene = dict(version=1, build="25480438", test_only=False, source="independent_generation",
                  world_count=len(units), terrain=True, units=units, unplaced=[], skipped={})
     meta = _metadata(config, fields, row, terrain, procedural, static, density_tier)
@@ -108,14 +150,15 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
         static.tofile(stream)
     _write(output / "scene.json", scene)
     return dict(direct_units=len(direct), prefab_units=len(nested), prefab_draws=draws,
-                marker_units=len(markers),
+                marker_units=len(markers), sky_units=len(sky), projector_units=1,
                 procedural=len(procedural), static_trees=len(static))
 
 
-def run(seed, config_dir, settings, tools, output, *, intermediates=False, density_tier=2):
+def run(seed, config_dir, settings, tools, output, *, intermediates=False, density_tier=2, context=None):
     fields = decode_seed(seed)
     config = GenerationConfig(config_dir / "data")
     params = config.parameters(fields)
+    sky_args = sky_inputs(config, fields, context)
     if (fields["race"] != 3 or fields["mission_kind"] != 1 or
             params["region_name"] != "region_sandy_mountain_islands"):
         raise ValueError("Expected an ordinary Automaton mission in region_sandy_mountain_islands")
@@ -137,8 +180,11 @@ def run(seed, config_dir, settings, tools, output, *, intermediates=False, densi
         material.tofile(stream)
     hashes["material.u32"] = hashlib.sha256(material).hexdigest()
     print("Placing authored units and generating scatter", flush=True)
-    counts = snapshot(config, fields, row, terrain, material, settings, output, density_tier=density_tier)
+    counts = snapshot(config, fields, row, terrain, material, settings, output,
+                      density_tier=density_tier, sky_args=sky_args,
+                      active_sky_slots=(context or {}).get("active_sky_slots", ()))
     report = dict(build=25480438, source="independent_generation", seed=seed, fields=fields,
+                  context=context,
                   attempts=[r["seed"] for r in rows], effective_seed=row["seed"], density_tier=density_tier,
                   sha256=hashes, terrain_patches=len(terrain.patches), levels=terrain.levels["level_count"],
                   **counts)
@@ -150,6 +196,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", required=True, help="Operation recipe JSON, F3FB string or fields JSON")
     parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
+    parser.add_argument("--context", type=Path, help="Optional territory and clock input JSON for the sky")
     parser.add_argument("--tools", type=Path, default=Path("build"))
     parser.add_argument("--output", type=Path, required=True, help="A new directory for this scene")
     parser.add_argument("--intermediates", action="store_true", help="Retain layout and intermediate R32 maps")
@@ -163,7 +210,8 @@ def main():
     if output.exists():
         parser.error("Choose a new output directory")
     report = run(load_seed(args.seed), args.config, settings, args.tools, output,
-                 intermediates=args.intermediates, density_tier=args.density_tier)
+                 intermediates=args.intermediates, density_tier=args.density_tier,
+                 context=json.loads(args.context.read_text(encoding="utf-8-sig")) if args.context else None)
     print(json.dumps(report, indent=2))
     if args.ue or args.prepare_only:
         from export_scene import run as export
