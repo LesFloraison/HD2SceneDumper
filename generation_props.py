@@ -109,12 +109,10 @@ def _sites(settings, units, levels, level_dir):
             if meta.get(_CATEGORY) in (_PICKUP, _PROP):
                 tags[key] = meta
     markers = []
-    pickups = 0
+    pickups = []
     for unit in sources:
         meta = tags.get(int(unit["hash"], 16))
-        if meta and meta[_CATEGORY] == _PICKUP:
-            pickups += 1
-        elif meta:
+        if meta:
             markers.append(unit)
 
     def level_key(unit):
@@ -144,7 +142,8 @@ def _sites(settings, units, levels, level_dir):
         weight = _F(meta.get(_WEIGHT, 1))
         if not meta.get(_MODEL) or weight < 0 or not np.isfinite(weight):
             raise ValueError("Invalid prop model or weight")
-        sites.append(_Site(unit, meta[_MODEL], weight, bool(meta.get(_FORCED, 0))))
+        target = pickups if meta[_CATEGORY] == _PICKUP else sites
+        target.append(_Site(unit, meta[_MODEL], weight, bool(meta.get(_FORCED, 0))))
     return sites, pickups
 
 
@@ -249,7 +248,14 @@ def scene_props(settings, units, levels, fields, seed, entities, level_dir=None)
     if not entities or not Path(entities).is_file():
         return
     sites, pickups = _sites(settings, units, levels, level_dir)
-    chosen = list(_select(sites, seed, pickups, _quotas(entities, fields["difficulty"])))
+    quotas = _quotas(entities, fields["difficulty"])
+    # The first pool is drawn without replacement. With enough slots and
+    # strictly positive weights every candidate is selected, regardless of
+    # draw order. Its models keep their authored pose until physics starts.
+    if len(pickups) <= quotas[0] and all(s.weight > 0 for s in pickups):
+        for site in pickups:
+            yield site.model, site.unit["id"], _pose(site.unit["pose"])
+    chosen = list(_select(sites, seed, len(pickups), quotas))
     children = _children(entities, {s.model for s in chosen})
     required = set(children) | {k for links in children.values() for k, _, node in links if node}
     binds = {k: _binds(v[".main"]) for k, v in _extract(required, "unit", settings).items()}

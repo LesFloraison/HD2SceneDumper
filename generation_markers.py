@@ -67,8 +67,12 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
     prop_start = len(rows)
     if levels is not None and fields is not None and seed is not None and entities is not None:
         from generation_props import scene_props
+        fixed_models = {row[2]: row[0] for row in rows[:fixed]}
         for item, marker_id, pose in scene_props(settings, units, levels, fields, seed, entities, level_dir):
-            rows.append((item, False, marker_id, pose))
+            # Existing explicit pickup pairs are also available in the
+            # standalone metadata. Register each authored source only once.
+            if fixed_models.get(marker_id) != item:
+                rows.append((item, False, marker_id, pose))
     if not rows:
         return []
     if first_id is None:

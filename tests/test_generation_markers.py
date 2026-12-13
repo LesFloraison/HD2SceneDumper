@@ -31,6 +31,17 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual((placed["id"], placed["marker_id"]), (13, 12))
         props.assert_called_once_with({}, units, [1], fields, 42, "table", "levels")
 
+    @patch("generation_props.scene_props")
+    @patch("generation_markers._models", return_value={0x79ccffd281e3f3a9: (2, 1), 123: (3, 1)})
+    def test_pickup_metadata_does_not_duplicate_explicit_pairs(self, models, props):
+        units = [item(2, "0x60dab156a0696448"), item(7, "0x0000000000000011")]
+        pose = np.asarray(units[0]["pose"]).reshape(4, 4)
+        props.return_value = [(0x79ccffd281e3f3a9, 2, pose), (123, 7, pose)]
+        placed = marker_units({}, units, fields=dict(difficulty=8), seed=42, entities="table",
+                              levels=[1], level_dir="levels")
+        self.assertEqual([u["marker_id"] for u in placed], [2, 7])
+        self.assertEqual(placed[1]["hash"], "0x000000000000007b")
+
     @patch("generation_markers.rock_heights", return_value=(np.float32([32.]), np.float32([.483])))
     @patch("generation_markers._models", return_value={0x946f4ee6c568bc37: (3, 8)})
     def test_ground_segment_clipped_by_scene_contact(self, models, rocks):

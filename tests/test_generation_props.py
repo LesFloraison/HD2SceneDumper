@@ -79,13 +79,29 @@ class PropTests(unittest.TestCase):
         self.assertEqual([s.model for s in sites], list(range(8)))
 
     @patch("generation_props.Path.is_file", return_value=True)
+    @patch("generation_props._extract", return_value={})
+    @patch("generation_props._children", return_value={})
+    @patch("generation_props._quotas", return_value=(3, 3, 0, 0, 0, 0, 0, 0))
+    @patch("generation_props._sites")
+    def test_guaranteed_pickup_pool_uses_authored_poses(self, sites, quotas, children, extract, exists):
+        pose = np.eye(4, dtype=np.float32)
+        pose[3, :3] = (12, 24, 4)
+        props = [_Site(dict(id=i, pose=pose.ravel()), 500+i, np.float32(1), False) for i in range(3)]
+        sites.return_value = ([], props)
+        result = list(scene_props({}, [], [], {"difficulty": 8}, 1, "table"))
+        self.assertEqual([r[:2] for r in result], [(500, 0), (501, 1), (502, 2)])
+        np.testing.assert_array_equal(result[-1][-1], pose)
+        quotas.return_value = (2, 2, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(list(scene_props({}, [], [], {"difficulty": 8}, 1, "table")), [])
+
+    @patch("generation_props.Path.is_file", return_value=True)
     @patch("generation_props._extract")
     @patch("generation_props._entity_table")
     @patch("generation_props._quotas", return_value=(0, 0, 1, 1, 0, 0, 0, 0))
     @patch("generation_props._sites")
     def test_child_anchors_and_parent_rotation(self, sites, quotas, table, extract, exists):
         pose = np.array([[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 1, 0], [3, 4, 5, 1]])
-        sites.return_value = ([_Site(dict(id=7, pose=pose.ravel()), 1, np.float32(1), False)], 0)
+        sites.return_value = ([_Site(dict(id=7, pose=pose.ravel()), 1, np.float32(1), False)], [])
         data = bytearray(0xe5de0)
         struct.pack_into("<QQ", data, 0, 1, 0)
         struct.pack_into("<Q", data, 0x17e0+0x78, 2)
