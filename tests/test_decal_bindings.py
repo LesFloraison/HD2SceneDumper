@@ -154,6 +154,30 @@ class DecalBindingsTests(unittest.TestCase):
         self.assertEqual(report["material_counts"], {MATERIAL: 1})
         self.assertEqual(len(report["prefab_sha256"][PREFAB]), 64)
 
+    def test_grouped_record_index_differs_from_authored_material_index(self):
+        # The decal is the first physical record but the second authored unit.
+        data = bytearray(decal_prefab(LEVEL, True))
+        data[64:64] = bytes(4)
+        data[180:180] = bytes(112)
+        struct.pack_into("<III", data, 56, 2, 12, 124)
+        struct.pack_into("<I", data, 68 + 0x58, 1)
+        struct.pack_into("<I", data, 44, 292)
+        struct.pack_into("<I", data, 300, 1)
+        raw = prefab_level(bytes(data))
+        row, = self.bind(raw)["bindings"]
+        self.assertEqual((row["prefab_unit_index"], row["material"]), (0, MATERIAL))
+        self.assertEqual(row["material_offset"], row["prefab_offset"] + 316)
+        box = dict(self.box, level=0, prefab_hash=LEVEL, prefab_offset=row["prefab_offset"],
+                   stamp_index=4, source_index=0)
+        self.scene.update(source="independent_generation", units=[box])
+        generated, = self.bind(raw)["bindings"]
+        self.assertEqual(generated["material"], MATERIAL)
+        struct.pack_into("<I", data, 300, 0)
+        self.assertEqual(self.bind(prefab_level(bytes(data)))["matched"], 0)
+        struct.pack_into("<I", data, 68 + 0x58, 2)
+        with self.assertRaisesRegex(ValueError, "authored prefab decal index"):
+            self.bind(prefab_level(bytes(data)))
+
     def test_tilted_prefab_keeps_live_pose_and_requires_id_scale_and_xy(self):
         payload = bytearray(decal_prefab())
         struct.pack_into("<Q", payload, 64, 17)

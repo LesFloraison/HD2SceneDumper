@@ -204,12 +204,19 @@ def _prefab(data, key, base=0, observed=None):
             or _id(data, 8) != key or (base and _u32(data, 4) != 1)):
         raise ValueError(f"Invalid prefab header for {key}")
     units = _entries(data, 0x10, 112)
+    # Group expansion indexes the serialized array, but material overrides
+    # retain the authored unit index at +0x58. Sorting can permute the two.
+    authored = {i: _u32(data, pos + 0x58) for i, pos in enumerate(units)
+                if _id(data, pos + 8) == DECAL_HASH}
+    decal_indices = set(authored.values())
+    if any(index >= len(units) for index in decal_indices):
+        raise ValueError("Invalid authored prefab decal index")
     overrides = {}
     for entry in _entries(data, 0x2c, 24):
         index, slots, slot, reserved, material = struct.unpack_from("<IIIIQ", data, entry)
         if index >= len(units):
             raise ValueError("Invalid prefab unit index")
-        if _id(data, units[index] + 8) != DECAL_HASH:
+        if index not in decal_indices:
             continue
         if slots != 1 or reserved or index in overrides:
             raise ValueError("Unsupported prefab decal override")
@@ -218,11 +225,11 @@ def _prefab(data, key, base=0, observed=None):
     records, namespace = [], None
     if overrides:
         namespace = _embedded_namespace(data, units, observed or {}) if base else int(key, 16)
-    for i, pos in enumerate(units):
-        if _id(data, pos + 8) == DECAL_HASH:
-            record = struct.unpack_from("<Q", data, pos)[0]
-            uid = record ^ namespace if record and namespace else None
-            records.append((i, _local(struct.unpack_from("<10f", data, pos + 32)), overrides.get(i), uid))
+    for i, index in authored.items():
+        pos = units[i]
+        record = struct.unpack_from("<Q", data, pos)[0]
+        uid = record ^ namespace if record and namespace else None
+        records.append((i, _local(struct.unpack_from("<10f", data, pos + 32)), overrides.get(index), uid))
     links = []
     refs = _u32(data, 0x18)
     if refs:
