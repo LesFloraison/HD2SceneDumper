@@ -36,15 +36,15 @@ def stage_inputs(directory, seed):
     return [zones[i] for i in owners], stamps
 
 
-def layout_inputs(path, seed):
-    """Read generate_layout output, with the 53 location stamps for this recipe."""
-    attempts = json.loads(path.read_text(encoding="utf-8"))["attempts"]
+def layout_inputs(layout, seed):
+    """Use all emitted stamps. With location-only layouts omit terrain stamps."""
+    attempts = layout["attempts"]
     record, = (a for a in attempts if a["seed"] == seed)
     owners, zones = record["route_owners"], record["final_cell_types"]
     if not owners or not zones or not all(0 <= i < len(zones) for i in owners):
         raise ValueError("Invalid generated layout")
     stamps = [dict(hash="0x"+r["stamp_id"], pose=stamp_pose(r["x"], r["y"], r["yaw"]))
-              for r in record["location_stamps"]]
+              for r in record["location_stamps"] + record.get("terrain_stamps", [])]
     return [zones[i] for i in owners], stamps
 
 
@@ -66,7 +66,7 @@ def compare(predicted, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, help="Independent layout JSON or isolated region/stamp trace directory")
-    parser.add_argument("--seed", type=lambda s: int(s, 0), required=True, help="Effective attempt seed")
+    parser.add_argument("--seed", type=lambda s: int(s, 0), help="Attempt seed for isolated traces or a specific layout")
     parser.add_argument("--levels", type=Path, help="Optional raw level cache with hash filenames")
     parser.add_argument("--settings", type=Path, default=Path("settings.json"))
     parser.add_argument("--gpu", type=Path, help="Compiled generation_material_gpu.exe (otherwise CPU)")
@@ -81,7 +81,15 @@ def main():
         parser.error("--scatter-rasters requires --reference")
 
     traces = args.inputs.is_dir()
-    labels, stamps = (stage_inputs if traces else layout_inputs)(args.inputs, args.seed)
+    if traces:
+        if args.seed is None:
+            parser.error("Trace mode requires --seed")
+        seed = args.seed
+        labels, stamps = stage_inputs(args.inputs, seed)
+    else:
+        layout = json.loads(args.inputs.read_text(encoding="utf-8"))
+        seed = layout["effective_seed"] if args.seed is None else args.seed
+        labels, stamps = layout_inputs(layout, seed)
     bounds, sites = predict_grid()
     grid = build_diagram(sites, bounds)
     zone = zone_lookup(grid, labels, gpu=args.gpu)
@@ -91,8 +99,8 @@ def main():
     if args.output:
         with args.output.open("xb") as stream:
             result.tofile(stream)
-    report = dict(source="upstream_traces" if traces else "layout_location_stamps",
-                  seed=args.seed, stamps=len(stamps), terrain_patches=len(patches),
+    report = dict(source="upstream_traces" if traces else "generated_layout",
+                  seed=seed, stamps=len(stamps), terrain_patches=len(patches),
                   terrain_units=len({p.terrain.resource for p in patches}),
                   density_changes=int(np.count_nonzero(zone != result)))
     verified = True
