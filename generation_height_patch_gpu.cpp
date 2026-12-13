@@ -1,5 +1,4 @@
-// Independent D3D11 tessellated height patch pass. Only locally decoded textures,
-// placements and the full resolution float height field are accepted.
+// Independent D3D11 tessellated height and material patch passes.
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -30,21 +29,54 @@ struct Vertex {
     float4 position : SV_POSITION;
     float2 uv : TEXCOORD;
 };
-Vertex project(float2 input : POSITION, uint id : SV_InstanceID) {
+// On a distant parent-cell boundary the material mesh joins every other
+// edge vertex. Only the material pass carries this terrain LOD adjustment.
+float2 stitch(float2 input, float2 center) {
+    float span = 2*chunk;
+    float parents = ceil(width / span);
+    float2 parent = (floor(center / span) + .5)*span + width*.5*inverseResolution;
+    float2 toward = sign(center - parent);
+    bool2 edge = abs(input - (.5 + .5*toward)) < .001;
+    if (parents <= 1 || !any(edge)) return input;
+    float2 neighbor = parent;
+    float2 snapped = input;
+    float halfCells = .5 * round(1 / (inverseResolution * count));
+    float2 lower = floor(input * halfCells + .1) / halfCells;
+    float2 upper = ceil(input * halfCells - .1) / halfCells;
+    if (edge.x) {
+        neighbor.x += toward.x * span;
+        snapped.y = toward.x < 0 ? lower.y : upper.y;
+    } else {
+        neighbor.y += toward.y * span;
+        snapped.x = toward.y < 0 ? lower.x : upper.x;
+    }
+    float2 camera = -axisX.xy*axisX.w - axisY.xy*axisY.w;
+    float gap = length(camera-neighbor) - length(float2(span,span))*.5;
+    return gap >= width/parents ? snapped : input;
+}
+Vertex terrainVertex(float2 input, uint id, bool material) {
     uint chunks = uint(count);
     uint2 cell = uint2(id % chunks, id / chunks);
     precise float2 center = 0.25;
     for (uint bit = chunks >> 1; bit != 0; bit >>= 1) {
         center += (float2((cell & bit) != 0) - 0.5) * (chunk * bit);
     }
+    if (material) input = stitch(input, center);
     float2 local = (input-0.5)*chunk + center;
-    local -= 0.5 * ((1+inverseResolution)*width*inverseResolution);
+    if (material) local = min(local, width*.5);
+    else local -= 0.5 * ((1+inverseResolution)*width*inverseResolution);
     float2 normal = local / (width * 0.5) * 0.5 + 0.5;
     float2 uv = normal * (1-inverseResolution) + inverseResolution * 0.5;
     float4 localPos = float4(local, 0, 1);
     float2 world = float2(dot(localPos,axisX),dot(localPos,axisY));
     Vertex v = {float4(world*(1.0/1024), 0.5, 1), float2(uv.x, 1-uv.y)};
     return v;
+}
+Vertex project(float2 input : POSITION, uint id : SV_InstanceID) {
+    return terrainVertex(input, id, false);
+}
+Vertex materialProject(float2 input : POSITION, uint id : SV_InstanceID) {
+    return terrainVertex(input, id, true);
 }
 Texture2D<float> heights : register(t0);
 SamplerState linearClamp : register(s0);
@@ -90,6 +122,108 @@ float4 vista(Vertex v) : SV_Target {
     float f = saturate((r-axisX.x) / axisX.y);
     return float4(mad(h-0.5,20000,-5).xxx, f*f*(3-2*f));
 }
+
+// Material coverage and mass accumulation share the terrain patch geometry.
+// The eight outputs are 32 channels of R8 UNORM, with channel zero reserved
+// for a separate flag and slot 31 transparent in a local patch.
+Texture2D<uint> localMaterial : register(t1);
+Texture2D<float4> fields[8] : register(t2);
+struct Layers {
+    float4 value[8] : SV_Target;
+};
+void decode(Vertex v, out uint3 ids, out float3 weights, out bool flag) {
+    uint w, h;
+    localMaterial.GetDimensions(w,h);
+    int2 uv = min(int2(v.uv * uint2(w,h)), int2(w,h)-1);
+    uint word = localMaterial.Load(int3(uv,0));
+    ids = (word >> uint3(26,21,16)) & 31;
+    weights.yz = float2((word>>8)&255, word&255)*(1./255);
+    weights.x = 1-weights.y-weights.z;
+    flag = (word >> 31) != 0;
+}
+Layers mask_material(Vertex v) {
+    uint3 ids;
+    float3 wt;
+    bool flag;
+    decode(v, ids, wt, flag);
+    float coverage = 1;
+    [unroll] for (int k=0; k<3; ++k)
+        if (ids[k] == 31) coverage -= wt[k];
+    Layers output;
+    [unroll] for (int i=0; i<8; ++i)
+        output.value[i] = flag ? 1 : saturate(coverage);
+    return output;
+}
+Layers add_material(Vertex v) {
+    uint3 ids;
+    float3 wt;
+    bool flag;
+    decode(v, ids, wt, flag);
+    Layers output;
+    [unroll] for (int i=0; i<8; ++i) {
+        uint4 slots = 4*i+uint4(0,1,2,3);
+        float4 value = 0;
+        [unroll] for (int k=0; k<3; ++k)
+            value += (slots == ids[k]) ? wt[k] : 0;
+        output.value[i] = value;
+    }
+    if (flag) output.value[0].x = 1;
+    output.value[7].w = 0;
+    return output;
+}
+struct Entry { float weight; uint id; };
+void exchange(inout Entry a, inout Entry b, bool flip) {
+    if (flip) {
+        Entry t = a;
+        a = b;
+        b = t;
+    }
+}
+uint merge_weights(Vertex v) : SV_Target {
+    Entry slots[32];
+    [unroll] for (uint i=0; i<8; ++i) {
+        float4 sample = fields[i].SampleLevel(linearClamp,v.uv,0);
+        [unroll] for (uint j=0; j<4; ++j) {
+            uint id = 4*i+j;
+            uint ix = reversebits(id) >> 27;
+            slots[ix].id = id;
+            slots[ix].weight = sample[j];
+        }
+    }
+    uint flag = slots[0].weight == 1 ? 0x80000000 : 0;
+    slots[0].weight = 0;
+    // Batcher's odd-even merge network with bit-reversed inputs. Equal
+    // weights exchange only on inner steps of each merge.
+    [unroll] for (uint block=1; block<32; block*=2) {
+        [unroll] for (uint step=block; step; step/=2) {
+            [unroll] for (uint group=step % block; group<32-step; group+=2*step) {
+                [unroll] for (uint k=0; k<step; ++k) {
+                    uint a = group+k, b = a+step;
+                    if (a/(block*2) == b/(block*2))
+                        exchange(slots[a], slots[b], step == block ? slots[b].weight < slots[a].weight :
+                                                                    slots[b].weight <= slots[a].weight);
+                }
+            }
+        }
+    }
+    Entry top[3];
+    [unroll] for (int n=0; n<3; ++n) {
+        top[n] = slots[29+n];
+        if (!top[n].id || top[n].weight < .001) {
+            top[n].id = 0;
+            top[n].weight = 0;
+        }
+    }
+    // Sort IDs ascending. Unsigned (id-1) moves empty lanes to the end.
+    exchange(top[0], top[2], top[0].id-1 >= top[2].id-1);
+    exchange(top[1], top[2], top[1].id-1 >= top[2].id-1);
+    exchange(top[0], top[1], top[0].id-1 >= top[1].id-1);
+    if (top[0].id == 0) return flag | (1u << 26);
+    float sum = top[0].weight+top[1].weight+top[2].weight;
+    uint2 weights = uint2(float2(top[1].weight,top[2].weight) / sum * 255);
+    return flag | top[0].id << 26 | top[1].id << 21 | top[2].id << 16 | weights.x << 8 | weights.y;
+}
+
 )";
 
 void require(bool condition, const char* reason) {
@@ -145,7 +279,7 @@ struct Tile {
     UINT cells, count;
     ComPtr<ID3D11ShaderResourceView> view;
     float args[4];
-    void load(ID3D11Device* dev) {
+    void load(ID3D11Device* dev, bool material) {
         UINT size;
         read(&size, 1);
         require(size >= 2 && size <= 4096, "Invalid tile dimensions");
@@ -159,15 +293,17 @@ struct Tile {
         std::vector<std::vector<uint16_t>> pixels;
         std::vector<D3D11_SUBRESOURCE_DATA> levels;
         for (UINT n = size; n; n /= 2) {
-            auto& level = pixels.emplace_back(n*n);
-            read(level.data(), n*n);
-            levels.push_back({level.data(), 2*n, 0});
+            UINT words = material ? 2 : 1;
+            auto& level = pixels.emplace_back(n*n*words);
+            read(level.data(), level.size());
+            levels.push_back({level.data(), 2*n*words, 0});
+            if (material) break;
         }
         D3D11_TEXTURE2D_DESC t{};
         t.Width = t.Height = size;
         t.MipLevels = UINT(levels.size());
         t.ArraySize = t.SampleDesc.Count = 1;
-        t.Format = DXGI_FORMAT_R16_UNORM;
+        t.Format = material ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UNORM;
         t.Usage = D3D11_USAGE_IMMUTABLE;
         t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         ComPtr<ID3D11Texture2D> asset;
@@ -179,29 +315,37 @@ struct Tile {
         args[3] = float(count);
     }
 };
-void process(bool encode, bool vista) {
+void process(bool encode, bool vista, bool material) {
     uint32_t header[3];
     read(header, 3);
-    UINT side = header[0];
-    require(side == 4096 && header[1] <= 4096 && header[2] <= 32768, "Invalid patch dimensions");
-    std::vector<float> base(side*side);
-    read(base.data(), base.size());
+    UINT side = 4096;
+    require((header[0] == side || (material && header[0] == side/2)) &&
+            header[1] <= 4096 && header[2] <= 32768, "Invalid patch dimensions");
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                             D3D11_SDK_VERSION, &dev, nullptr, &ctx));
     D3D11_TEXTURE2D_DESC out{};
-    out.Width = out.Height = side;
+    out.Width = out.Height = header[0];
     out.MipLevels = out.ArraySize = out.SampleDesc.Count = 1;
-    out.Format = DXGI_FORMAT_R32_FLOAT;
+    out.Format = material ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT;
     out.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA init{base.data(), side*4};
     ComPtr<ID3D11Texture2D> surface;
-    check(dev->CreateTexture2D(&out, &init, &surface));
     ComPtr<ID3D11RenderTargetView> target;
-    check(dev->CreateRenderTargetView(surface.Get(), nullptr, &target));
-    ctx->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
-    auto code = compile("project", "vs_5_0");
+    ComPtr<ID3D11ShaderResourceView> layers[8];
+    ComPtr<ID3D11RenderTargetView> views[8];
+    ID3D11RenderTargetView* targets[8]{};
+    for (UINT i = 0; i < (material ? 8u : 1u); ++i) {
+        std::vector<uint32_t> base(out.Width*out.Height);
+        read(base.data(), base.size());
+        D3D11_SUBRESOURCE_DATA init{base.data(), out.Width*4};
+        check(dev->CreateTexture2D(&out, &init, surface.ReleaseAndGetAddressOf()));
+        check(dev->CreateRenderTargetView(surface.Get(), nullptr, &views[i]));
+        if (material) check(dev->CreateShaderResourceView(surface.Get(), nullptr, &layers[i]));
+        targets[i] = views[i].Get();
+    }
+    ctx->OMSetRenderTargets(material ? 8 : 1, targets, nullptr);
+    auto code = compile(material ? "materialProject" : "project", "vs_5_0");
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel;
     check(dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex));
@@ -209,7 +353,7 @@ void process(bool encode, bool vista) {
                                           D3D11_INPUT_PER_VERTEX_DATA, 0};
     ComPtr<ID3D11InputLayout> layout;
     check(dev->CreateInputLayout(&attr, 1, code->GetBufferPointer(), code->GetBufferSize(), &layout));
-    code = compile("add_height", "ps_5_0");
+    code = compile(material ? "add_material" : "add_height", "ps_5_0");
     check(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel));
     ctx->IASetInputLayout(layout.Get());
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -230,17 +374,29 @@ void process(bool encode, bool vista) {
     ComPtr<ID3D11RasterizerState> rs;
     check(dev->CreateRasterizerState(&raster, &rs));
     ctx->RSSetState(rs.Get());
-    D3D11_VIEWPORT vp{0, 0, float(side), float(side), 0, 1};
+    D3D11_VIEWPORT vp{0, 0, float(out.Width), float(out.Height), 0, 1};
     ctx->RSSetViewports(1, &vp);
     D3D11_BLEND_DESC add{};
     auto& channel = add.RenderTarget[0];
     channel.BlendEnable = TRUE;
     channel.SrcBlend = channel.DestBlend = channel.SrcBlendAlpha = channel.DestBlendAlpha = D3D11_BLEND_ONE;
     channel.BlendOp = channel.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    channel.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED;
+    channel.RenderTargetWriteMask = UINT8(material ? D3D11_COLOR_WRITE_ENABLE_ALL : D3D11_COLOR_WRITE_ENABLE_RED);
     ComPtr<ID3D11BlendState> blend;
     check(dev->CreateBlendState(&add, &blend));
     ctx->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
+    ComPtr<ID3D11PixelShader> maskPixel;
+    ComPtr<ID3D11BlendState> maskBlend;
+    if (material) {
+        code = compile("mask_material", "ps_5_0");
+        check(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &maskPixel));
+        auto mask = add;
+        auto& rt = mask.RenderTarget[0];
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+        rt.DestBlend = D3D11_BLEND_INV_SRC_COLOR;
+        rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        check(dev->CreateBlendState(&mask, &maskBlend));
+    }
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = 12*sizeof(float);
     desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -249,7 +405,7 @@ void process(bool encode, bool vista) {
     ctx->VSSetConstantBuffers(0, 1, constants.GetAddressOf());
     Grid grids[65]{};
     std::vector<Tile> tiles(header[1]);
-    for (auto& tile : tiles) tile.load(dev.Get());
+    for (auto& tile : tiles) tile.load(dev.Get(), material);
     for (UINT index = 0; index < header[2]; ++index) {
         uint32_t id;
         float args[12];
@@ -264,14 +420,37 @@ void process(bool encode, bool vista) {
         UINT stride = 8, offset = 0;
         ctx->IASetVertexBuffers(0, 1, mesh.vb.GetAddressOf(), &stride, &offset);
         ctx->IASetIndexBuffer(mesh.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-        ctx->PSSetShaderResources(0, 1, tile.view.GetAddressOf());
+        ctx->PSSetShaderResources(material ? 1 : 0, 1, tile.view.GetAddressOf());
+        if (material) {
+            ctx->PSSetShader(maskPixel.Get(), nullptr, 0);
+            ctx->OMSetBlendState(maskBlend.Get(), nullptr, 0xffffffff);
+            ctx->DrawIndexedInstanced(mesh.n, tile.count*tile.count, 0, 0, 0);
+            ctx->PSSetShader(pixel.Get(), nullptr, 0);
+            ctx->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
+        }
         ctx->DrawIndexedInstanced(mesh.n, tile.count*tile.count, 0, 0, 0);
     }
-    if (encode || vista) {
+    if (encode || vista || material) {
         code = compile("fullscreen", "vs_5_0");
         check(dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, vertex.ReleaseAndGetAddressOf()));
         ctx->IASetInputLayout(nullptr);
         ctx->VSSetShader(vertex.Get(), nullptr, 0);
+    }
+    if (material) {
+        out.Width = out.Height = side;
+        out.Format = DXGI_FORMAT_R32_UINT;
+        vp.Width = vp.Height = float(side);
+        ctx->RSSetViewports(1, &vp);
+        check(dev->CreateTexture2D(&out, nullptr, surface.ReleaseAndGetAddressOf()));
+        check(dev->CreateRenderTargetView(surface.Get(), nullptr, &target));
+        ctx->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        code = compile("merge_weights", "ps_5_0");
+        check(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                     pixel.ReleaseAndGetAddressOf()));
+        ctx->PSSetShader(pixel.Get(), nullptr, 0);
+        for (UINT i=0; i<8; ++i) ctx->PSSetShaderResources(2+i, 1, layers[i].GetAddressOf());
+        ctx->Draw(3, 0);
     }
     if (vista) {
         float args[12]{};
@@ -335,13 +514,15 @@ void process(bool encode, bool vista) {
 int main(int argc, char** argv) try {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
-    bool encode = false, vista = false;
+    bool encode = false, vista = false, material = false;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--encode")) encode = true;
         else if (!std::strcmp(argv[i], "--vista")) vista = true;
+        else if (!std::strcmp(argv[i], "--materials")) material = true;
         else throw std::runtime_error("Invalid argument");
     }
-    process(encode, vista);
+    require(!material || !(encode || vista), "Invalid material pass arguments");
+    process(encode, vista, material);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
