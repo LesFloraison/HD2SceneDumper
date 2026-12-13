@@ -80,8 +80,14 @@ def _queue_index(queue, cost):
     return max(0, (lo + hi) // 2)
 
 
-def _path(routes, start, target):
-    """Op 118's distance search. Stop as soon as target is adjacent."""
+def route_path(routes, start, target, *, allowed=None, flags=None, cost_fn=None):
+    """+FC5EF0 for ops 118, 134 and 135. Return edge IDs from target to start.
+
+    The terminal neighbour check precedes both the visited and the allowed
+    tests. Only the internal traversal is restricted to the mission circle.
+    """
+    if start == target:
+        return []
     distances, predecessor = {start: f32(0)}, {}
     visited = set()
     queue = [(f32(0), start)]
@@ -95,22 +101,40 @@ def _path(routes, start, target):
             a, b = e.vertices
             j = b if a == i else a
             if j == target:
-                path = []
+                path = [edge]
                 while i != start:
-                    path.append(i)
-                    i = predecessor[i]
+                    i, previous = predecessor[i]
+                    path.append(previous)
                 return path
-            neighbors.append(j)
+            neighbors.append((edge, j))
         if i in visited:
             continue
         visited.add(i)
-        for j in neighbors:
-            length = f32(math.dist(routes.vertices[i], routes.vertices[j]))
+        for edge, j in neighbors:
+            if allowed is not None and edge not in allowed:
+                continue
+            length = (cost_fn(edge, i, j) if cost_fn else
+                      f32(math.dist(routes.vertices[i], routes.vertices[j])))
+            if flags is not None and not flags[edge] & 8:
+                length += length
             if j not in visited and distance + length < distances.get(j, math.inf):
                 distances[j] = distance + length
-                predecessor[j] = i
+                predecessor[j] = i, edge
                 queue.insert(_queue_index(queue, distances[j]), (distances[j], j))
-    raise ValueError("No route connects the two special-region endpoints")
+    return []
+
+
+def _path(routes, start, target):
+    """Op 118 uses the internal vertices in reverse order, excluding both endpoints."""
+    edges = route_path(routes, start, target)
+    if not edges:
+        raise ValueError("No route connects the two special-region endpoints")
+    path = []
+    for edge in edges[:-1]:
+        a, b = routes.edges[edge].vertices
+        target = b if a == target else a
+        path.append(target)
+    return path
 
 
 def _spread(routes, occupied, result, special_id, path, min_length, depth):
