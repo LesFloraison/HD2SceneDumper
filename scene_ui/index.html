@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>HD2 Scene Studio</title>
+    <link rel="icon" href="logo.svg" />
+    <link rel="stylesheet" href="studio.css" />
+    <script defer src="studio.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><img src="logo.svg" width="32" alt="" />HD2 <span>Scene Studio</span></div>
+      <nav aria-label="工作区">
+        <button data-action="page" data-id="captures" class="selected">
+          <i data-i="layers"></i>采集记录
+        </button>
+        <button data-action="page" data-id="generate"><i data-i="box"></i>独立生成</button>
+        <button data-action="page" data-id="tasks">
+          <i data-i="queue"></i>任务中心<span id="activeCount"></span>
+        </button>
+      </nav>
+      <div class="head-actions">
+        <button id="watch" data-action="watchmenu" class="ghost">检查监听状态</button>
+        <button data-action="play" class="gold"><i data-i="play"></i>启动离线游戏</button>
+        <button data-action="settings" class="ghost icon" title="环境与日志" aria-label="环境与日志">
+          <i data-i="settings"></i>
+        </button>
+      </div>
+    </header>
+    <div id="alert" hidden></div>
+    <main id="captures">
+      <aside>
+        <div class="list-top">
+          <div class="row">
+            <h2>采集记录 <span id="captureCount" class="count"></span></h2>
+            <span class="grow"></span>
+            <button class="ghost icon" data-action="refresh" title="刷新采集记录" aria-label="刷新采集记录">
+              <i data-i="refresh"></i>
+            </button>
+            <button
+              class="ghost icon"
+              data-action="reveal"
+              data-kind="captures"
+              title="打开采集目录"
+              aria-label="打开采集目录"
+            >
+              <i data-i="folder"></i>
+            </button>
+          </div>
+          <div class="row gap8">
+            <label class="search grow"
+              ><i data-i="search"></i
+              ><input id="find" type="search" placeholder="搜索星球、任务或种子" autocomplete="off"
+            /></label>
+            <button id="filter" class="icon" data-action="filters" title="筛选对局" aria-label="筛选对局">
+              <i data-i="filter"></i>
+            </button>
+          </div>
+        </div>
+        <div id="captureList" class="scroll grow"></div>
+        <div class="list-foot">
+          <button class="wide" data-action="latest"><i data-i="external"></i>打开最新采集</button>
+        </div>
+      </aside>
+      <section class="grow scroll" id="detail"></section>
+    </main>
+    <main id="generate" class="scroll" hidden></main>
+    <main id="tasks" hidden></main>
+    <div id="popup" class="panel" hidden></div>
+    <dialog id="dialog"></dialog>
+    <div id="notes" role="status" aria-live="polite"></div>
+  </body>
+</html>
