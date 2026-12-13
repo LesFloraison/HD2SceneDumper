@@ -4,7 +4,7 @@ import numpy as np
 from decal_bindings import _pose
 from generation_alignment import _scale, quaternion
 from generation_caches import CACHE_MARKER, cache_props
-from generation_collision import rock_contacts
+from generation_collision import rock_heights
 from generation_contact import terrain_contact
 from generation_entities import _models
 from generation_samples import SAMPLE_MARKERS, allocate_samples
@@ -31,13 +31,14 @@ _PAIRS = {
 
 
 def marker_units(settings, units, first_id=None, *, height=None, fields=None, seed=None, entities=None,
-                 generation_settings=None, forge_credits_chance=30):
+                 generation_settings=None, forge_credits_chance=30, levels=None, level_dir=None):
     """Return additional units only. Leave source markers and their IDs intact.
 
     Ground contacts use the final u16 terrain and, when game resources are
     available, nearby static stone hulls. Dynamic bodies are not simulated.
     Pass the mission fields and successful retry seed for sample allocation.
     Pass the static generation settings for cache rewards.
+    Levels and their static files supply per-instance overrides for scene props.
     """
     if height is not None and (height.shape != (4096, 4096) or height.dtype != np.dtype("<u2")):
         raise ValueError("Expected the final 4096-square uint16 height map")
@@ -63,6 +64,11 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
             for item, marker_id, pose in cache_props(caches, generation_settings, fields, seed,
                                                      forge_credits_chance, entities):
                 rows.append((item, False, marker_id, pose))
+    prop_start = len(rows)
+    if levels is not None and fields is not None and seed is not None and entities is not None:
+        from generation_props import scene_props
+        for item, marker_id, pose in scene_props(settings, units, levels, fields, seed, entities, level_dir):
+            rows.append((item, False, marker_id, pose))
     if not rows:
         return []
     if first_id is None:
@@ -72,7 +78,9 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
     metadata = _models({resource for resource, *_ in rows}, settings)
     poses = np.stack([r[3] for r in rows]).astype(np.float32)
     poses[:, :, 3] = (0., 0., 0., 1.)
-    normalize = np.array([i >= fixed or r[0] == _FACTORY_RESOURCE for i, r in enumerate(rows)])
+    # Props already contain final child matrices. Decomposing those again
+    # after parent composition would change their single-precision basis.
+    normalize = np.array([fixed <= i < prop_start or r[0] == _FACTORY_RESOURCE for i, r in enumerate(rows)])
     if normalize.any():
         rot = matrix(quaternion(poses[normalize, :3, :3]))
         poses[normalize, :3, :3] = rot*(1/_scale(rot))[:, :, None]
@@ -80,9 +88,13 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
         ground = np.array([r[1] for r in rows], bool)
         if ground.any():
             xyz = poses[ground, 3, :3]
-            z = terrain_contact(height, xyz)
             if settings.get("game") and settings.get("filediver"):
-                z = rock_contacts(settings, units, xyz[:, :2], z)
+                # Use a single deterministic traversal for every scene. The
+                # nearest prior hull hit shortens the terrain segment.
+                stone, limit = rock_heights(settings, units, xyz, fractions=True)
+                z = np.maximum(stone, terrain_contact(height, xyz, limit=limit))
+            else:
+                z = terrain_contact(height, xyz)
             poses[ground, 3, 2] = z
     result = []
     for i, (resource, _, marker_id, _) in enumerate(rows):

@@ -146,6 +146,7 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
     entities = config.directory.parent/"visibility"/"generated_entities.dl_bin"
     markers = marker_units(settings, units, height=terrain.height, fields=fields, seed=row["seed"],
                            entities=entities, generation_settings=config.records("generation_settings")[0],
+                           levels=levels, level_dir=directory,
                            forge_credits_chance=forge_credits_chance)
     units.extend(markers)
     first_id = 1 + max((u["id"] for u in units), default=0)

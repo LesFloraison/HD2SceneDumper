@@ -17,9 +17,23 @@ def item(uid, resource):
 
 
 class MarkerTests(unittest.TestCase):
-    @patch("generation_markers.rock_contacts", return_value=np.array([32.], np.float32))
+    @patch("generation_props.scene_props")
+    @patch("generation_markers._models", return_value={123: (2, 1)})
+    def test_composed_scene_prop_is_not_renormalized(self, models, props):
+        pose = np.eye(4, dtype=np.float32)
+        pose[0, 0] = np.nextafter(np.float32(1), np.float32(0))
+        props.return_value = [(123, 12, pose)]
+        units = [item(12, "0x0000000000000001")]
+        fields = dict(difficulty=8)
+        placed, = marker_units({}, units, fields=fields, seed=42, entities="table",
+                               levels=[1], level_dir="levels")
+        self.assertEqual(placed["pose"], pose.ravel().tolist())
+        self.assertEqual((placed["id"], placed["marker_id"]), (13, 12))
+        props.assert_called_once_with({}, units, [1], fields, 42, "table", "levels")
+
+    @patch("generation_markers.rock_heights", return_value=(np.float32([32.]), np.float32([.483])))
     @patch("generation_markers._models", return_value={0x946f4ee6c568bc37: (3, 8)})
-    def test_terrain_contact_then_scene_contact(self, models, rocks):
+    def test_ground_segment_clipped_by_scene_contact(self, models, rocks):
         units = [item(5, "0x5bfc213facf94697")]
         settings = dict(game="static", filediver="tool")
         height = np.full((4096, 4096), 34000, dtype="<u2")
@@ -28,8 +42,8 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(units[0]["pose"][14], 15.)
         rocks.assert_called_once()
         self.assertIs(rocks.call_args.args[1], units)
-        np.testing.assert_array_equal(rocks.call_args.args[2], [[4., -6.]])
-        self.assertAlmostEqual(rocks.call_args.args[3][0], 18.806, places=3)
+        np.testing.assert_array_equal(rocks.call_args.args[2], [[4., -6., 15.]])
+        self.assertTrue(rocks.call_args.kwargs["fractions"])
 
     @patch("generation_markers._models", return_value={
         0xa57ae2a703c02899: (7, 21), 0x946f4ee6c568bc37: (3, 8)})

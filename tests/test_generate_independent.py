@@ -97,6 +97,8 @@ class IndependentTests(unittest.TestCase):
             self.assertIs(prefab.call_args.args[4], terrain.placement)
             self.assertEqual(prefab.call_args.kwargs["first_id"], 3)
             self.assertIs(markers.call_args.kwargs["height"], terrain.height)
+            self.assertIs(markers.call_args.kwargs["levels"], terrain.levels["levels"])
+            self.assertEqual(markers.call_args.kwargs["level_dir"], root/"levels")
             self.assertIs(markers.call_args.kwargs["generation_settings"], cfg)
             self.assertEqual(markers.call_args.kwargs["forge_credits_chance"], 22)
             self.assertEqual(counts["marker_units"], 1)
