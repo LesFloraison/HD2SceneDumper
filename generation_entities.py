@@ -11,8 +11,10 @@ import numpy as np
 
 from decal_bindings import _entries, _hash, _id, _levels, _local, _pose, _prefab, _roots, _u32
 from generation_height import _extract
+from generation_passes import pass_seed
 from generation_scatter import RECORD
 from generation_scatter_static import _direct, _table
+from generation_stamps import bounds
 from mission_objectives import _advance, _fraction, _f32
 from stingray_hash import id_string64
 
@@ -387,6 +389,9 @@ def _attach(items, height):
             normal = np.array([item.normal for item in items if item.pivot is None])
             _place(direct, align, normal, height)
             poses[~pivot] = direct
+    # A full inverse used for the pivot transform can leave tiny nonzero
+    # coefficients in the affine column. Restore its exact homogeneous form.
+    poses[:, :, 3] = (0., 0., 0., 1.)
     return poses.astype(np.float32)
 
 
@@ -404,8 +409,8 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
     vista = list(_vista(levels[_hash(stamps[-1]["hash"])], stream))
     roots = list(_active_roots(stamps[:-1], levels, fields, locations))
     external = _external(roots, cfg)
-    units, trees = [], []
-    for stamp, group in zip(stamps, roots):
+    units, trees, indices = [], [], []
+    for i, (stamp, group) in enumerate(zip(stamps, roots)):
         world = _pose(stamp["pose"])
         data = levels[_hash(stamp["hash"])]
         for tree in _direct(data):
@@ -423,6 +428,7 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
             parent = local @ world
             pivot = (parent, normal) if align else None
             _expand(stream, prefab, obj, external, parent, pivot, units, trees)
+        indices.extend([i]*(len(units)-len(indices)))
     scatter = np.zeros(len(trees), RECORD)
     matrices = _attach(trees, height)
     scatter["id"] = [tree.resource for tree in trees]
@@ -432,8 +438,8 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
     scatter["v"][:, 8:11] = matrices[:, 0, :3]
     matrices = _attach(units, height)
     rows = [dict(hash=f"0x{unit.resource:016x}", pose=pose.ravel().tolist(),
-                 unit_id=f"0x{unit.source:016x}", source_index=unit.index)
-            for unit, pose in zip(units, matrices)]
+                 unit_id=f"0x{unit.source:016x}", source_index=unit.index, stamp_index=index)
+            for unit, pose, index in zip(units, matrices, indices)]
     rows.extend(vista)
     metadata = _models({int(row["hash"], 16) for row in rows}, cfg)
     for i, row in enumerate(rows):
@@ -441,3 +447,98 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
         row.update(id=first_id+i, level=0, nodes=nodes, meshes=meshes, terrains=0)
         row.setdefault("unit_id", "0x0000000000000000")
     return rows, scatter, stream.draws
+
+
+def _model_half_extents(data):
+    """Unit-space bounds from all authored mesh boxes and their bind joints."""
+    if len(data) < 116 or _u32(data, 0x2c) != 10800438:
+        raise ValueError("Unsupported unit payload")
+    joints, table = _u32(data, 0x34), _u32(data, 0x64)
+    n, m = _u32(data, joints), _u32(data, table)
+    if min(joints, table) < 116 or joints+16+136*n > len(data) or table+4+8*m > len(data):
+        raise ValueError("Invalid model bounds")
+    if not m:
+        return np.zeros(3, np.float32)
+    bind = np.frombuffer(data, "<f4", 16*n, joints+16+64*n).reshape(n, 4, 4)
+    lo = np.full(3, np.inf, np.float32)
+    hi = -lo
+    for i in range(m):
+        start = table+_u32(data, table+4+4*i)
+        if start < table+4+8*m or start+128 > len(data) or _u32(data, start+44) >= n:
+            raise ValueError("Invalid mesh box")
+        low, high = np.frombuffer(data, "<f4", 6, start+8).reshape(2, 3)
+        matrix = bind[_u32(data, start+44)]
+        center = ((low+high)*.5) @ matrix[:3, :3] + matrix[3, :3]
+        half = ((high-low)*.5) @ np.abs(matrix[:3, :3])
+        lo, hi = np.minimum(lo, center-half), np.maximum(hi, center+half)
+    if np.any(hi < lo) or not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        raise ValueError("Invalid model extent")
+    return (hi-lo)*.5
+
+
+def _cull_candidates(config, stamps, start, direct, prefabs, center, radius):
+    # +F476E5..+F47777 tests the stamp first. A level's own units precede its
+    # prefab tree. Markers in the initial locations and the vista stay intact.
+    grouped = {}
+    for prefab, rows in ((False, direct), (True, prefabs)):
+        for index, item in enumerate(rows):
+            stamp = item.get("stamp_index", len(stamps)-1) if prefab else item["level"]-1
+            if not 0 <= stamp < len(stamps):
+                raise ValueError("Invalid culling level index")
+            if start <= stamp < len(stamps)-1:
+                grouped.setdefault(stamp, []).append((prefab, index, item))
+    footprint = {}
+    for stamp in sorted(grouped):
+        level = stamps[stamp]
+        key = int(level["hash"], 16)
+        if key not in footprint:
+            box = bounds(config.stamps[key], 0., 0., np.pi*.5)
+            footprint[key] = max(map(abs, box))
+        x, y = level["pose"][12:14]
+        if np.hypot(x, y)+footprint[key] <= radius:
+            continue
+        for prefab, index, item in grouped[stamp]:
+            x, y = (np.asarray(item["pose"][12:14], np.float32)+center)-center
+            d2 = x*x+y*y
+            if d2 > radius*radius:
+                yield prefab, index, int(item["hash"], 16), np.sqrt(d2)
+
+
+def cull_units(config, fields, row, stamps, cfg, direct, prefabs):
+    """Approximate op109 for normal sandy layouts. Keep original enumeration IDs.
+
+    The size term uses bind-pose model boxes in place of the engine's unit
+    bounds. No observed registry IDs, physics states or example data are read.
+    """
+    parameters = row["parameters"]
+    if parameters["region_name"] != "region_sandy_mountain_islands":
+        raise ValueError("Unsupported culling settings")
+    table, = config.records("generation_settings")
+    factor = config.region(fields).f32(0x54)
+    if factor <= 0:
+        factor = table.f32(0x40)
+    center = np.float32(parameters["world"]*.5)
+    radius = center*np.float32(parameters["mission_fraction"])
+    margin = np.float32(parameters["margin"])
+    inner, outer = center*np.float32(table.f32(8)), center*np.float32(table.f32(12))
+    if not 0 < radius < inner < outer or not margin > 0:
+        raise ValueError("Invalid culling distances")
+    candidates = list(_cull_candidates(config, stamps, len(row["location_stamps"]),
+                                       direct, prefabs, center, radius))
+    resources = _extract({key for _, _, key, _ in candidates}, "unit", cfg) if candidates else {}
+    sizes = {}
+    for key, streams in resources.items():
+        a, b, h = _model_half_extents(streams[".main"])
+        sizes[key] = (h*4)*(max(a, b)*2)*np.float32(factor/100)
+    state = pass_seed(row["seed"], "cull_units_outside_playable_area")
+    removed = (set(), set())
+    for prefab, index, key, distance in candidates:
+        # +F25B7F..+F25CC8. Even candidates with probability outside [0,1]
+        # advance the stream. Only the two distance contributions saturate.
+        falloff = 1-min(1., (distance-radius)/margin)
+        fade = max(0., min(1., (distance-inner)/(outer-inner)))
+        state = _advance(state)
+        if _fraction(state) > sizes[key]+falloff-fade:
+            removed[prefab].add(index)
+    return ([v for i, v in enumerate(direct) if i not in removed[0]],
+            [v for i, v in enumerate(prefabs) if i not in removed[1]])

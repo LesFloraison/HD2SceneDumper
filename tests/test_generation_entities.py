@@ -1,10 +1,12 @@
 import struct
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
 import numpy as np
 
-from generation_entities import Layer, layers, level_units, vista_units, _Choices, _Instance, _attach, _place
+from generation_entities import (Layer, layers, level_units, vista_units, cull_units, _Choices,
+                                 _Instance, _attach, _model_half_extents, _place)
 from stingray_hash import id_string64
 
 
@@ -131,3 +133,35 @@ class TestEntities(unittest.TestCase):
         child = _Instance(1, pose, 0, (0., 0., 1.), pivot)
         result, = _attach([child], image)
         np.testing.assert_allclose(result[3, :3], [3/np.sqrt(2), 0., 2-3/np.sqrt(2)])
+        np.testing.assert_array_equal(result[:, 3], [0., 0., 0., 1.])
+
+    def test_mesh_extent_uses_bind_transform(self):
+        raw = bytearray(560)
+        struct.pack_into("<I", raw, 0x2c, 10800438)
+        for pos, value in ((0x34, 128), (0x64, 320), (128, 1)):
+            struct.pack_into("<I", raw, pos, value)
+        struct.pack_into("<16f", raw, 128+16+64, *np.diag([-2., 1., 3., 1.]).ravel())
+        struct.pack_into("<III", raw, 320, 1, 12, 0)
+        struct.pack_into("<6f", raw, 340, -1, -3, -5, 1, 3, 5)
+        np.testing.assert_array_equal(_model_half_extents(raw), [2., 3., 15.])
+        struct.pack_into("<I", raw, 320+12+44, 1)
+        with self.assertRaises(ValueError):
+            _model_half_extents(raw)
+
+    @patch("generation_entities.bounds", return_value=(-10, -10, 10, 10))
+    @patch("generation_entities._model_half_extents", side_effect=lambda data: data)
+    @patch("generation_entities._extract", return_value={
+        1: {".main": [1., 1., 1.]}, 2: {".main": [30., 30., 30.]}})
+    def test_distance_fade_and_size(self, extract, extent, bounds):
+        table = SimpleNamespace(f32={8: .60, 12: .75, 84: .5}.__getitem__)
+        config = SimpleNamespace(stamps={1: None}, records=lambda _: [table], region=lambda _: table)
+        def item(level, key, x):
+            return dict(level=level, hash=hex(key), pose=[0.]*12+[x, 0., 0., 1.])
+        rows = [item(1, 1, 900.), item(2, 1, 200.), item(2, 1, 950.)]
+        prefabs = [dict(item(0, 2, 900.), stamp_index=1), item(0, 1, 1000.)]
+        params = dict(region_name="region_sandy_mountain_islands", world=2048, margin=100,
+                      mission_fraction=.38)
+        row = dict(seed=15, parameters=params, location_stamps=[{}])
+        direct, nested = cull_units(config, {}, row, [rows[0], rows[2], {}], {}, rows, prefabs)
+        self.assertEqual(direct, rows[:2])
+        self.assertEqual(nested, prefabs)
