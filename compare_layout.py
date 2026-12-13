@@ -80,7 +80,9 @@ def verify(layout, folder, stamp_folder=None):
         result["grid_noise"] = _compare(pred["grid_noise"], row["noise"] if row else [],
                                         lambda x: struct.pack("<f", x))
         for col, name in enumerate(("subregion_ids", "height_groups", "special_indices", "cell_types")):
-            row = sample(regions, 27, 28, "regions")
+            # The second attachment (index 39) is the next pass that
+            # writes these columns. Exploration only consults them.
+            row = sample(regions, 27, 39, "regions")
             values = [t[col] for t in row["regions"]] if row else []
             result[name] = _compare(pred[name], values, int)
         row = sample(layouts, 36, 176, "states")

@@ -4,6 +4,8 @@
 
 ## 从行动输入正向生成
 
+[独立布局生成器](docs/standalone_layout.md)可从行动参数和本地静态资源计算杜尔根样例的布局、重试、道路、地形采样点和区域图。准备好静态资源后，执行 `python -B generate_layout.py --seed examples/seeds/20261213_020622_348.json --output build/independent/layout.json`。这条命令不启动游戏。完整场景和 UE 的原生对照流程见下文。
+
 若保留了行动和行星参数，可让本机离线 HD2 重新生成关卡并导入 UE。以下命令从[七项输入](examples/seeds/20261213_020622_348.json)生成 Durgen 样例，无需历史场景文件。请先退出游戏，确保已完成下方的本机安装。
 
 ```powershell

@@ -47,9 +47,18 @@ def select_endpoint(config, grid, routes, owners, flags, loc, other, world=2048)
             continue
         point = chain.array(8, 8)[entry.u8(10)]
         entries.append((i, _center(point, loc.x, loc.y, f32(loc.angle) - HALF_PI)))
-    candidates = [(math.dist(point, p), e, i) for i, point in entries for e in edges
-                  for v, p in zip(routes.edges[e].vertices, routes.edges[e].points, strict=True)
-                  if free(v)]
+    candidates = []
+    for i, point in entries:
+        for e in edges:
+            edge = routes.edges[e]
+            a, b = edge.vertices
+            first = free(a)
+            if first:
+                candidates.append((math.dist(point, edge.points[0]), e, i))
+            # +F88D9D carries the first endpoint's eligibility into the
+            # second distance test. The final vertex must still be free.
+            if first or free(b):
+                candidates.append((math.dist(point, edge.points[1]), e, i))
     if not candidates:
         candidates = [(math.dist((loc.x, loc.y), p), e, 255) for e in edges
                       if not flags[e] & 3 for p in routes.edges[e].points]
