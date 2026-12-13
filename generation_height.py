@@ -1,0 +1,227 @@
+"""Local terrain assets and their projection for sandy/default Durgen stamps."""
+from dataclasses import dataclass
+from pathlib import Path
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from decal_bindings import _hash, _levels, _local, _pose
+from stingray_hash import id_string64
+
+
+F = np.float32
+TERRAIN_LAYERS = {id_string64(layer) >> 32 for layer in ("terrain", "terrain_desert")}
+
+
+@dataclass(frozen=True)
+class Terrain:
+    resource: int
+    height: np.ndarray
+    material: np.ndarray
+
+
+@dataclass(frozen=True)
+class Patch:
+    terrain: Terrain
+    world: np.ndarray
+
+
+def terrain_units(raw):
+    """Default terrain and the desert-specific variant in level layer order."""
+    if len(raw) < 256 or struct.unpack_from("<I", raw)[0] != 0x014a1a7f:
+        raise ValueError("Unsupported level version")
+    count, = struct.unpack_from("<I", raw, 4)
+    table, = struct.unpack_from("<I", raw, 0x84)
+    if 256 + count*96 > len(raw) or not 256 <= table <= len(raw)-4:
+        raise ValueError("Invalid unit or layer table")
+    n, = struct.unpack_from("<I", raw, table)
+    if table+4+n*12 > len(raw):
+        raise ValueError("Truncated terrain layer table")
+    for i in range(n):
+        layer, first, end = struct.unpack_from("<III", raw, table+4+i*12)
+        if not first <= end <= count:
+            raise ValueError("Invalid terrain layer range")
+        if layer in TERRAIN_LAYERS:
+            for j in range(first, end):
+                resource, *pose = struct.unpack_from("<Q8x10f", raw, 0x110+96*j)
+                yield resource, _local(pose)
+
+
+def terrain_descriptor(raw):
+    """Build 25480438 terrain component, square 0.5 m grids."""
+    if len(raw) < 0x80:
+        raise ValueError("Truncated unit")
+    table, = struct.unpack_from("<I", raw, 0x68)
+    if (not 0x80 <= table <= len(raw)-0x244
+            or struct.unpack_from("<II", raw, table) != (1, 8)):
+        raise ValueError("Expected one terrain component")
+    base = table+8
+    bounds = struct.unpack_from("<6f", raw, base)
+    height, n, kind = struct.unpack_from("<QII", raw, base+0x44)
+    material, m, other = struct.unpack_from("<QII", raw, base+0x22c)
+    h = (n-1)*.25
+    if (not 2 <= n <= 4096 or m != n or (kind, other) != (1, 3)
+            or bounds != (-h, -h, 0, h, h, 1000)):
+        raise ValueError("Unsupported terrain patch dimensions or channels")
+    return n, height, material
+
+
+def _extract(ids, kind, cfg):
+    """Use hash IDs from the resource graph, including levels with no known path."""
+    fmt = {"unit": "model", "texture": "texture"}[kind]
+    tool, game = (Path(cfg[k]).resolve() for k in ("filediver", "game"))
+    keys = sorted(ids)
+    result = {}
+    for start in range(0, len(keys), 256):
+        names = [f"0x{i:016x}" for i in keys[start:start+256]]
+        pattern = names[0] if len(names) == 1 else "{" + ",".join(names) + "}"
+        with TemporaryDirectory() as td:
+            mode = "main" if kind == "unit" else "separate"
+            run = subprocess.run([str(tool), "-g", str(game), "-o", td, "-i", pattern, "-T", kind,
+                                  f"--{fmt}-format", "raw", "--raw-format", mode], cwd=td,
+                                 capture_output=True, timeout=300,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if run.returncode:
+                raise ValueError(f"Filediver could not read {kind}: {run.stderr[-400:]!r}")
+            for path in Path(td).rglob(f"*.{kind}.*"):
+                name = path.relative_to(td).as_posix().rsplit(".", 2)[0]
+                key = int(name, 16) if name.startswith("0x") else id_string64(name)
+                if key not in ids:
+                    raise ValueError(f"Unexpected {kind} resource {key:016x}")
+                result.setdefault(key, {})[path.suffix] = path.read_bytes()
+    if result.keys() != set(ids):
+        raise ValueError(f"Missing {kind} resources")
+    return result
+
+
+def load_patches(stamps, cfg, level_dir=None):
+    """Parse original units and textures before applying the input stamp poses."""
+    keys = {_hash(s["hash"]) for s in stamps}
+    levels = {}
+    if level_dir is not None:
+        levels = {key: (level_dir / key[2:]).read_bytes() for key in keys if (level_dir / key[2:]).is_file()}
+    levels.update(_levels(keys-levels.keys(), cfg))
+    tables = {}
+    for key in keys:
+        if key not in levels or struct.unpack_from("<Q", levels[key], 0xf0)[0] != int(key, 16):
+            raise ValueError(f"Missing or mismatched terrain level {key}")
+        tables[key] = list(terrain_units(levels[key]))
+    units = _extract({uid for rows in tables.values() for uid, _ in rows}, "unit", cfg)
+    descriptors = {uid: terrain_descriptor(u[".main"]) for uid, u in units.items()}
+    textures = _extract({tex for _, h, m in descriptors.values() for tex in (h, m)}, "texture", cfg)
+    library = {}
+    for uid, (size, h, m) in descriptors.items():
+        if struct.unpack_from("<Q", units[uid][".main"], 0x18)[0] != uid:
+            raise ValueError("Wrong terrain unit resource")
+        raw = textures[h]
+        image = raw.get(".stream") or raw[".gpu"]
+        height = np.frombuffer(image, "<u2", count=size*size).reshape(size, size)
+        material = np.frombuffer(textures[m][".gpu"], "<u4").reshape(size, size)
+        library[uid] = Terrain(uid, height, material)
+    return [Patch(library[uid], pose @ _pose(stamp["pose"]))
+            for stamp in stamps for uid, pose in tables[_hash(stamp["hash"])]]
+
+
+def patch_uv(patch, size, world):
+    """Pixel centres projected into local texture space, in texels."""
+    n = patch.terrain.material.shape[0]
+    scale = size/world
+    pose = patch.world
+    if not np.allclose(pose[:3, 2], [0, 0, 1]) or not np.allclose(
+            pose[:2, :2] @ pose[:2, :2].T, np.eye(2), atol=1e-5):
+        raise ValueError("Expected yaw-only terrain patch")
+    x, y = pose[3, :2]
+    cx, cy = int(size*.5+x*scale), int(size*.5-y*scale)
+    radius = int(n*scale*.36)+2
+    x0, x1 = max(cx-radius, 0), min(size, cx+radius)
+    y0, y1 = max(cy-radius, 0), min(size, cy+radius)
+    if x1 <= x0 or y1 <= y0:
+        return
+    dx = (np.arange(x0, x1)[None, :]+.5-size*.5)/scale-x
+    dy = (size*.5-np.arange(y0, y1)[:, None]-.5)/scale-y
+    u = n*.5 + 2*(dx*pose[0, 0]+dy*pose[0, 1])
+    v = n*.5 - 2*(dx*pose[1, 0]+dy*pose[1, 1])
+    inside = (u >= 0) & (v >= 0) & (u < n) & (v < n)
+    return (slice(y0, y1), slice(x0, x1)), inside, u, v
+
+
+def apply_density(zone, patches, *, world=2048):
+    """Apply the terrain_parent_material scatter mask to a fresh op 76 grid.
+
+    Only the default (fully opaque) scatter density texture is supported.
+    The material pixel is sampled at a half-texel offset on opposite axes.
+    """
+    if zone.ndim != 2 or zone.shape[0] != zone.shape[1] or zone.dtype != np.dtype("<u4"):
+        raise ValueError("Expected a square uint32 zone raster")
+    result = zone.copy()
+    masked = {}
+    for patch in patches:
+        terrain = patch.terrain
+        if terrain.resource not in masked:
+            masked[terrain.resource] = terrain.material >> 31 != 0
+        mask = masked[terrain.resource]
+        if not mask.any():
+            continue
+        projected = patch_uv(patch, len(zone), world)
+        if projected is None:
+            continue
+        window, inside, u, v = projected
+        x = np.clip((u-.5).astype(int), 0, len(mask)-1)
+        y = np.clip((v+.5).astype(int), 0, len(mask)-1)
+        result[window][inside & mask[y, x]] &= np.uint32(0xffffff80)
+    return result
+
+
+def material_coverage(material):
+    """Patch mask. Slot 31 is transparent, including its implicit first weight."""
+    b = ((material >> 8) & 255).astype(F) * F(1/255)
+    c = (material & 255).astype(F) * F(1/255)
+    keep = np.where(((material >> 26) & 31) == 31, F(1)-(F(1)-b-c), F(1))
+    keep = np.where(((material >> 21) & 31) == 31, keep-b, keep)
+    keep = np.where(((material >> 16) & 31) == 31, keep-c, keep)
+    return np.clip(keep, F(0), F(1))
+
+
+def _bilinear(image, u, v):
+    """Linear clamp sample, with the first texel centred at (.5, .5)."""
+    x = np.clip(u-F(.5), 0, image.shape[1]-1)
+    y = np.clip(v-F(.5), 0, image.shape[0]-1)
+    i, j = x.astype(int), y.astype(int)
+    i1, j1 = np.minimum(i+1, image.shape[1]-1), np.minimum(j+1, image.shape[0]-1)
+    dx, dy = (x-i).astype(F), (y-j).astype(F)
+    a = image[j, i]*(F(1)-dx) + image[j, i1]*dx
+    b = image[j1, i]*(F(1)-dx) + image[j1, i1]*dx
+    return a*(F(1)-dy) + b*dy
+
+
+def merge_height(base, patches, *, world=2048, absolute=False):
+    """Experimental patch blend on an R32 base in caller-specified draw order.
+
+    This is the mask/height pair only. It does not render distant terrain,
+    apply trample, determine the draw order, or select hardware texture LOD.
+    """
+    if base.ndim != 2 or base.shape[0] != base.shape[1] or base.dtype != np.dtype("<f4"):
+        raise ValueError("Expected a square float32 height field")
+    output = base.copy()
+    for patch in patches:
+        projected = patch_uv(patch, len(base), world)
+        if projected is None:
+            continue
+        window, inside, u, v = projected
+        u, v = u[inside], v[inside]
+        terrain = patch.terrain
+        value = _bilinear(terrain.height, u, v) * F(1/65535) * F(1000) + F(patch.world[3, 2]-500)
+        if absolute:
+            mask = material_coverage(terrain.material[v.astype(int), u.astype(int)])
+            output[window][inside] = output[window][inside]*(F(1)-mask) + value*mask
+        else:
+            # The relative-height mask vertex shader emits zero clip-space W,
+            # collapsing the mask primitive. Only the additive draw survives.
+            output[window][inside] += value
+    return output
+
+
+def encode_height(metres):
+    return np.rint(np.clip((metres+F(500))*F(.001), F(0), F(1))*F(65535)).astype("<u2")
