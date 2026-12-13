@@ -12,7 +12,8 @@ from generation_grid import predict_grid
 from generation_routes import predict_routes
 from generation_voronoi import build_diagram
 from generation_voronoi_check import compare, fingerprint, rows, verify
-from generation_voronoi_heights import boundary_distance, cell_heights
+from generation_voronoi_heights import _incident_vertices, boundary_distance, cell_heights
+from generation_voronoi_mesh import fine_mesh
 from generation_voronoi_regions import _queue_index, basic_heights, paint_corners
 from generation_voronoi_segments import height_sites, route_segments
 
@@ -67,11 +68,14 @@ class TestVoronoi(unittest.TestCase):
         self.assert_consistent(graph)
 
     def test_native_route_fingerprints(self):
-        # Digests of the three observed attempts, including link order and float32s.
+        # The last two cover an isolated one-metre edge and a bisector that
+        # rounds differently if evaluated with double precision.
         for seed, digest in (
                 (0x2392a894, "2661a6475c3d8253dbe862d7f24f953a778db03fb4e4db9a98941fbd8faa31d9"),
                 (0x5ef27d97, "89b8d235582f2f54a699aff0f846c4808962790f54cf039890a330fc6f96fcf6"),
-                (0xa587eaa0, "e143b32fe881dfd4accea229f7b6b3c78afdf6e4b42df777171884a880511153")):
+                (0xa587eaa0, "e143b32fe881dfd4accea229f7b6b3c78afdf6e4b42df777171884a880511153"),
+                (0xee05357e, "f83f4b658936826c1e17483f4619ec8c298220bd1d3d68a1b47e11e7b4b6eafe"),
+                (0x65fe85cc, "471b700793e049a856076f28bf90c6239bbde253132abe6dfd4626857a32abbf")):
             with self.subTest(seed=seed):
                 p = predict_routes(seed, mission_fraction=.38, margin=174)
                 graph = build_diagram(p["sites"], p["bounds"], routes=True)
@@ -138,6 +142,24 @@ class TestVoronoi(unittest.TestCase):
         heights = cell_heights(seed, region, sites, [0] + [-.5] * 18, points, 2.)
         digest = hashlib.sha256(heights.astype("<f4").tobytes()).hexdigest()
         self.assertEqual(digest, "43a887c8ba0c2d4996a8db80ccb97e1464c2f52c9514fe1aa34705f5294981b8")
+        graph = fine_mesh(routes, paths, [sites])
+        self.assertEqual((len(graph.vertices), len(graph.edges)), (67, 98))
+        sha = hashlib.sha256(np.asarray(graph.vertices, "<f4").tobytes())
+        for links in graph.cells:
+            sha.update(struct.pack("<I", len(links)))
+            for idx in links:
+                edge = graph.edges[idx]
+                sha.update(struct.pack("<II4f", *edge.vertices, *edge.points[0], *edge.points[1]))
+        self.assertEqual(sha.hexdigest(), "854fe88818382fa10d2eb3fb45349f36db0de3bea5bcce0e74172d6ea747574e")
+
+    def test_first_in_range_incident_cell_claims_each_vertex(self):
+        graph = build_diagram([(2, 3), (8, 3)], (0, 10), routes=True)
+        sites = [[point] for point in graph.sites]
+        left, right = _incident_vertices(sites, graph, [True, True])
+        self.assertEqual((len(left), len(right)), (4, 2))
+        left, right = _incident_vertices(sites, graph, [False, True])
+        self.assertEqual((len(left), len(right)), (0, 4))
+        self.assertTrue(all(graph.vertices[i][0] >= 5 for i in right))
 
     def test_diagnostic_detects_different_geometry_and_link_order(self):
         graph = build_diagram([(2, 2), (8, 3), (3, 7), (9, 8), (5, 9)], (0, 10), routes=True)

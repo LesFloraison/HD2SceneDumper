@@ -49,13 +49,13 @@ def sample_mask(texture, xy, *, world=2048):
         raise ValueError("Expected an R8 lookup texture and positive world size")
     h, w = texture.shape
     uv = np.clip(np.asarray(xy, F).reshape(-1, 2) / F(world), 0, 1)
-    px, py = uv[:, 0]*F(w-1), uv[:, 1]*F(h-1)
+    px, py = uv[:, 0]*F(w-1), (F(1)-uv[:, 1])*F(h-1)
     i, j = px.astype(np.int32), py.astype(np.int32)
-    k, row = np.minimum(i+1, w-1), h-1-j
+    k = np.minimum(i+1, w-1)
     fx, fy = px-i.astype(F), py-j.astype(F)
     data = texture.astype(F) / F(255)
 
     def line(y):
         return data[y, i]*(F(1)-fx) + data[y, k]*fx
 
-    return line(row)*(F(1)-fy) + line(np.maximum(row-1, 0))*fy
+    return line(j)*(F(1)-fy) + line(np.minimum(j+1, h-1))*fy

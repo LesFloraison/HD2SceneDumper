@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+from numpy import float32 as f32
 
 
 Point = tuple[float, float]
@@ -61,14 +62,107 @@ def _clip(polygon, site, other, index):
     return result
 
 
-def _on_border(point, site, other, lo, hi):
-    """Evaluate the normalized bisector at the frame, with native float32 rounding."""
-    x, y = map(np.float32, site)
-    dx, dy = np.float32(other[0]) - x, np.float32(other[1]) - y
-    half = np.float32(.5)
+def _line(site, other):
+    x, y = site
+    dx, dy = other - site
+    half = f32(.5)
     c = dx * (x + half * dx) + dy * (y + half * dy)
     scale = dx if abs(dx) > abs(dy) else dy
-    a, b, c = dx / scale, dy / scale, c / scale
+    return dx / scale, dy / scale, c / scale
+
+
+def _circumcenter(lines, sites, triangle, approximate):
+    """+C0FD50. Find the disappearing arc via the cyclic order from +Y."""
+    x, y = approximate
+    left, middle, right = sorted(triangle, key=lambda i: math.atan2(
+        float(sites[i, 0]) - x, float(sites[i, 1]) - y) % math.tau)
+    for side in (left, right):
+        i, j = sorted((side, middle))
+        if (i, j) not in lines:
+            lines[i, j] = _line(sites[i], sites[j])
+    a, b, c = lines[min(left, middle), max(left, middle)]
+    d, e, f = lines[min(right, middle), max(right, middle)]
+    den = a*e - b*d
+    if not den:
+        return f32(x), f32(y)
+    return (c*e - b*f) / den, (a*f - c*d) / den
+
+
+def clipped_rings(points, rectangle):
+    """Float32 projected edge endpoints for a Y/X sorted route or fine diagram."""
+    lo, bottom, hi, top = rectangle
+    frame = [(lo, bottom, -1), (hi, bottom, -1), (hi, top, -1), (lo, top, -1)]
+    sites = np.asarray(points, f32)
+    polygons, lines = [], {}
+    for i, site in enumerate(points):
+        polygon = frame
+        # Stop when the entire polygon lies closer to i than any remaining site.
+        delta = sites - sites[i]
+        dist = np.sum(delta*delta, axis=1)
+        radius2 = math.inf
+        for n in np.argsort(dist):
+            j = int(n)
+            if j == i:
+                continue
+            if dist[j] > radius2 * 4.01:
+                break
+            polygon = _clip(polygon, site, points[j], j)
+            radius2 = max((x-site[0])**2 + (y-site[1])**2 for x, y, _ in polygon)
+        polygons.append(polygon)
+        for _, _, j in polygon:
+            if j > i:
+                lines[i, j] = _line(sites[i], sites[j])
+    centers = {}
+    for i, polygon in enumerate(polygons):
+        ring = []
+        first = (math.inf, 0)
+        for k, (x, y, j) in enumerate(polygon):
+            previous = polygon[k-1]
+            if j < 0:
+                ring.append((0, -1, tuple(map(f32, previous[:2])), (f32(x), f32(y))))
+                continue
+            following = polygon[(k+1) % len(polygon)]
+            a, b, c = lines[min(i, j), max(i, j)]
+            ends = []
+            for (u, v), neighbor in ((previous[:2], previous[2]), ((x, y), following[2])):
+                if neighbor >= 0:
+                    tri = tuple(sorted((i, j, neighbor)))
+                    if tri not in centers:
+                        centers[tri] = _circumcenter(lines, sites, tri, (u, v))
+                    u, v = centers[tri]
+                    if a == 1:
+                        u = c - b*v
+                    else:
+                        v = c - a*u
+                elif u in (lo, hi) and b:
+                    u = f32(u)
+                    v = (c - a*u) / b
+                elif a:
+                    v = f32(v)
+                    u = (c - b*v) / a
+                ends.append((f32(u), f32(v)))
+            p, q = _oriented(*ends, points[min(i, j)], points[max(i, j)])
+            angle = math.atan2(float(p[1] + q[1]) * .5 - points[i][1],
+                               float(p[0] + q[0]) * .5 - points[i][0]) % math.tau
+            first = min(first, (angle, len(ring)))
+            ring.append((angle, j, p, q))
+        for k, (_, j, p, q) in enumerate(ring):
+            if j >= 0:
+                continue
+            for previous, other in ((True, ring[k-1]), (False, ring[(k+1) % len(ring)])):
+                if other[1] < 0:
+                    continue
+                if previous:
+                    p = min(other[2:], key=lambda pt: math.dist(p, pt))
+                else:
+                    q = min(other[2:], key=lambda pt: math.dist(q, pt))
+            ring[k] = 0, -1, p, q
+        yield ring[first[1]:] + ring[:first[1]]
+
+
+def _on_border(point, site, other, lo, hi):
+    """Evaluate the normalized bisector at the frame, with native float32 rounding."""
+    a, b, c = _line(np.asarray(site, f32), np.asarray(other, f32))
     px, py = map(np.float32, point)
     if px in (lo, hi) and b:
         py = (c - a * px) / b
@@ -160,8 +254,12 @@ def build_diagram(sites, bounds, *, routes=False) -> Diagram:
             lo <= x <= hi and lo <= y <= hi for x, y in points):
         raise ValueError("Expected nonempty, distinct sites within the square")
     points.sort(key=lambda p: (p[1], p[0]))
-    array = np.asarray(points, dtype=np.float64)
-    rings = [_ring(points, array, i, lo, hi) for i in range(len(points))]
+    if routes:
+        rings = [[(tuple(map(float, a)), tuple(map(float, b)), j) for _, j, a, b in row]
+                 for row in clipped_rings(points, (lo, lo, hi, hi))]
+    else:
+        array = np.asarray(points, dtype=np.float64)
+        rings = [_ring(points, array, i, lo, hi) for i in range(len(points))]
     vertices = []
     lookup = {}
     if not routes:
@@ -173,7 +271,7 @@ def build_diagram(sites, bounds, *, routes=False) -> Diagram:
         vertices = list(reversed(lookup))
         lookup = {v: i for i, v in enumerate(vertices)}
 
-    def vertex(point):
+    def vertex(point, limit):
         if point in lookup:
             return lookup[point]
         if not routes:
@@ -181,7 +279,7 @@ def build_diagram(sites, bounds, *, routes=False) -> Diagram:
         # +FD0751..+FD0A1D. Weld integer sites at squared distance < 1.21.
         x, y = point
         for candidate in ((x - 1, y), (x, y - 1), (x, y + 1), (x + 1, y)):
-            if candidate in lookup:
+            if candidate in lookup and lookup[candidate] < limit:
                 return lookup[candidate]
         lookup[point] = len(vertices)
         vertices.append(point)
@@ -201,7 +299,10 @@ def build_diagram(sites, bounds, *, routes=False) -> Diagram:
             a, b = _endpoint(a, routes), _endpoint(b, routes)
             if a == b:
                 continue
-            p, q = vertex(a), vertex(b)
+            # Both nearest-vertex searches precede insertion at +FD0751.
+            # A short edge with two new endpoints retains both vertices.
+            limit = len(vertices)
+            p, q = vertex(a, limit), vertex(b, limit)
             if p == q:
                 continue
             cells = []
