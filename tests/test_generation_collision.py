@@ -78,8 +78,12 @@ class CollisionTests(unittest.TestCase):
         units = [dict(hash="stone", meshes=1, pose=np.eye(4).ravel())]
         xyz = [[0, 0, 10], [0, 0, 600], [0, 0, -600]]
         with patch("generation_collision._load", return_value={"stone": [first, last]}):
-            z = rock_heights({}, units, xyz)
+            z, limits = rock_heights({}, units, xyz, fractions=True)
             np.testing.assert_array_equal(z, [6.25-2.**-15, -np.inf, -np.inf])
+            self.assertAlmostEqual(limits[0], .50375, delta=1.e-7)
+            np.testing.assert_array_equal(limits[1:], [1., 1.])
+            with self.assertRaises(ValueError):
+                rock_heights({}, units, [[1, 2]], fractions=True)
             z = rock_contacts({}, units, xyz, [0., 7., 8.])
             np.testing.assert_array_equal(z, [6.25-2.**-15, 7., 8.])
         with patch("generation_collision._load", return_value={"stone": [last]}):

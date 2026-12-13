@@ -23,6 +23,15 @@ class ContactTests(unittest.TestCase):
         hits = terrain_contact(height, [[.125, -.125, 22], [-.125, .125, 22], [0, 0, 20]])
         np.testing.assert_array_equal(hits, [21.857666015625, 20.3328857421875, 20.3328857421875])
 
+    def test_prior_hit_clips_the_tested_segment(self):
+        height = np.full((4096, 4096), 34000, "<u2")
+        points = [[0, 0, 20]]*3
+        result = terrain_contact(height, points, limit=[1., .51, .49])
+        np.testing.assert_array_equal(result, [18.806396484375, 18.8065185546875, -np.inf])
+        for invalid in ([.2], [1., 1., 0.], [1., np.nan, 1.], [1., 2., 1.]):
+            with self.assertRaises(ValueError):
+                terrain_contact(height, points, limit=invalid)
+
     def test_segment_miss_and_validation(self):
         height = np.zeros((4096, 4096), "<u2")
         np.testing.assert_array_equal(terrain_contact(height, [[0, 0, 100]]), [100])

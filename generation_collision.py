@@ -226,12 +226,15 @@ def _cast(planes, path, pose, xyz, limit):
     return fraction, z
 
 
-def rock_heights(settings, units, xy):
+def rock_heights(settings, units, xy, *, fractions=False):
     """Return stone Z or -inf. XY casts an infinite line, XYZ the game's segment."""
     points = np.asarray(xy, float)
     if points.ndim != 2 or points.shape[1] not in (2, 3) or not np.isfinite(points).all():
         raise ValueError("Expected finite XY or XYZ points")
+    if fractions and points.shape[1] != 3:
+        raise ValueError("Segment fractions require XYZ points")
     xy = points[:, :2]
+    closest = np.ones(len(xy), np.float32)
     result = np.full(len(xy), -np.inf, np.float32)
     candidates = []
     for unit in units:
@@ -257,8 +260,9 @@ def rock_heights(settings, units, xy):
                 hit = _cast(planes, path, pose, points[j], limits.get(j, np.float32(1)))
                 if hit is not None:
                     limits[j], z = hit
-                    result[j] = max(result[j], z)
-    return result
+                    if 0 < limits[j] <= closest[j]:
+                        result[j], closest[j] = z, limits[j]
+    return (result, closest) if fractions else result
 
 
 def rock_contacts(settings, units, xy, terrain_z):

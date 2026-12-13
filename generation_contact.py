@@ -57,13 +57,22 @@ def _reciprocal(distance):
     return (np.float32(2)-distance*estimate)*estimate
 
 
-def terrain_contact(height, xyz):
+def terrain_contact(height, xyz, *, limit=None):
     """Vertical contact of a marker with the final heightfield, in world metres.
 
     Each segment spans 500 m either side of the source Z. If it misses,
-    preserve that Z. Other scene shapes are outside this terrain-only query.
+    preserve that Z. A prior hit can limit the tested fraction. With a
+    limit, a miss returns -inf for composition with the prior hit.
     """
     x, y, z = _validate(height, xyz, 3).T
+    if limit is None:
+        fraction_cap, miss = np.float32(1), z
+    else:
+        fraction_cap = np.asarray(limit, np.float32)
+        if (fraction_cap.shape != z.shape or not np.isfinite(fraction_cap).all()
+                or np.any((fraction_cap <= 0) | (fraction_cap > 1))):
+            raise ValueError("Expected one positive segment fraction up to 1 per point")
+        miss = np.float32(-np.inf)
     c = _terrain_cosine()
     # Body origin (-1023.75, 1023.75, -500), local Y up. Transform
     # the origin and direction separately to retain the rounded rotation.
@@ -96,8 +105,12 @@ def terrain_contact(height, xyz):
         dy = origin-np.where(north, nw, se)
         dz = depth*2-j.astype(np.float32)-corner
         start = dx+dy+dz*nz
-        end = dx+(dy+delta)+(dz+drift*2)*nz
-        return start*_reciprocal(start-end)
+        end = dx+(dy+delta*fraction_cap)+(dz+drift*2*fraction_cap)*nz
+        # The triangle is tested on the shortened segment. Map its local
+        # fraction back to the full ray before reconstructing the hit.
+        distance = start-end
+        inv = _reciprocal(np.where(distance > 0, distance, np.float32(1)))
+        return np.where(distance > 0, start*inv*fraction_cap, np.float32(-1))
 
     # A very small drift can cross a cell edge. Resolve the face at
     # the first estimated contact, then evaluate the original segment.
@@ -105,4 +118,4 @@ def terrain_contact(height, xyz):
     fraction = intersection(depth+drift*fraction)
     hit = origin+delta*fraction
     world = (hit+c*(depth+drift*fraction))-500
-    return np.where((fraction >= 0) & (fraction <= 1), world, z)
+    return np.where((fraction >= 0) & (fraction <= fraction_cap), world, miss)
