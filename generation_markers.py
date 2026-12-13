@@ -4,7 +4,7 @@ import numpy as np
 from decal_bindings import _pose
 from generation_alignment import _scale, quaternion
 from generation_caches import CACHE_MARKER, cache_props
-from generation_contact import surface_height
+from generation_contact import terrain_contact
 from generation_entities import _models
 from generation_samples import SAMPLE_MARKERS, allocate_samples
 from generation_transforms import matrix
@@ -78,7 +78,7 @@ def marker_units(settings, units, first_id=None, *, height=None, fields=None, se
     if height is not None:
         ground = np.array([r[1] for r in rows], bool)
         if ground.any():
-            poses[ground, 3, 2] = surface_height(height, poses[ground, 3, :2])
+            poses[ground, 3, 2] = terrain_contact(height, poses[ground, 3, :3])
     result = []
     for i, (resource, _, marker_id, _) in enumerate(rows):
         nodes, meshes = metadata[resource]

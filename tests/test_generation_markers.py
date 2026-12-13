@@ -29,7 +29,7 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual((a["marker_id"], b["marker_id"]), (3, 5))
         self.assertEqual(a["pose"], item(3, "")["pose"])
         self.assertEqual(units[0]["pose"][0], 2.)
-        self.assertEqual(b["pose"][12:], [4., -6., 500., 1.])
+        self.assertEqual(b["pose"][12:], [4., -6., 499.9996337890625, 1.])
         self.assertEqual((a["meshes"], b["meshes"]), (21, 8))
         self.assertEqual(units[1]["pose"][14], 15.)
         with self.assertRaises(ValueError):
