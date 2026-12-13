@@ -51,6 +51,36 @@ class EnvironmentSettingsTest(unittest.TestCase):
         json.dumps(result, allow_nan=False)
         return result
 
+    def test_generated_uses_own_sky_and_checks_its_light_and_disc(self):
+        self.write_capture(self.tod)
+        self.scene["source"] = "independent_generation"
+        path = self.root / "sky.json"
+        sky = dict(version=1, source="planet_settings", time_of_day_resolved=False,
+                   atmosphere=dict(mie_beta=21., rayleigh_beta=[6., 12., 25.], mie_height=1100., sky_phase_g=.75))
+        path.write_text(json.dumps(sky))
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertEqual(light["direction_source"], "preview")
+        self.assertNotIn("sun_color_linear", env)
+        self.assertEqual(env["components"]["atmosphere"][0]["scattering"]["mie_height_km"], 1.1)
+        color = [30., 20., 10., 1.]
+        sky.update(time_of_day_resolved=True, sun_light_direction=self.axis, atmosphere_light_direction=self.axis,
+                   flare_light_direction=self.axis, sun_angular_size=self.radius, sun_light_color=color,
+                   atmosphere_light_color=color)
+        path.write_text(json.dumps(sky))
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertEqual(light["direction_source"], "computed_planetary_orbits")
+        self.assertFalse(light["photometry_captured"])
+        self.assertEqual(light["sun_unit"], 16)
+        self.assertEqual(light["sun_direction"], [0, .8, -.6])
+        self.assertEqual(env["sun_color_linear"], color[:3])
+        self.assertAlmostEqual(env["sun_angular_diameter_degrees"], 2*math.degrees(math.asin(.03)))
+        for bad in (dict(sun_angular_size=-1), dict(flare_light_direction=[0, 1, 0]),
+                    dict(source="main_world_shading_environment"), dict(sun_light_color=[0]*4),
+                    dict(sun_light_direction=[]), dict(atmosphere={})):
+            path.write_text(json.dumps(dict(sky, **bad)))
+            with self.assertRaises(ValueError):
+                resolve_lighting(self.root, self.scene)
+
     def test_hdr_sun_and_radius_in_milliradians(self):
         result = self.decode(self.tod)
         self.assertEqual(result["sun_color_linear"], [61., 46., 34.])

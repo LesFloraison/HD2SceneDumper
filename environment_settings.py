@@ -516,8 +516,52 @@ def resolve_environment(source, sun):
     return result
 
 
+def resolve_generated_environment(source):
+    """Read computed planet parameters without treating them as a CPU capture."""
+    path = Path(source) / "sky.json"
+    if not path.is_file():
+        return {}
+    sky = json.loads(path.read_bytes())
+    if (not isinstance(sky, dict) or sky.get("version") != 1 or sky.get("source") != "planet_settings"
+            or type(sky.get("time_of_day_resolved")) is not bool or not isinstance(sky.get("atmosphere"), dict)):
+        raise ValueError("Invalid independent sky metadata")
+    row = dict(values={k: v for k, v in sky["atmosphere"].items() if k != "phases"})
+    _scattering_units(row)
+    if "scattering" not in row:
+        raise ValueError("Invalid independent atmosphere coefficients")
+    components = dict(atmosphere=[row])
+    result = dict(source="planet_settings", absolute_photometry_verified=False,
+                  final_render_verified=False, components=components)
+    if not sky["time_of_day_resolved"]:
+        return result
+    values = {k: sky[k] for k in _BINDINGS["time_of_day_utility"][2] if k in sky}
+    for key in ("sun_light_direction", "atmosphere_light_direction", "flare_light_direction"):
+        axis = values.get(key)
+        if not _vector(axis, 3) or abs(math.hypot(*axis)-1) > 1e-5:
+            raise ValueError(f"Invalid independent light direction {key}")
+    color = values.get("sun_light_color")
+    radius = values.get("sun_angular_size")
+    if (not _vector(color, 4) or min(color[:3]) < 0 or max(color[:3]) <= 0
+            or values.get("atmosphere_light_color") != color
+            or not _number(radius) or not 0 < radius < math.pi*500):
+        raise ValueError("Invalid independent daylight color or angular radius")
+    components["time_of_day_utility"] = [dict(values=values)]
+    result.update(sun_color_linear=color[:3], sun_angular_diameter_degrees=math.degrees(2*radius/1000))
+    return result
+
+
 def resolve_lighting(source, scene):
-    """Decode the CPU axes before matching the light and celestial units."""
+    """Verify computed or captured axes against their own light and celestial units."""
+    if scene.get("source") == "independent_generation":
+        environment = resolve_generated_environment(source)
+        rows = environment.get("components", {}).get("time_of_day_utility", [])
+        if not rows:
+            return dict(direction_source="preview", photometry_captured=False), environment
+        sun = resolve_sun(scene, rows[0]["values"])
+        if sun["direction_source"] != "light_source_and_time_of_day":
+            raise ValueError("Independent light and solar disc disagree with the computed sky")
+        sun["direction_source"] = "computed_planetary_orbits"
+        return sun, environment
     environment = resolve_environment(source, None)
     rows = environment.get("components", {}).get("time_of_day_utility", [])
     values = rows[0]["values"] if len(rows) == 1 else None

@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from check_capture import RECORD, grid, load
-from environment_settings import resolve_environment
+from environment_settings import resolve_environment, resolve_generated_environment
 
 
 POSITION_M = 0.001
@@ -192,8 +192,9 @@ def _scatter(a, b):
 
 
 def _sun(folder):
-    """Native CPU light before UE conversion. Never assume noon if unavailable."""
-    rows = resolve_environment(folder, None).get("components", {}).get("time_of_day_utility", [])
+    """Solar axis before UE conversion. Never assume noon if unavailable."""
+    env = resolve_generated_environment(folder) or resolve_environment(folder, None)
+    rows = env.get("components", {}).get("time_of_day_utility", [])
     if len(rows) != 1:
         return None
     values = rows[0]["values"]
