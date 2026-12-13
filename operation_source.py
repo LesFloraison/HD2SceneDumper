@@ -86,26 +86,36 @@ def derive_inputs(config, create, start, war, *, effects=None, mission_ms=None, 
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--create", required=True, type=Path, help="Operation_Create request")
-    parser.add_argument("--start", required=True, type=Path, help="Operation_Mission_Start request")
+def request_options(parser):
     parser.add_argument("--war", type=Path, help="Local backend executable or matching war JSON")
-    parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
     parser.add_argument("--effects", nargs="*", type=lambda s: int(s, 0), help="Explicit ordered game effect IDs")
     parser.add_argument("--mission-ms", type=int, help="Elapsed session time at mission start")
     parser.add_argument("--view-ms", type=int, help="Elapsed session time for the requested view")
     parser.add_argument("--active-slots", type=int, nargs="*", help="Occupied background slots at view time")
+
+
+def read_requests(create, start, options):
+    backend = options.war
+    if not backend:
+        settings = json.loads(Path(__file__).with_name("settings.json").read_bytes())
+        backend = Path(settings["game"]).parent/"app/backend/HellForge.LocalBackend.exe"
+    war = frozen_war(backend)
+    inputs = derive_inputs(GenerationConfig(options.config/"data"), json.loads(create.read_bytes()),
+                           json.loads(start.read_bytes()), war, effects=options.effects,
+                           mission_ms=options.mission_ms, view_ms=options.view_ms, slots=options.active_slots)
+    return inputs, war["status"]["time"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--create", required=True, type=Path, help="Operation_Create request")
+    parser.add_argument("--start", required=True, type=Path, help="Operation_Mission_Start request")
+    parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
+    request_options(parser)
     parser.add_argument("--output", required=True, type=Path, help="New directory for source, recipe and optional context")
     args = parser.parse_args()
     try:
-        backend = args.war
-        if not backend:
-            settings = json.loads(Path(__file__).with_name("settings.json").read_bytes())
-            backend = Path(settings["game"]).parent/"app/backend/HellForge.LocalBackend.exe"
-        inputs = derive_inputs(GenerationConfig(args.config/"data"), json.loads(args.create.read_bytes()),
-                               json.loads(args.start.read_bytes()), frozen_war(backend), effects=args.effects,
-                               mission_ms=args.mission_ms, view_ms=args.view_ms, slots=args.active_slots)
+        inputs, _ = read_requests(args.create, args.start, args)
         args.output.mkdir(parents=True)
         for key in ("recipe", "context", "source"):
             if key == "source" or key in inputs:

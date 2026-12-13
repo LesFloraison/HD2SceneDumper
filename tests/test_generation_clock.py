@@ -56,6 +56,11 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(result["view_elapsed_ms"], 1170)
         config = Mock()
         config.territory.return_value.u32.return_value = 0
+        exact = sky_inputs(config, dict(planet_settings=1, flag_c5=0), source)
+        self.assertEqual(exact, dict(territory_index=178, **clock_times(**self.frames)))
+        for invalid in (dict(view_elapsed_ms=100), dict(territory_index=-1), dict(active_sky_slots=[1, 1])):
+            with self.assertRaises(ValueError):
+                sky_inputs(config, dict(planet_settings=1, flag_c5=0), dict(source, **invalid))
         q = sky_inputs(config, dict(planet_settings=1, flag_c5=0), result)
         self.assertEqual(q["territory_index"], 178)
         for key, t in clock_times(**self.frames).items():

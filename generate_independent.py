@@ -19,6 +19,7 @@ from generation_sky import sky_context, sky_units
 from generation_terrain import synthesize, write_rasters
 from generation_visibility import annotate_visibility
 from generation_weather import weather_context
+from operation_source import read_requests, request_options
 from prepare_generation import verify_inputs
 from stingray_hash import id_string64
 
@@ -33,22 +34,34 @@ def sky_inputs(config, fields, context):
     """Convert the optional campaign clock and territory into planetary inputs."""
     if context is None:
         return {}
-    keys = {"war_time_at_start", "mission_start_elapsed_ms", "view_elapsed_ms", "territory_index"}
-    if (not isinstance(context, dict) or set(context) - {"active_sky_slots"} != keys or
-            any(type(context[k]) is not int or not 0 <= context[k] <= 0xffffffff for k in keys)):
-        raise ValueError("Expected uint32 territory, session war time and two elapsed millisecond values")
+    if isinstance(context, dict) and "frame_seconds" in context:
+        from generation_clock import clock_times
+        keys = {"war_time_at_start", "frame_seconds", "syncs",
+                "first_sky_frame", "synchronized_from_frame"}
+        if (set(context)-keys-{"territory_index", "active_sky_slots"} or
+                not (keys-{"synchronized_from_frame"}) <= context.keys()):
+            raise ValueError("Invalid frame clock fields")
+        times = clock_times(**{k: v for k, v in context.items() if k in keys})
+    else:
+        keys = {"war_time_at_start", "mission_start_elapsed_ms", "view_elapsed_ms", "territory_index"}
+        if (not isinstance(context, dict) or set(context) - {"active_sky_slots"} != keys or
+                any(type(context[k]) is not int or not 0 <= context[k] <= 0xffffffff for k in keys)):
+            raise ValueError("Expected uint32 territory, session war time and two elapsed millisecond values")
+        if context["view_elapsed_ms"] < context["mission_start_elapsed_ms"]:
+            raise ValueError("View precedes the requested mission")
+        origin = context["war_time_at_start"]
+        times = dict(war_seconds=origin+context["view_elapsed_ms"]/1000,
+                     sky_start_seconds=origin+context["mission_start_elapsed_ms"]/1000)
     slots = context.get("active_sky_slots", [])
     if (not isinstance(slots, list) or any(type(n) is not int or n not in range(4) for n in slots)
             or len(set(slots)) != len(slots)):
         raise ValueError("Expected unique background player slots in the range 0 to 3")
-    index = context["territory_index"]
-    if config.territory(fields["planet_settings"], index).u32(0x78) != fields["flag_c5"]:
+    index = context.get("territory_index")
+    if type(index) is not int or not 0 <= index <= 0xffffffff:
+        raise ValueError("Expected a uint32 territory index")
+    if int(config.territory(fields["planet_settings"], index).u32(0x78) != 0) != fields["flag_c5"]:
         raise ValueError("Territory disagrees with F3FB region flag")
-    if context["view_elapsed_ms"] < context["mission_start_elapsed_ms"]:
-        raise ValueError("View precedes the requested mission")
-    origin = context["war_time_at_start"]
-    return dict(territory_index=index, war_seconds=origin+context["view_elapsed_ms"]/1000,
-                sky_start_seconds=origin+context["mission_start_elapsed_ms"]/1000)
+    return dict(territory_index=index, **times)
 
 
 def _water(config, fields, row):
@@ -162,7 +175,7 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
 
 
 def run(seed, config_dir, settings, tools, output, *, intermediates=False, density_tier=2, context=None,
-        forge_credits_chance=30):
+        forge_credits_chance=30, operation=None):
     fields = decode_seed(seed)
     inventory = verify_inputs(config_dir)
     config = GenerationConfig(config_dir / "data")
@@ -204,13 +217,39 @@ def run(seed, config_dir, settings, tools, output, *, intermediates=False, densi
                   attempts=[r["seed"] for r in rows], effective_seed=row["seed"], density_tier=density_tier,
                   sha256=hashes, terrain_patches=len(terrain.patches), levels=terrain.levels["level_count"],
                   **counts)
+    if operation is not None:
+        report["operation"] = operation
     _write(output / "independent.json", report)
     return report
 
 
+def scene_inputs(args):
+    context = json.loads(args.context.read_bytes()) if args.context else None
+    if args.seed is not None:
+        if any(v is not None for v in (args.war, args.effects, args.mission_ms, args.view_ms, args.active_slots)):
+            raise ValueError("War and request options require --requests")
+        return load_seed(args.seed), context, None
+    inputs, origin = read_requests(*args.requests, args)
+    if args.context is not None:
+        if "context" in inputs:
+            raise ValueError("Supply either --context or the elapsed time options")
+        if (not isinstance(context, dict) or context.get("territory_index") != inputs["territory_index"]
+                or context.get("war_time_at_start") != origin):
+            raise ValueError("Clock context disagrees with the request territory or war time")
+    else:
+        context = inputs.get("context")
+    # Allowlist only derived public mission parameters. Never copy request bodies.
+    operation = {k: inputs[k] for k in ("recipe", "effects_source", "planet_index", "territory_index")}
+    return inputs["seed"], context, operation
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seed", required=True, help="Operation recipe JSON, F3FB string or fields JSON")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--seed", help="Operation recipe JSON, F3FB string or fields JSON")
+    source.add_argument("--requests", nargs=2, type=Path, metavar=("CREATE", "START"),
+                        help="Operation_Create and Operation_Mission_Start JSON bodies")
+    request_options(parser.add_argument_group("Options for --requests"))
     parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
     parser.add_argument("--context", type=Path, help="Optional territory and clock input JSON for the sky")
     parser.add_argument("--tools", type=Path, default=Path("build"))
@@ -227,10 +266,14 @@ def main():
     output = args.output.resolve()
     if output.exists():
         parser.error("Choose a new output directory")
-    report = run(load_seed(args.seed), args.config, settings, args.tools, output,
+    try:
+        seed, context, operation = scene_inputs(args)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.error(str(exc))
+    report = run(seed, args.config, settings, args.tools, output,
                  intermediates=args.intermediates, density_tier=args.density_tier,
                  forge_credits_chance=args.forge_credits_chance,
-                 context=json.loads(args.context.read_text(encoding="utf-8-sig")) if args.context else None)
+                 context=context, operation=operation)
     print(json.dumps(report, indent=2))
     if args.ue or args.prepare_only:
         from export_scene import run as export

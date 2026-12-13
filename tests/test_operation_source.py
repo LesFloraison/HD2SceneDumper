@@ -2,8 +2,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from generate_independent import scene_inputs
 from generation_seed import load_seed
 from operation_source import derive_inputs, frozen_war
 
@@ -47,6 +49,34 @@ class OperationSourceTest(unittest.TestCase):
         self.create["operations"].append(self.operation)
         with self.assertRaisesRegex(ValueError, "one record"):
             derive_inputs(*self.args, effects=[])
+
+    def test_direct_request_input_and_context_provenance(self):
+        with tempfile.TemporaryDirectory() as temp, patch("operation_source.GenerationConfig",
+                                                        return_value=self.config):
+            create, start, war, clock = (Path(temp)/(k+".json") for k in ("create", "start", "war", "clock"))
+            for path, data in ((create, self.create), (start, self.start), (war, self.war)):
+                path.write_text(json.dumps(data))
+            args = SimpleNamespace(seed=None, requests=[create, start], context=None, config=Path(temp),
+                                   war=war, effects=None, mission_ms=201197, view_ms=245776, active_slots=[0])
+            seed, context, operation = scene_inputs(args)
+            expected = derive_inputs(*self.args, mission_ms=201197, view_ms=245776, slots=[0])
+            self.assertEqual(seed, expected["seed"])
+            self.assertEqual(context, expected["context"])
+            self.assertEqual(operation["recipe"], expected["recipe"])
+            self.assertNotIn("omitted", json.dumps(operation))
+            args.context = clock
+            clock.write_text(json.dumps(context))
+            with self.assertRaisesRegex(ValueError, "either"):
+                scene_inputs(args)
+            args.mission_ms = args.view_ms = args.active_slots = None
+            self.assertEqual(scene_inputs(args), (seed, context, operation))
+            for key in ("territory_index", "war_time_at_start"):
+                clock.write_text(json.dumps(dict(context, **{key: 0})))
+                with self.assertRaisesRegex(ValueError, "disagrees"):
+                    scene_inputs(args)
+            args.seed = seed
+            with self.assertRaisesRegex(ValueError, "require --requests"):
+                scene_inputs(args)
 
     def test_inconsistent_or_incomplete_requests(self):
         for values in (dict(view_ms=200), dict(mission_ms=100, view_ms=0),
