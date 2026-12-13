@@ -25,7 +25,7 @@ _NAMES = {dl_hash(name): name for name in (
     "RouteSettings", "ScenarioSettings", "PlanetRegionSettings",
     "ZoneSettings", "TerritoryCell", "TerritoryEdge", "SavedPlanetTerritoryGraph",
     "SolarSystemObjectTypes", "SolarSystemSettings", "EnvironmentSettings",
-    "PackageLayerTagIndirection", "PlanetOverrideSettings", "SkySettings", "WeatherSettings",
+    "PackageLayerTagIndirection", "PlanetOverrideSettings", "SkySettings", "WeatherSettings", "WeatherColorSets",
     "DestructionSettings", "DestructionTemplates", "DestructionHashMap",
 )}
 _NULL = 0xffffffffffffffff

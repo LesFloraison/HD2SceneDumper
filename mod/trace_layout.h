@@ -29,6 +29,7 @@ static void export_generation_config(const HfApi *api, const fs::path &folder) {
         "generated_location_groups.dl_bin", "generated_satellite_groups.dl_bin",
         "generated_stamp_settings.dl_bin", "dl_library.dl_typelib",
         "generated_sky_settings.dl_bin", "generated_weather_settings.dl_bin",
+        "generated_weather_color_set_settings.dl_bin",
         "generated_environment_settings.dl_bin", "generated_solar_system_settings.dl_bin",
         "generated_layer_package_indirection_settings.dl_bin"
     }) {
