@@ -13,14 +13,23 @@ _SCATTER = {  # PS 0xd622685d
     "0x5d9cea2ac2211853",  # bug cluster
     "0xe5f466a93294a7af", "0x64ff7b1551df0566", "0x046e7e3888621796",  # snowy berry, pine and bark
     "0xc102e8e1a4e4e0e2", "0x9b46d04b61985737",  # snowy branches and frozen flowers
+    # Planet replacements with the same compiled pixel program (25480438).
+    "0x03fb5f5c896cc7df", "0x253c85b9eb5e91d9", "0x25cbc71839494daf", "0x26ff7cdeba76a685",
+    "0x54fc9998414603c4", "0x8db54fb5902cdfb6", "0x98431909d906dafa", "0x9c941e7b6f6a01e7",
+    "0xa1515ade8de0763e", "0xd6f5bd4bd8f0c29c", "0xe6282fbe4a963406", "0xef62d5b9c3425e54",
+    "0xf1e3f8ee45d13c8d",
 }
 _BUSH = {
     # PS 0xcd8099aa
     "0x1fa306b6eec6f68f", "0x1717af61077dedfd",  # heather and pine atlases
     "0xe2fe87c6bae113a1", "0x6163ebc13383a1fa",  # spore cluster, bug goo
     "0x179805dda1288663", "0x3551065a732c93f5", "0x03de26d406621a87",  # colony plastic bush and bark
+    "0x0caf1613f0cc08a2", "0x2560068e8e857530", "0x2e0751fc2b61db94", "0x468d8a7b81a82498",
+    "0x47023938afb6a23c", "0x681bfe78ace6ae80", "0xc8e4b34939881dda", "0xe4367a00150da604",
     # PS 0xa6fcf827
     "0x6a455be89d1f98b4", "0x2875c594059a0cec",  # heather and pine bark
+    "0x1c055875571e3a7f", "0x8dba0300c14352fe", "0x90cccfe57ae80066", "0xd38610c33f30236e",
+    "0xe3f1badca1b8d970", "0xed5b3d0b126c1c16",
 }
 _PEBBLE = {  # PS 0x0802c350
     "0xa475eab91492a3eb", "0x2175d89f335fad99", "0x78ad54fd30d7f4ae", "0x550d6bd70fd1c9f8",

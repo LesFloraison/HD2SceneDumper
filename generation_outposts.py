@@ -1,6 +1,10 @@
 """Standalone initial outpost placement, HD2 build 25480438, operation 130."""
-from generation_locations import Location, Random, allowed_map, eligible, rotation, subregions
+from collections import Counter
+
+from generation_config import OUTPOST_MISSIONS
+from generation_locations import Location, LocationFilter, Random, rotation, subregions
 from generation_locations import retry_scale, retry_weights
+from generation_mission_rules import LEGACY_MODIFIERS
 from mission_objectives import _f32
 
 
@@ -19,52 +23,78 @@ _SECONDARY = (
 _FOUR_REQUIRED = {0xCB37DE71, 0xE4D3D6FA, 0x92944663}
 
 
-def _counts(fields, secondary=False):
+def _counts(fields, secondary=False, *, config=None):
     difficulty = fields["difficulty"]
-    if (fields["race"] != 3 or fields["mission_kind"] != 1 or
-            not 1 <= difficulty <= len(_COUNTS)):
-        raise ValueError("Only ordinary race 3 outpost counts are implemented")
-    if secondary:
-        return list(_SECONDARY[difficulty - 1])
-    counts = list(_COUNTS[difficulty - 1])
-    if _FOUR_REQUIRED.intersection(fields["objective_ids"]):
+    race = fields["race"]
+    if (race not in (2, 3, 4) or fields["mission_kind"] not in OUTPOST_MISSIONS or
+            type(difficulty) is not int or difficulty < 1):
+        raise ValueError("Expected a supported outpost mission and difficulty")
+    row = config.difficulty(difficulty) if config is not None else None
+    if row is not None:
+        offset = (0x84 if secondary else 0x34) + 0x10 * race
+        counts = [row.u32(offset + i*4) for i in range(4)]
+    else:
+        if race != 3 or difficulty > len(_COUNTS):
+            raise ValueError("Missing faction outpost quotas. Prepare the static mission rules")
+        counts = list((_SECONDARY if secondary else _COUNTS)[difficulty-1])
+    modifiers = getattr(config, "mission_modifiers", None) or LEGACY_MODIFIERS
+    modifier = modifiers.get(fields["mission_kind"])
+    if modifier and modifier.outposts != 1.:
+        # +F7DA1E..+F7DB5C. Round the scaled combined count to
+        # nearest, ties up. Cycle populated tiers, reserving the top
+        # tier in the first pass. The objective minimum is applied later.
+        total = sum(counts)
+        extra = int(_f32(total * modifier.outposts) + .5) - total
+        if extra < 0:
+            raise ValueError("Unexpected outpost quota reduction")
+        tiers = [i for i in range(4 if secondary else 3) if counts[i]]
+        if extra and not tiers:
+            raise ValueError("No eligible outpost tier for the mission multiplier")
+        for i in range(extra):
+            counts[tiers[i % len(tiers)]] += 1
+    if not secondary and _FOUR_REQUIRED.intersection(fields["objective_ids"]):
         counts[0] += max(0, 4 - sum(counts))
     return counts
 
 
-def _choices(group, fields, settings, planet_type, subregion, flag_weight):
+def _choices(group, allowed):
     """+F7F014. Preserve catalogue order and original indices after filtering."""
-    maps = {r.u8(0): r.u16(2) for r in settings.array(0x180, 4)}
-    filters = {r.u32(0): r for r in settings.array(0x170, 0x38)}
     result = {tier: [] for tier in range(1, 5)}
     for category, row in enumerate(group.array(0x28, 0x18)):
         for index, v in enumerate(row.array(8, 0x1c8)):
-            if (not allowed_map(maps, fields["race"], planet_type, v)
-                    or not eligible(v, fields, filters, set(), subregion)):
+            if not allowed(v):
                 continue
-            if subregions(v) != (subregion,):
-                raise ValueError("Unsupported outpost flag mix")
-            # +F7F153..+F7F15C. Only one active LocationFlag on this map.
+            # +F7F153..+F7F15C. All build 25480438 outpost variants have
+            # one flag each. A mode can mix variants from several flags.
+            subregion, = subregions(v)
+            flag_weight = allowed.weights[subregion]
             weight = _f32(_f32(v.f32(0x68) * flag_weight) / flag_weight)
             if weight > 0:
-                result[v.u8(0x15e)].append((category, index, v.u64(8), weight))
+                result[v.u8(0x15e)].append((subregion, (category, index, v.u64(8), weight)))
     return result
 
 
+def _outpost_flags(rng, minima, taken):
+    # +F7EE06..+F7EFF0. The first pick spans all flags with a positive
+    # minimum. Until all are met, draw a single remaining flag per pick.
+    pending = [flag for flag, quota in minima.items() if taken[flag] < quota]
+    if not pending:
+        return set(minima)
+    if not taken:
+        return set(pending)
+    return {pending[rng.index(len(pending))]}
+
+
 def _generate(config, fields, seed, secondary):
-    counts = _counts(fields, secondary)
+    if fields["mission_kind"] in (2, 3):
+        return []
+    counts = _counts(fields, secondary, config=config)
     params = config.parameters(fields)
-    mode = config.mode_settings(fields)
     settings, = config.records("generation_settings")
-    active = [(i + 1, mode.f32(0xf0 + i * 4)) for i in range(5) if mode.f32(0xf0 + i * 4) > 0]
-    if params["map_type"] != 0 or len(active) != 1:
-        raise ValueError("Expected an ordinary map with one active outpost subregion")
-    subregion, weight = active[0]
-    if settings.u32(0xa4 + (subregion - 1) * 0x10) != 1:
-        raise ValueError("Unsupported minimum outposts per subregion")
-    planet_type = config.planet(fields["planet_settings"]).u32(0x2d0)
-    choices = _choices(config.locations[_GROUP], fields, settings, planet_type,
-                       subregion, weight)
+    allowed = LocationFilter(config, fields)
+    minima = {flag: settings.u32(0xa4 + (flag-1)*16) for flag in allowed.weights}
+    taken = Counter()
+    choices = _choices(config.locations[_GROUP], allowed)
     rng = Random(seed, "generate_outpost_locations")
     result = []
     center = params["world"] / 2
@@ -72,10 +102,16 @@ def _generate(config, fields, seed, secondary):
     for tier in range(4, 0, -1):
         if not counts[tier - 1]:
             continue
-        pool = retry_weights(choices[tier], config.stamps, scale)
         for _ in range(counts[tier - 1]):
             # +F7FEA8 rebuilds the whole candidate list, allowing repeat picks.
+            flags = _outpost_flags(rng, minima, taken)
+            options = [candidate for flag, candidate in choices[tier] if flag in flags]
+            if not options:
+                break
+            pool = retry_weights(options, config.stamps, scale)
             category, index, stamp_id, _weight = rng.weighted(pool, lambda c: c[3])
+            subregion = next(flag for flag, option in choices[tier] if option[:2] == (category, index))
+            taken[subregion] += 1
             angle = rotation(config.stamps[stamp_id], rng) if stamp_id and not secondary else 0.
             result.append(Location(_GROUP, category, index, center, center, 3, subregion,
                                    0x40, stamp_id, angle))

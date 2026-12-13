@@ -9,8 +9,9 @@ import numpy as np
 from generation_grid import predict_grid
 from generation_config import GenerationConfig
 from generation_height import TerrainFilter, apply_density, load_patches
-from generation_material import zone_lookup
+from generation_material import zone_lookup, zone_palette
 from generation_math import stamp_pose
+from generation_stamps import ordered_stamps
 from generation_voronoi import build_diagram
 
 
@@ -44,8 +45,9 @@ def layout_inputs(layout, seed):
     owners, zones = record["route_owners"], record["final_cell_types"]
     if not owners or not zones or not all(0 <= i < len(zones) for i in owners):
         raise ValueError("Invalid generated layout")
-    stamps = [dict(hash="0x"+r["stamp_id"], pose=stamp_pose(r["x"], r["y"], r["yaw"]))
-              for r in record["location_stamps"] + record.get("terrain_stamps", [])]
+    world = record.get("parameters", {}).get("world", 2048)
+    stamps = [dict(hash="0x"+r["stamp_id"], pose=stamp_pose(r["x"], r["y"], r["yaw"], world))
+              for r in ordered_stamps(record)]
     return [zones[i] for i in owners], stamps
 
 
@@ -89,17 +91,27 @@ def main():
             parser.error("Trace mode requires --seed")
         seed = args.seed
         labels, stamps = stage_inputs(args.inputs, seed)
+        world = 2048
+        bounds, sites = predict_grid()
     else:
         layout = json.loads(args.inputs.read_text(encoding="utf-8"))
         seed = layout["effective_seed"] if args.seed is None else args.seed
         labels, stamps = layout_inputs(layout, seed)
-        selection = TerrainFilter.from_config(GenerationConfig(args.config / "data"), layout["fields"])
-    bounds, sites = predict_grid()
+        config = GenerationConfig(args.config / "data")
+        params = config.parameters(layout["fields"])
+        world = params["world"]
+        bounds, sites = predict_grid(world, params["spacing"], params["fraction"])
+        overrides = config.resource_overrides(layout["fields"])["level"]
+        for stamp in stamps:
+            key = int(stamp["hash"], 16)
+            stamp["hash"] = f"0x{overrides.get(key, key):016x}"
+        selection = TerrainFilter.from_config(config, layout["fields"])
     grid = build_diagram(sites, bounds)
-    zone = zone_lookup(grid, labels, gpu=args.gpu)
+    zone = zone_lookup(grid, labels, world=world, gpu=args.gpu)
     settings = json.loads(args.settings.read_text(encoding="utf-8-sig"))
     patches = load_patches(stamps, settings, args.levels or args.config / "levels", selection=selection)
-    result = apply_density(zone, patches)
+    projection = args.gpu.with_name("generation_height_patch_gpu.exe") if args.gpu else None
+    result = apply_density(zone, patches, world=world, gpu=projection)
     if args.output:
         with args.output.open("xb") as stream:
             result.tofile(stream)
@@ -113,7 +125,14 @@ def main():
         from generation_scatter_check import compare as compare_scatter
         height = np.fromfile(args.scatter_rasters / "height.u16", dtype="<u2").reshape(result.shape)
         material = np.fromfile(args.scatter_rasters / "material.u32", dtype="<u4").reshape(result.shape)
-        scatter = generate(height, material, result)
+        palette = zone_palette(labels)
+        options = {}
+        if not traces:
+            from generation_scatter_tables import rules_for
+            fields = layout["fields"]
+            options.update(species_rules=rules_for(config, fields, palette, settings),
+                           active_filter=fields["race"], radius_m=params["fraction"]*params["world"]*.5)
+        scatter = generate(height, material, result, zone_palette=palette, **options)
         report["procedural"] = compare_scatter(scatter, args.reference)
         verified &= report["procedural"]["verified"]
     if args.reference:

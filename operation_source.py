@@ -65,7 +65,7 @@ def derive_inputs(config, create, start, war, *, effects=None, mission_ms=None, 
                   operation_settings_id=op["operationSettingsId"], planet_settings=settings,
                   flag_c5=int(cell.u32(0x78) != 0),
                   effect_ids=_no_effects(war, planet) if effects is None else effects)
-    fields = derive_fields(recipe)
+    fields = derive_fields(recipe, config=config)
     if fields["race"] != op["race"] or fields["planet_name_id"] != config.planet(settings).u32(8):
         raise ValueError("Operation faction or planet name disagrees with the static data")
     result = dict(recipe=recipe, seed=encode_seed(fields), fields=fields,

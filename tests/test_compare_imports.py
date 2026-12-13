@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,8 @@ class CompareImportsTest(unittest.TestCase):
         self.write(self.reference)
 
     def write(self, root, *, positions=(10, 10, 20), masked=(2,), helper=False, part="a",
-              heights=(1, 2, 3, 4), alpha=0, channel=1, stamp_hash="0x1234", verified=True, decals=None):
+              heights=(1, 2, 3, 4), alpha=0, channel=1, stamp_hash="0x1234", verified=True, decals=None,
+              road=None):
         level = "Mission_" + root.name
         folder = root / level
         folder.mkdir(parents=True, exist_ok=True)
@@ -43,6 +45,18 @@ class CompareImportsTest(unittest.TestCase):
             np.asarray([matrix(x) for x in poses], "<f4").tofile(path)
             assets.append(dict(key=key, parts=[part] if "unit" in key else ["b"], instances=str(path),
                                masked_rows=hidden, helper=helper and "unit" in key))
+        if road:
+            key = "SM_unit_7d74f04385e5eef2"
+            path = folder / (key + ".transforms")
+            np.eye(4, dtype="<f4").tofile(path)
+            asset = dict(key=key, parts=["curb"], instances=str(path), road_sha256={},
+                         road_source_units=[10, 11] if root == self.reference else [14, 15])
+            for field, suffix, payload in zip(("geometry", "attributes"), (".mesh", ".attributes"), road, strict=True):
+                path = folder / (key + suffix)
+                path.write_bytes(payload)
+                asset[field] = str(path)
+                asset["road_sha256"][field] = hashlib.sha256(payload).hexdigest()
+            assets.append(asset)
         stamps = [dict(hash=stamp_hash, pose=matrix(3), label="location_" + root.name)]
         data = dict(folder="/Game/Captures/"+level, terrain=terrain, assets=assets, stamps=stamps)
         if decals is not None:
@@ -52,7 +66,7 @@ class CompareImportsTest(unittest.TestCase):
         map_path.parent.mkdir(parents=True, exist_ok=True)
         map_path.write_bytes(b"fixture")
         report = dict(verified=verified, status="verified_import", level=level, map=str(map_path),
-                      imported_instances=4, mesh_assets=2, stamp_origins=1, terrain_grid=[2, 2],
+                      imported_instances=4+bool(road), mesh_assets=len(assets), stamp_origins=1, terrain_grid=[2, 2],
                       masked_instances=1, unmapped=[], asset_errors=[], build="25480438")
         if decals is not None:
             report["decals"] = dict(projected_in_ue=len(decals))
@@ -64,7 +78,7 @@ class CompareImportsTest(unittest.TestCase):
                        "LogSceneDumper: Display: Verified 1 stamp origins\n"
                        "LogSceneDumper: Display: Verified 1 masked placements and their source indices\n"
                        "LogSceneDumper: Display: Verified 1 weight maps and 2 ground resources\n"
-                       "LogSceneDumper: Display: Verified 4 placements and source heights\n"
+                       f"LogSceneDumper: Display: Verified {4+bool(road)} placements and source heights\n"
                        f"{evidence}"
                        "LogInit: Display: Success - 0 error(s), 1 warning(s)\n", encoding="utf-8")
         return folder
@@ -95,6 +109,31 @@ class CompareImportsTest(unittest.TestCase):
         self.assertEqual(result["landscape"]["height"]["different_samples"], 1)
         self.assertFalse(self.result(alpha=1)["landscape"]["weight_maps"]["exact"])
         self.assertFalse(self.result(channel=2)["landscape"]["weight_maps"]["exact"])
+
+    def test_baked_roads_compare_mesh_buffers_even_with_identical_transforms(self):
+        original = (b"curb vertices", b"curb tangents")
+        self.write(self.reference, road=original)
+        self.assertTrue(self.result(road=original)["inputs_exact"])
+        for changed in ((b"other positions", original[1]), (original[0], b"other tangent")):
+            result = self.result(road=changed)
+            self.assertFalse(result["inputs_exact"])
+            self.assertEqual(result["instances"]["exact_matches"], 4)
+            diff, = result["instances"]["mesh_differences"]
+            self.assertEqual((diff["reference"], diff["generated"], diff["exact_matches"]), (1, 1, 0))
+
+    def test_baked_road_stale_or_modified_file(self):
+        folder = self.write(self.generated, road=(b"vertices", b"attributes"))
+        log = folder / "verify.log"
+        mesh, = folder.glob("*.mesh")
+        edited = log.stat().st_mtime + 60
+        os.utime(mesh, (edited, edited))
+        with self.assertRaisesRegex(ValueError, "changed after"):
+            compare(self.reference, self.generated)
+        mesh.write_bytes(b"modified")
+        old = log.stat().st_mtime - 60
+        os.utime(mesh, (old, old))
+        with self.assertRaisesRegex(ValueError, "road digest"):
+            compare(self.reference, self.generated)
 
     def test_decal_material_and_projector_multiplicity_ignore_actor_labels(self):
         self.assertTrue(self.result(decals=[])["inputs_exact"])

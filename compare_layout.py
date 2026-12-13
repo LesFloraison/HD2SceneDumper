@@ -5,6 +5,8 @@ import math
 from pathlib import Path
 import struct
 
+from generation_stamps import ordered_stamps
+
 
 def _location(t):
     if len(t) == 9:
@@ -56,6 +58,19 @@ def compare_levels(prediction, reference):
 
 def _predicted_stamp(t):
     return _stamp([t["stamp_id"], t["x"], t["y"], t["yaw"], *t["bounds"], t["offset"]])
+
+
+def _matches_origins(layout, generated):
+    """Compare authored stamp IDs before any planet-specific level redirects."""
+    row = layout["attempts"][-1]
+    origins = ordered_stamps(row)
+    levels = generated["levels"]
+    structured = row.get("experimental_structured") and row.get("stage") == "structured_layout"
+    return (bool(row.get("terrain_stamps") or structured and row.get("city_lots"))
+            and row["seed"] == layout["effective_seed"] and not row["convoy"]["retry"]
+            and len(levels) in (len(origins), len(origins)+1)
+            and all((g.get("source_hash", g["hash"]), g["pose"]) == ("0x"+s["stamp_id"], s["pose"])
+                    for g, s in zip(levels, origins)))
 
 
 def verify(layout, folder, stamp_folder=None):
@@ -111,10 +126,11 @@ def verify(layout, folder, stamp_folder=None):
             row = sample(stamps, 51, 88, "stamps")
             result["location_stamps"] = _compare(
                 pred["location_stamps"], row["stamps"] if row else [], _predicted_stamp, _stamp)
-            if pred.get("terrain_stamps"):
+            origins = ordered_stamps(pred)
+            if len(origins) > len(pred["location_stamps"]):
                 row = sample(stamps, 92, 104, "stamps")
                 result["all_stamps"] = _compare(
-                    pred["location_stamps"] + pred["terrain_stamps"], row["stamps"] if row else [],
+                    origins, row["stamps"] if row else [],
                     _predicted_stamp, _stamp)
             row = sample(oriented, 51, 88, "connection_counts")
             result["connections"] = _compare(
@@ -174,12 +190,7 @@ if __name__ == "__main__":
     result = verify(layout, args.diagnostics, args.stamps) if args.diagnostics else {"verified": True}
     if args.levels:
         generated, observed = (json.loads(p.read_text(encoding="utf-8")) for p in args.levels)
-        row = layout["attempts"][-1]
-        origins = row["location_stamps"] + row["terrain_stamps"]
-        if (not row["terrain_stamps"] or row["seed"] != layout["effective_seed"] or row["convoy"]["retry"]
-                or len(generated["levels"]) not in (len(origins), len(origins)+1)
-                or any((g["hash"], g["pose"]) != ("0x"+s["stamp_id"], s["pose"])
-                       for g, s in zip(generated["levels"], origins))):
+        if not _matches_origins(layout, generated):
             parser.error("Predicted levels do not correspond to the accepted layout")
         result["levels"] = compare_levels(generated, observed)
         result["verified"] &= result["levels"]["verified"]

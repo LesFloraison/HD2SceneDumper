@@ -1,4 +1,5 @@
 """Vertical contacts against static stone actors in build 25480438."""
+from dataclasses import dataclass
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -15,6 +16,12 @@ from unit_bindings import _u32, prepare_bindings
 _STATIC, _COLLISION, _STONE = (id_string64(s) >> 32 for s in ("static", "collision", "stone"))
 _FILTERS = {0x04a8fbf9, id_string64("default") >> 32}
 _RADIUS = 64.  # Local metres. Includes the large outcrops in the sandy region.
+
+
+@dataclass(frozen=True)
+class _Sphere:
+    center: np.ndarray
+    radius: float
 
 
 def _chunks(data):
@@ -34,7 +41,7 @@ def _chunks(data):
 
 
 def _convex_shapes(tag, transform):
-    """Read the middle LOD and expand its compound instances into convex planes."""
+    """Read the middle LOD and expand its compound instances into convex shapes."""
     parts = _chunks(_chunks(tag).get(b"TAG0", b""))
     index = _chunks(parts.get(b"INDX", b"")).get(b"ITEM", b"")
     if parts.get(b"SDKV") != b"20190100" or b"DATA" not in parts or not index or len(index)%12:
@@ -71,6 +78,13 @@ def _convex_shapes(tag, transform):
                     if not np.isfinite(scale).all() or np.any(scale == 0):
                         raise ValueError("Invalid collision shape scale")
                     yield from visit(child, path+((local, scale),), ancestors | {i})
+        elif kind == 1:  # hknpSphereShape, a single support vertex plus a radius
+            radius, = struct.unpack_from("<f", data, origin+0x20)
+            first, n = item(_u32(data, origin+0x30), 16)
+            center = np.frombuffer(data, "<f4", 3, first).astype(float)
+            if n != 1 or not np.isfinite(center).all() or not np.isfinite(radius) or radius <= 0:
+                raise ValueError("Invalid sphere collision shape")
+            yield path, _Sphere(center, radius)
         elif kind == 0:  # hknpConvexShape
             radius, = struct.unpack_from("<f", data, origin+0x20)
             first, n = item(_u32(data, origin+0x44), 16)
@@ -165,8 +179,25 @@ def _world(path, pose):
     return world
 
 
+def _sphere_interval(sphere, origin, direction):
+    """Intersect a local line with a sphere, including nonuniform parent scale."""
+    offset = origin-sphere.center
+    direction = np.asarray(direction, float)
+    length2 = direction @ direction
+    middle = -(offset @ direction)/length2
+    closest = offset + middle[..., None]*direction
+    remaining = sphere.radius*sphere.radius - np.sum(closest*closest, axis=-1)
+    half = np.sqrt(np.maximum(remaining, 0.)/length2)
+    return middle-half, middle+half, remaining >= 0
+
+
 def _tops(planes, pose, xy):
-    """Clip vertical lines to every half-space. Return the upper endpoint or -inf."""
+    """Clip vertical lines to a convex shape. Return the upper endpoint or -inf."""
+    if isinstance(planes, _Sphere):
+        inverse = np.linalg.inv(pose[:3, :3])
+        origin = (np.column_stack((xy, np.zeros(len(xy)))) - pose[3, :3]) @ inverse
+        _, upper, inside = _sphere_interval(planes, origin, inverse[2])
+        return np.where(inside, upper, -np.inf)
     # Row-vector poses map local points to world. Plane coefficients are columns.
     a, b, c, d = np.linalg.solve(pose, planes.T)
     rhs = -(xy[:, :1]*a + xy[:, 1:]*b + d)
@@ -202,6 +233,13 @@ def _cast(planes, path, pose, xyz, limit):
         local[:3, :3] *= scale[:, None]
         world = compose(local, world)
 
+    if isinstance(planes, _Sphere):
+        enter, _, inside = _sphere_interval(planes, origin, delta)
+        if not inside or not 0 < enter <= limit:
+            return None
+        fraction = np.float32(enter)
+        z = _dot(world[:3, 2], origin+delta*fraction)+world[3, 2]
+        return fraction, z
     p = planes.astype(np.float32)
 
     def distance(v):

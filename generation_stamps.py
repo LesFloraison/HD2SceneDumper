@@ -35,6 +35,13 @@ def bounds(stamp, x, y, yaw):
     return tuple(map(float, (min(xs), min(ys), max(xs), max(ys))))
 
 
+def ordered_stamps(row):
+    """Return generated stamp origins in level order, excluding the vista."""
+    return [*row["location_stamps"], *row.get("road_stamps", ()),
+            *row.get("city_lots", ()), *row.get("wall_stamps", ()),
+            *row.get("terrain_stamps", ())]
+
+
 def unconnected_stamps(config, locations):
     """No location connections. All 64 scores tie, so the first angle wins.
 

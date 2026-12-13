@@ -64,6 +64,8 @@ class ZoneTests(unittest.TestCase):
         reversed_heights = water_atlas(config, {}, square(), labels)
         np.testing.assert_array_equal(reversed_heights[966:974, 50:58] == 32656,
                                       atlas[966:974, 50:58] == 32718)
+        config.records = lambda _: [zone(-500.), zone(-501.)]
+        np.testing.assert_array_equal(water_atlas(config, {}, square(), labels), 32709)
 
     @unittest.skipUnless(GPU.is_file(), "Optional D3D11 helper")
     def test_height_draw(self):

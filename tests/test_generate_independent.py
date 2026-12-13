@@ -10,7 +10,9 @@ import numpy as np
 import generate_independent as independent
 from generation_scatter import RECORD
 from generation_seed import load_seed
-from stingray_hash import id_string64
+from generation_scatter_rules import SANDY_DEFAULT
+
+SPECIES = tuple((row[0], row[3] in (0, 3)) for row in SANDY_DEFAULT)
 
 
 class IndependentTests(unittest.TestCase):
@@ -37,15 +39,18 @@ class IndependentTests(unittest.TestCase):
 
     def test_species_gating_and_counts(self):
         records = np.zeros(3, RECORD)
-        records["id"] = independent.SANDY_DEFAULT[0][0]
-        species = independent._species(records, 3)
+        records["id"] = SANDY_DEFAULT[0][0]
+        species = independent._species(records, SPECIES)
         self.assertEqual(sum(r["count"] for r in species), 3)
         self.assertEqual(species[0]["count"], 3)
         self.assertEqual(species[-1]["status"], "filtered")
-        for key in (independent.SANDY_DEFAULT[-1][0], 0):
+        missing = independent._species(records, SPECIES, {SPECIES[0][0]})[0]
+        self.assertEqual((missing["count"], missing["status"], missing["cell_size_assumed"]),
+                         (3, "missing", True))
+        for key in (SANDY_DEFAULT[-1][0], 0):
             records["id"][0] = key
             with self.assertRaises(ValueError):
-                independent._species(records, 3)
+                independent._species(records, SPECIES)
 
     def test_output_must_be_new(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(independent, "GenerationConfig") as config:
@@ -67,17 +72,21 @@ class IndependentTests(unittest.TestCase):
         params = dict(world=2048, fraction=.6640625, region_id=49)
         row = dict(parameters=params, seed=111, locations=[])
         proc = np.zeros(2, RECORD)
-        proc["id"] = independent.SANDY_DEFAULT[0][0]
+        proc["id"] = SANDY_DEFAULT[0][0]
         static = np.zeros(1, RECORD)
         static["id"] = 322
         with (tempfile.TemporaryDirectory() as temp,
               patch.object(independent, "GenerationConfig") as factory,
+              patch.object(independent, "rules_for", return_value=SimpleNamespace(
+                  species=SPECIES, biome="sandy")) as select,
+              patch.object(independent, "projectors", return_value=["sandy_planet_specific_projector"]),
               patch.object(independent, "generate", return_value=proc) as scatter,
-              patch.object(independent, "sky_context", return_value={"source": "planet_settings"}),
-              patch.object(independent, "weather_context", return_value={"cycle_seconds": 90}) as weather,
+              patch.object(independent, "sky_scene", return_value=(
+                  {"source": "planet_settings", "weather": {"cycle_seconds": 90}},
+                  [dict(id=5, sky_slot=2)])) as sky,
               patch.object(independent, "annotate_visibility") as visibility,
-              patch.object(independent, "sky_units", return_value=[dict(id=5, sky_slot=2)]) as sky,
               patch.object(independent, "_models", return_value={55: (32, 31)}),
+              patch.object(independent, "scene_layers", return_value=({}, {0: 17})),
               patch.object(independent, "level_units", return_value=[dict(id=1), dict(id=2)]),
               patch.object(independent, "prefab_scene", return_value=([dict(id=3)], static, 7)) as prefab,
               patch.object(independent, "cull_units", return_value=([dict(id=1)], [dict(id=3)])),
@@ -87,24 +96,27 @@ class IndependentTests(unittest.TestCase):
             cfg.directory = root/"data"
             cfg.records.return_value = [cfg]
             cfg.u64.return_value = 55
-            cfg.planet.return_value.u32.return_value = id_string64("sandy") >> 32
             cfg.region.return_value.f32.return_value = 0.
             material = object()
             fields = dict(race=3, planet_settings=10)
             counts = independent.snapshot(cfg, fields, row, terrain, material, {}, root, active_sky_slots=[2], forge_credits_chance=22)
+            select.assert_called_once_with(cfg, fields, [51, 53, 54], {})
+            self.assertIs(scatter.call_args.kwargs["species_rules"], select.return_value)
             self.assertEqual(scatter.call_args.args, (terrain.height, material, terrain.zone))
             self.assertEqual(scatter.call_args.kwargs["radius_m"], 680.)
             self.assertIs(prefab.call_args.args[4], terrain.placement)
             self.assertEqual(prefab.call_args.kwargs["first_id"], 3)
+            self.assertEqual(prefab.call_args.kwargs["extra_layers"], {0: 17})
+            self.assertEqual(counts["additional_exploration_layers"], 1)
             self.assertIs(markers.call_args.kwargs["height"], terrain.height)
             self.assertIs(markers.call_args.kwargs["levels"], terrain.levels["levels"])
             self.assertEqual(markers.call_args.kwargs["level_dir"], root/"levels")
             self.assertIs(markers.call_args.kwargs["generation_settings"], cfg)
             self.assertEqual(markers.call_args.kwargs["forge_credits_chance"], 22)
             self.assertEqual(counts["marker_units"], 1)
-            self.assertEqual(sky.call_args.args[3], 5)
+            self.assertEqual(sky.call_args.args[4], 5)
             self.assertEqual(counts["sky_units"], 1)
-            self.assertEqual(weather.call_args.args[2], 111)
+            self.assertEqual(sky.call_args.args[3], 111)
             self.assertEqual(json.loads((root/"sky.json").read_bytes())["weather"]["cycle_seconds"], 90)
             scene = json.loads((root/"scene.json").read_text())
             self.assertEqual(scene["source"], "independent_generation")

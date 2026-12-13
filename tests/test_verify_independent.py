@@ -11,6 +11,22 @@ from verify_independent import _contact_errors, _counts, _stable, _validate_mani
 
 
 class StandaloneVerificationTests(unittest.TestCase):
+    def test_history_only_does_not_infer_an_initial_control(self):
+        with (patch("verify_independent._validate_manifest", return_value={}),
+              patch("verify_independent._units", return_value=Counter()),
+              patch("verify_independent._compare", return_value=(
+                  dict(summary=dict(all_compared_raw_records_exact=True)), Counter()))):
+            report = verify(Path("generated"), "test", None, Path("reference"))
+            self.assertTrue(report["all_compared_records_exact"])
+            self.assertFalse(report["initial_control_available"])
+            self.assertIn("F9 only", report["limitation"])
+            self.assertNotIn("shared_roots", report)
+            self.assertNotIn("control", report)
+            with self.assertRaisesRegex(ValueError, "control"):
+                verify(Path("generated"), "test", None)
+            with self.assertRaisesRegex(ValueError, "control"):
+                verify(Path("generated"), "test", None, Path("reference"), repeat=Path("run"))
+
     def test_contact_diagnostic_rejects_ambiguous_locations(self):
         def item(x, z):
             return (0, "prop", (0.,)*12+(x, 0., z, 1.))
@@ -71,6 +87,11 @@ class StandaloneVerificationTests(unittest.TestCase):
                 manifest["sha256"][key] = hashlib.sha256(data).hexdigest()
             (path/"independent.json").write_text(json.dumps(manifest))
             self.assertEqual(_validate_manifest(path, seed), manifest)
+            for key in ("structured_distances_sha256", "mission_modifiers_sha256"):
+                (path/"independent.json").write_text(json.dumps(dict(manifest, parameters={key: "0"*64})))
+                with self.assertRaisesRegex(ValueError, "fingerprint"):
+                    _validate_manifest(path, seed)
+            (path/"independent.json").write_text(json.dumps(manifest))
             with self.assertRaises(ValueError):
                 _validate_manifest(path, encode_seed(dict(fields, mission_seed=mission+1)))
             recipe = json.loads((Path(__file__).resolve().parents[1]/"examples/seeds/20261213_020622_348.json").read_bytes())

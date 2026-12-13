@@ -34,6 +34,18 @@ def cos_approx(angle):
     return ((PI2 - square*F(4)) / (square + PI2)) * sign
 
 
+def direction_approx(x, y):
+    u, v = abs(x), abs(y)
+    ratio = min(u, v)/max(u, v)
+    t = ratio*ratio
+    angle = ((F(.15931422)-F(.046496473)*t)*t-F(.32762277))*t*ratio + ratio
+    if v > u:
+        angle = HALF_PI-angle
+    if x < 0:
+        angle = PI-angle
+    return -angle if y < 0 else angle
+
+
 def stamp_pose(x, y, yaw, world=2048):
     """Convert a generator-space stamp center and yaw into a flat row-major pose."""
     # +F449D6..+F44BF4. The forward row is normalized before crossing with Z.

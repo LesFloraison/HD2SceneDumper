@@ -31,8 +31,8 @@ def _cache_version(game: Path, filediver: Path) -> str:
     return version.hexdigest()[:16]
 
 
-def _identity(path: Path) -> tuple[str, str] | None:
-    """Read Filediver's resource tag. Paths and basenames are not unique IDs."""
+def glb_header(path: Path) -> dict | None:
+    """Read just the JSON chunk and validate the binary and shared texture references."""
     with path.open("rb") as f:
         magic, ver, size, length, tag = struct.unpack("<4sIII4s", f.read(20))
         if (magic != b"glTF" or ver != 2 or tag != b"JSON" or
@@ -42,13 +42,19 @@ def _identity(path: Path) -> tuple[str, str] | None:
         bin_size, chunk = struct.unpack("<I4s", f.read(8))
         if chunk != b"BIN\0" or bin_size + length + 28 != size:
             return None
-    if not any("POSITION" in p.get("attributes", {})
-               for m in doc.get("meshes", []) for p in m.get("primitives", [])):
-        return None
     for image in doc.get("images", []):
         if "uri" in image and (not SHARED_IMAGE.fullmatch(image["uri"])
                                or not (path.parent / image["uri"]).is_file()):
             return None
+    return doc
+
+
+def _identity(path: Path) -> tuple[str, str] | None:
+    """Read Filediver's resource tag. Paths and basenames are not unique IDs."""
+    doc = glb_header(path)
+    if not doc or not any("POSITION" in p.get("attributes", {})
+                          for m in doc.get("meshes", []) for p in m.get("primitives", [])):
+        return None
     # Only the root identifies the requested unit. Children may have their own IDs.
     scene = doc["scenes"][doc.get("scene", 0)]
     for node in scene["nodes"]:

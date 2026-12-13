@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from generation_border import _zone_rule
 from generation_clusters import variant
+from generation_height_mesh import quarter_height
 from generation_math import F, HALF_PI, TAU, _center, box_corners, cos_approx, sin_approx, stamp_radius
 
 
@@ -106,11 +108,12 @@ class _Location:
     distance: F = F(0)
 
 
-def _locations(config, row, quarter):
+def _locations(config, row, quarter, *, forced=None):
     satellite_groups = {g.u32(0): g.array(8, 0x1e8) for g in config.records("satellite_groups")}
-    locs = (r for r in row["locations"] if int(r["stamp_id"], 16))
+    locs = ((i, r) for i, r in enumerate(row["locations"]) if int(r["stamp_id"], 16))
     result = []
-    for loc, p in zip(locs, row["location_stamps"], strict=True):
+    flattened = {}
+    for (index, loc), p in zip(locs, row["location_stamps"], strict=True):
         if loc["stamp_id"] != p["stamp_id"]:
             raise ValueError("Mismatched location and stamp lists")
         stamp = config.stamps[int(p["stamp_id"], 16)]
@@ -119,10 +122,23 @@ def _locations(config, row, quarter):
                variant(config, SimpleNamespace(**loc)))
         if not rec.u16(0x160) & 0x400:
             continue
+        if forced:
+            # +F4D1B5 calls +F2C790 for a template's first valid zone
+            # assignment. Op 62 already flattened these locations.
+            keys = [rec.u32(0x138), *(v.u32(0) for v in rec.array(0x1a8, 16))]
+            if next((forced[key] for key in keys if key in forced), False):
+                continue
         r = _Location(stamp, p, rec, stamp_radius(stamp), fit(quarter, stamp, p))
         if satellite and rec.f32(0x1d8):
             parents = [j for j, item in enumerate(result)
                        if any(t.u32(0) == loc["group"] for t in item.record.array(0x100, 4))]
+            # Old layout files lack parent_index. Only infer their parent when
+            # the group identifies exactly one already placed flattening stamp.
+            if "parent_index" in loc:
+                parent_index = loc["parent_index"]
+                if type(parent_index) is not int or flattened.get(parent_index) not in parents:
+                    raise ValueError("Invalid satellite parent in layout")
+                parents = [flattened[parent_index]]
             if len(parents) != 1:
                 raise ValueError("A height-linked satellite requires one unambiguous parent")
             r.parent, = parents
@@ -132,6 +148,7 @@ def _locations(config, row, quarter):
             low, high = F(rec.f32(0x1dc)), F(rec.f32(0x1e0))
             t = (r.distance-parent.radius-r.radius-low)/(high-low)
             r.weight = _smooth(t)*F(rec.f32(0x1d8))
+        flattened[index] = len(result)
         result.append(r)
     return result
 
@@ -210,21 +227,24 @@ def _patches(item, factor, settings):
                     (w, h), points*F(2), (*points.min(0), *points.max(0)))
 
 
-def recipes(config, row, quarter):
-    """Location-only branch. The sandy map has no op 43 terrain flattening flags."""
+def recipes(config, row, quarter, *, forced=None):
+    """Location-only branch. Reject additional analytic masks from op 43."""
     from generation_grid import predict_grid
     from generation_voronoi import build_diagram
     from generation_voronoi_regions import link_locations
 
     params = row["parameters"]
-    if params["region_name"] != "region_sandy_mountain_islands" or params["world"] != 2048:
+    structured = params["map_type"] == 2 and row.get("experimental_structured")
+    if params["world"] != 2048 or (params["map_type"] not in (0, 1, 3) and not structured):
         raise ValueError("Unsupported stamp height settings")
     settings, = config.records("generation_settings")
     zones = config.records("zone_data")
+    # City lots use the separate post-water triangle pass (op 170).
     if any(t.u16(96) & 1 for k in set(row["final_cell_types"])
+           if not (structured and zones[k-1].u8(0x170) & 2)
            for g in zones[k-1].array(16, 112) for t in g.array(0, 104)):
         raise ValueError("Terrain stamps with additional analytic height masks")
-    items = _locations(config, row, quarter)
+    items = _locations(config, row, quarter, forced=forced)
     bounds, sites = predict_grid(params["world"], params["spacing"], params["fraction"])
     links = link_locations(build_diagram(sites, bounds), row["route_owners"],
                            [(p.pose["x"], p.pose["y"]) for p in items])
@@ -234,14 +254,66 @@ def recipes(config, row, quarter):
     return sorted(patches, key=lambda p: not p.rect)
 
 
-def _geometry(patches):
+def _zone_patches(routes, row, quarter, zones, rules):
+    """Op 62, +F4C100. One common height per connected forced zone."""
+    kinds = row["final_cell_types"]
+    ids = row["final_subregion_ids"]
+    half = F(.5)
+    radius = F(32)
+    heights = {}
+    for i, kind in enumerate(kinds):
+        zone = zones[kind-1]
+        if i in heights or zone.f32(0x208) == np.finfo(F).max:
+            continue
+        # +F4BD70 probes a ring outside each edge facing higher terrain.
+        # The neighbour's configured height group governs this test.
+        group, todo, samples = {i}, [i], []
+        while todo:
+            cell = todo.pop()
+            center = np.asarray(routes.sites[cell], F)
+            for index in routes.cells[cell]:
+                edge = routes.edges[index]
+                a, b = edge.cells
+                other = b if a == cell else a
+                if other < 0 or other in group or other in heights:
+                    continue
+                if kinds[other] == kind:
+                    group.add(other)
+                    todo.append(other)
+                elif rules[ids[other]].u32(16) >= 2:
+                    a, b = np.asarray([routes.vertices[j] for j in edge.vertices], F)
+                    delta = (a*half + b*half) - center
+                    length = np.sqrt(np.dot(delta, delta))
+                    if not length:
+                        raise ValueError("Degenerate forced zone edge")
+                    samples.append(center + delta*(F(1)/length)*(length+radius))
+        lo = hi = F(0)
+        if samples:
+            lows, highs = _range(quarter, samples, radius)
+            lo, hi = lows.min(), highs.max()
+        target = min(lo*half + hi*half, lo+F(zone.f32(0x20c)))
+        heights.update(dict.fromkeys(group, target))
+    for i in sorted(heights):
+        zone = zones[kinds[i]-1]
+        skirt = F(zone.f32(0x208))
+        extent = F(zone.f32(0x18c))
+        x, y = np.asarray(routes.sites[i], F) * F(2)
+        xy = np.asarray([p for j in routes.cells[i] for p in routes.edges[j].points], F)
+        left, bottom = (xy.min(0) - skirt)*F(2)
+        right, top = (xy.max(0) + skirt)*F(2)
+        points = np.asarray([(left, bottom), (left, top), (right, top), (right, bottom)], F)
+        yield Patch(True, (x, y), (extent, extent), heights[i], F(0), F(1), (skirt, skirt),
+                    points, (left, bottom, right, top))
+
+
+def _geometry(patches, *, occlusion=True):
     vertices = np.zeros((len(patches), 6, 7), "<f4")
     shapes = np.zeros((len(patches), 12), "<f4")
     indices = []
     for i, p in enumerate(patches):
         a, b, c, d = p.bounds
         start = len(indices)
-        for j, q in enumerate(patches):
+        for j, q in enumerate(patches if occlusion else ()):
             if q.height == p.height:
                 continue
             u, v, w, h = q.bounds
@@ -258,17 +330,15 @@ def _geometry(patches):
     return vertices, shapes, np.array(indices, "<u4")
 
 
-def stamp_height(config, row, base, quarter, lookup, noise, gpu):
-    """Return R32 metres after rectangular and circular stamp passes."""
+def _draw(patches, base, quarter, lookup, noise, gpu, *, occlusion=True):
     def data(array, size, dtype):
         if array.shape != (size, size) or array.dtype != dtype or not np.isfinite(array).all():
             raise ValueError(f"Expected finite {size} squared {dtype} raster")
         return array.tobytes()
 
-    patches = recipes(config, row, quarter)
     if not patches:
         return base.copy()
-    vertices, shapes, indices = _geometry(patches)
+    vertices, shapes, indices = _geometry(patches, occlusion=occlusion)
     payload = b"".join((struct.pack("<II", 4096, len(patches)*6), vertices.tobytes(),
                         shapes.tobytes(), struct.pack("<I", len(indices)), indices.tobytes(),
                         data(base, 4096, F), data(quarter, 1024, F),
@@ -276,3 +346,26 @@ def stamp_height(config, row, base, quarter, lookup, noise, gpu):
     result = subprocess.run([str(Path(gpu).resolve(strict=True)), "stamp"], input=payload,
                             stdout=subprocess.PIPE, check=True)
     return np.frombuffer(result.stdout, dtype="<f4").reshape(4096, 4096)
+
+
+def stamp_height(config, row, base, quarter, lookup, noise, gpu, *, fields=None, routes=None):
+    """Return R32 metres after forced zones and rectangular and circular stamps."""
+    zones = config.records("zone_data")
+    forced = None
+    reference = quarter
+    if any(zones[k-1].f32(0x208) != np.finfo(F).max for k in set(row["final_cell_types"])):
+        if fields is None or routes is None:
+            raise ValueError("Forced zone flattening requires source fields and routes")
+        region = config.region(fields)
+        keys = {region.u32(i) for i in range(0x238, 0x678, 68)} - {0}
+        rules = {key: _zone_rule(region, key, fields["race"]) for key in keys}
+        forced = {key: bool(r.u32(4)) and zones[r.u32(4)-1].f32(0x208) != np.finfo(F).max
+                  for key, r in rules.items()}
+        patches = list(_zone_patches(routes, row, quarter, zones, rules))
+        # Op 62 disables both the permission lookup and the list of occluders.
+        # Op 63 fits CPU stamp heights against the original readback, while
+        # its GPU noise weights use the newly reduced post-op 62 surface.
+        base = _draw(patches, base, quarter, np.zeros_like(lookup), noise, gpu, occlusion=False)
+        reference = quarter_height(base, gpu)
+    patches = recipes(config, row, quarter, forced=forced)
+    return _draw(patches, base, reference, lookup, noise, gpu)

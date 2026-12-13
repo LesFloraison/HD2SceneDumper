@@ -14,7 +14,7 @@ def chunk(name, data, leaf=False):
     return struct.pack(">I4s", len(data)+8 | (0x40000000 if leaf else 0), name)+data
 
 
-def hull_tag(*, child=4, radius=.125, version=b"20190100"):
+def hull_tag(*, child=4, radius=.125, version=b"20190100", sphere=None):
     # Stand-in LOD -> compound -> two translated instances of the same cube.
     items = [(0, 0), (0, 1), (0x80, 1), (0x100, 2), (0x1e0, 1), (0x260, 6)]
     body = bytearray(0x2c0)
@@ -30,6 +30,11 @@ def hull_tag(*, child=4, radius=.125, version=b"20190100"):
     struct.pack_into("<I", body, 0x224, 5)
     planes = np.column_stack((np.vstack((np.eye(3), -np.eye(3))), -np.ones(6)))
     body[0x260:] = planes.astype("<f4").tobytes()
+    if sphere is not None:
+        body[0x1e0+0x1a] = 1
+        struct.pack_into("<I", body, 0x1e0+0x30, 5)
+        items[5] = (0x260, 1)
+        struct.pack_into("<3f", body, 0x260, *sphere)
     index = b"".join(struct.pack("<III", i, p, n) for i, (p, n) in enumerate(items))
     return chunk(b"TAG0", chunk(b"SDKV", version, True)+chunk(b"DATA", body, True)
                  + chunk(b"INDX", chunk(b"ITEM", index, True)))
@@ -52,6 +57,23 @@ def physics(tag, actor="static", material="stone", layer="default"):
 
 
 class CollisionTests(unittest.TestCase):
+    def test_compound_sphere_uses_offset_radius_and_parent_scale(self):
+        tag = hull_tag(radius=.5, sphere=(.25, -.5, 1.))
+        (path, sphere), other = _rock_shapes(physics(tag))
+        pose = np.eye(4)
+        xy = np.array([[.25, -.5], [.55, -.5], [.75, -.5], [.76, -.5]])
+        z = _tops(sphere, _world(path, pose), xy)
+        np.testing.assert_allclose(z, [4., 3.8, 3., -np.inf])
+        fraction, height = _cast(sphere, path, pose, [.25, -.5, 8], np.float32(1))
+        self.assertAlmostEqual(fraction, .504, delta=1e-6)
+        self.assertAlmostEqual(height, 4., delta=1e-4)
+        self.assertIsNone(_cast(sphere, path, pose, [.25, -.5, 8], np.float32(.5)))
+        self.assertIsNone(_cast(sphere, path, pose, [.76, -.5, 8], np.float32(1)))
+        self.assertEqual(_tops(other[1], _world(other[0], pose), xy)[0], -np.inf)
+        for bad in (hull_tag(radius=0, sphere=(0., 0., 0.)), hull_tag(sphere=(0., np.nan, 0.))):
+            with self.assertRaisesRegex(ValueError, "sphere collision"):
+                list(_rock_shapes(physics(bad)))
+
     def test_cast_against_lod_compound_with_scale_and_margin(self):
         a, b = _rock_shapes(physics(hull_tag()))
         xy = np.array([[0., 0.], [1.1, 1.1], [1.13, 0.], [6., 0.]])

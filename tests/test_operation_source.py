@@ -13,6 +13,7 @@ from operation_source import derive_inputs, frozen_war
 class OperationSourceTest(unittest.TestCase):
     def setUp(self):
         self.config = Mock()
+        self.config.mission_rules = None
         self.config.territory.return_value.u32.return_value = 0
         self.config.planet.return_value.u32.return_value = 0x15d0f65a
         self.operation = dict(warId=801, planetIndex=152, id=2, type=0, jointOperationId=-1,

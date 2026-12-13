@@ -3,22 +3,35 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
 from generation_config import DLRecord
 from generation_grid import predict_grid
-from generation_routes import predict_routes
+from generation_routes import _Stream, predict_routes
 from generation_voronoi import build_diagram
 from generation_voronoi_check import compare, fingerprint, rows, verify
-from generation_voronoi_heights import _incident_vertices, boundary_distance, cell_heights
+from generation_voronoi_heights import _incident_vertices, boundary_distance, cell_heights, segment_distance
+from generation_voronoi_priority import priority_routes, route_widths
 from generation_voronoi_mesh import fine_mesh
-from generation_voronoi_regions import _queue_index, basic_heights, paint_corners
-from generation_voronoi_segments import height_sites, route_segments
+from generation_voronoi_regions import _queue_index, _stamp_overlaps, basic_heights, paint_corners
+from generation_voronoi_segments import FixedGrid, height_sites, height_spacing, route_segments
 
 
 class TestVoronoi(unittest.TestCase):
+    def test_attachment_requires_a_clipped_contact(self):
+        rect = DLRecord(struct.pack("<7f", 0, 0, 4, 4, 0, 0, 0), 0, 0, 28)
+        stamp = SimpleNamespace(array=lambda off, size: [rect] if off == 16 else [])
+        loc = SimpleNamespace(x=100, y=100, angle=np.pi / 4)
+        a = np.array([(105, 90), (106, 90), (107, 90)], np.float32)
+        b = a + np.array([0, 20], np.float32)
+        # The first line intersects the diamond, but the side reference
+        # yields no clipped points. The second hits its rounded corner.
+        np.testing.assert_array_equal(_stamp_overlaps(stamp, loc, a, b, np.float32(1)),
+                                      [False, True, False])
+
     def assert_consistent(self, graph):
         self.assertEqual(len(graph.vertices) - len(graph.edges) + len(graph.cells), 1)
         self.assertEqual(len(graph.cells), len(graph.sites))
@@ -123,6 +136,42 @@ class TestVoronoi(unittest.TestCase):
         self.assertTrue(np.any(np.isnan(cell_heights(*args))))
         np.testing.assert_array_equal(cell_heights(*args, mask=1), np.ones(len(xy)))
 
+    def test_structured_segment_projection(self):
+        segments = [((1000, 1024), (1100, 1024))]
+        xy = [(1050, 1040), (1000, 1024), (1103, 1028)]
+        np.testing.assert_array_equal(segment_distance(xy, segments), [16, 0, 5])
+        settings = bytearray(0x688)
+        struct.pack_into("<6f", settings, 12, 0, 0, 2, 1, 2, .25)
+        region = DLRecord(bytes(settings), 0, 0, len(settings))
+        # Structured distances are square-rooted a second time. The
+        # width argument is ignored, even at a point inside the road.
+        heights = cell_heights(1, region, xy, [0, 64], segments, [12],
+                               mask=1, structured=True)
+        np.testing.assert_array_equal(heights, np.sqrt(np.array([16, 0, 5], np.float32)))
+
+    def test_urban_route_ranges_and_rng(self):
+        def zone(flag, low, high):
+            data = bytearray(0x1a0)
+            data[0x170] = flag
+            struct.pack_into("<ff", data, 0x198, low, high)
+            return DLRecord(bytes(data), 0, 0, len(data))
+        zones = [zone(32, 1, 8), zone(32, 3, 5), zone(34, 12, 12), zone(34, 14, 18)]
+        edges = [SimpleNamespace(cells=pair) for pair in ((0, 1), (0, 2), (2, 3), (1, -1))]
+        stream = _Stream(443, "adjust_routes_for_zones")
+        a, _, c, d = (stream.fraction() for _ in edges)
+        areas = dict(cells=[1, 2, 3, 4], ids=[7, 8, 9, 10], flags=[0, 1, 2, 3])
+        config = SimpleNamespace(parameters=lambda _: dict(map_type=2), records=lambda _: zones)
+        routes = SimpleNamespace(edges=edges, cells=areas["cells"])
+        result = priority_routes(config, {}, 443, None, routes, [], areas, [])
+        self.assertEqual(result["types"], [1]*4)
+        self.assertEqual(result["flags"], [0x104, 0x105, 0x106, 0x107])
+        self.assertIsNone(result["end_state"])
+        self.assertEqual(result["width_state"], stream.state)
+        np.testing.assert_array_equal(result["widths"], [1+7*a, 12, 14+4*c, 3+2*d])
+        widths, state = route_widths(zones, areas["cells"], edges, [3]*4, 443)
+        self.assertEqual(widths, [2]*4)
+        self.assertEqual(state, _Stream(443, "adjust_routes_for_zones").state)
+
     def test_first_southern_polygon(self):
         # This isolated polygon and its merged boundary have no mission
         # locations or priority roads. Its 32 heights are mask-independent.
@@ -151,6 +200,27 @@ class TestVoronoi(unittest.TestCase):
                 edge = graph.edges[idx]
                 sha.update(struct.pack("<II4f", *edge.vertices, *edge.points[0], *edge.points[1]))
         self.assertEqual(sha.hexdigest(), "854fe88818382fa10d2eb3fb45349f36db0de3bea5bcce0e74172d6ea747574e")
+
+    def test_zone_height_grid(self):
+        def zone(flags, interval):
+            data = bytearray(0x190)
+            data[0x170] = flags
+            struct.pack_into("<f", data, 0x18c, interval)
+            return DLRecord(data, 0, 0, len(data))
+
+        config = SimpleNamespace(records=lambda _: [zone(0x20, 40), zone(0x29, 64)])
+        spacing = height_spacing(config, {"cells": [2, 1]})
+        self.assertEqual(spacing, [FixedGrid(32), 10])
+        stats = {}
+        routes = build_diagram([(48, 48)], (0, 96), routes=True)
+        sites, = height_sites(123, routes, {}, spacing[:1], stats=stats)
+        # A three-column grid starts at +32. Points on the upper/right
+        # boundaries are removed by swapping the final point into the gap.
+        self.assertEqual(sites, [(32, 32), (64, 32), (64, 64), (32, 64)])
+        self.assertEqual(stats["draws"], 0)
+        routes = build_diagram([(56, 56)], (0, 112), routes=True)
+        sites, = height_sites(123, routes, {}, spacing[:1])
+        self.assertEqual(sites, [(x, y) for y in range(8, 112, 32) for x in range(8, 112, 32)])
 
     def test_first_in_range_incident_cell_claims_each_vertex(self):
         graph = build_diagram([(2, 3), (8, 3)], (0, 10), routes=True)

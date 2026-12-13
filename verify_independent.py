@@ -1,4 +1,4 @@
-"""Compare an already generated scene with an early native control and optional F9 snapshot.
+"""Compare an already generated scene with an early native control or an F9 snapshot.
 
 Run only after generation. No reference input is forwarded to the generator.
 """
@@ -10,6 +10,8 @@ from pathlib import Path
 from subprocess import SubprocessError
 
 from compare_generation import Capture, compare, _pose
+from generation_config import COMPONENT_MISSIONS
+from generation_mission_rules import MISSION_DELTAS_SHA256, MISSION_MODIFIERS_SHA256, STRUCTURED_DISTANCES_SHA256
 from generation_seed import decode_seed, derive_fields, load_seed
 
 
@@ -65,7 +67,7 @@ def _contact_errors(reference, generated, resources):
                 max_error_mm=max(errors)*1000 if errors else None)
 
 
-def _validate_manifest(folder, seed):
+def _validate_manifest(folder, seed, config=None):
     manifest = _read(folder/"independent.json")
     request = decode_seed(seed)
     if (manifest.get("source") != "independent_generation" or manifest["build"] != 25480438 or
@@ -73,10 +75,36 @@ def _validate_manifest(folder, seed):
             manifest["attempts"][0] != request["mission_seed"] or
             manifest["effective_seed"] != manifest["attempts"][-1]):
         raise ValueError("Generation manifest does not match the requested operation")
+    params = manifest.get("parameters", {})
+    # Older manifests predate these two projections. A null fingerprint marks
+    # a run made with equivalent built-in tables for the same game version.
+    for key, digest in (("mission_modifiers_sha256", MISSION_MODIFIERS_SHA256),
+                        ("structured_distances_sha256", STRUCTURED_DISTANCES_SHA256)):
+        if key in params and params[key] not in (None, digest):
+            raise ValueError(f"Unexpected generation table fingerprint: {key}")
+    if config is not None and ("mission_modifiers_sha256" in params or "structured_distances_sha256" in params):
+        expected = config.parameters(request, restarts=len(manifest["attempts"])-1)
+        if any(params.get(k) != expected[k] for k in ("region_id", "map_type", "mission_fraction")):
+            raise ValueError("Mission radius or region disagrees with the static configuration")
+        for key in ("mission_modifiers_sha256", "structured_distances_sha256"):
+            if (key in params) != (key in expected):
+                raise ValueError(f"Unexpected generation table selection: {key}")
+    if request["mission_kind"] in COMPONENT_MISSIONS:
+        if manifest.get("mission_deltas_sha256") != MISSION_DELTAS_SHA256:
+            raise ValueError("Unexpected mission delta fingerprint")
+        if config is not None:
+            expected = config.parameters(request)["mission_fraction"]
+            if manifest.get("mission_rules_sha256") != config.mission_rules.sha256:
+                raise ValueError("Unexpected mission rule fingerprint")
+            if params.get("mission_fraction") != expected:
+                raise ValueError("Mission radius disagrees with the mission components")
+            boundary = params.get("boundary_fraction", expected)
+            if type(boundary) not in (int, float) or not expected <= boundary <= 1:
+                raise ValueError("Invalid final mission boundary")
     if "operation" in manifest:
         op = manifest["operation"]
         context = manifest.get("context")
-        if (derive_fields(op["recipe"]) != request or
+        if (derive_fields(op["recipe"], config=config) != request or
                 (context is not None and context["territory_index"] != op["territory_index"])):
             raise ValueError("Operation recipe or territory disagrees with the generated scene")
     files = ["height.u16", "zone.u32", "material.u32"]
@@ -111,16 +139,19 @@ def _compare(folder, reference, generated):
     return dict(summary=summary, raw=raw), units
 
 
-def verify(folder, seed, control, history=None, *, ue=False, physics_settings=None, repeat=None):
-    manifest = _validate_manifest(folder, seed)
+def verify(folder, seed, control, history=None, *, ue=False, physics_settings=None, repeat=None, config=None):
+    if control is None and (history is None or repeat is not None):
+        raise ValueError("Supply --control or --history. A repeated control requires --control")
+    manifest = _validate_manifest(folder, seed, config)
     generated = _units(folder)
     if physics_settings is not None:
         from compare_physics import audit, resource_classes
         units = _read(folder/"scene.json")["units"]
         classes, physics = resource_classes({k[1] for k in generated}, _read(physics_settings))
-    request = _read(control.parent/"input.json")
-    if request["seed"] != seed:
-        raise ValueError("Native control has a different F3FB input")
+    if control is not None:
+        request = _read(control.parent/"input.json")
+        if request["seed"] != seed:
+            raise ValueError("Native control has a different F3FB input")
     if repeat is not None:
         if (repeat.resolve() in {p.resolve() for p in (control, history) if p is not None}
                 or repeat.parent.resolve() == control.parent.resolve()):
@@ -128,21 +159,23 @@ def verify(folder, seed, control, history=None, *, ue=False, physics_settings=No
         other = _read(repeat.parent/"input.json")
         if any(request[k] != other[k] for k in ("seed", "delay_ms", "drop")):
             raise ValueError("Repeated native control has a different F3FB, delay or drop")
-    test, early = _compare(folder, control, generated)
-    report = dict(manifest=manifest, control=test)
-    references = dict(control=early)
-    ok = test["summary"]["all_compared_raw_records_exact"]
+    report = dict(manifest=manifest, initial_control_available=control is not None)
+    references = {}
+    if control is not None:
+        report["control"], references["control"] = _compare(folder, control, generated)
     if history is not None:
-        if history.resolve() == control.resolve():
+        if control is not None and history.resolve() == control.resolve():
             raise ValueError("Use a separate F9 snapshot for the historical comparison")
-        historic, recorded = _compare(folder, history, generated)
-        ok = ok and historic["summary"]["all_compared_raw_records_exact"]
-        report.update(history=historic, shared_roots=_stable(recorded, early, generated))
-        references["history"] = recorded
+        report["history"], references["history"] = _compare(folder, history, generated)
+        if control is not None:
+            report["shared_roots"] = _stable(references["history"], references["control"], generated)
+        else:
+            report["limitation"] = ("F9 only. The seed was checked against the generated scene only. "
+                                    "The snapshot can include changes after deployment.")
     if repeat is not None:
         report["repeat"], references["repeat"] = _compare(folder, repeat, generated)
         report["repeat"]["matched_inputs"] = {k: request[k] for k in ("seed", "delay_ms", "drop")}
-        ok = ok and report["repeat"]["summary"]["all_compared_raw_records_exact"]
+    ok = all(report[key]["summary"]["all_compared_raw_records_exact"] for key in references)
     if physics_settings is not None:
         report["physics"] = dict(resources=physics, comparisons=audit(units, classes, references))
     if ue:
@@ -160,19 +193,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--seed", required=True)
-    parser.add_argument("--control", type=Path, required=True, help="Native scene under its input.json run")
-    parser.add_argument("--history", type=Path, help="Optional F9 snapshot")
+    parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
+    parser.add_argument("--control", type=Path, help="Native scene under its input.json run")
+    parser.add_argument("--history", type=Path, help="F9 snapshot, usable independently of an initial control")
     parser.add_argument("--repeat", type=Path, help="Another native control with the same input, delay and drop")
     parser.add_argument("--physics-settings", type=Path, help="Classify root actor bindings using settings.json")
     parser.add_argument("--ue", action="store_true", help="Compare both verified UE jobs as well")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = verify(args.folder, load_seed(args.seed), args.control, args.history, ue=args.ue,
+        from generation_config import GenerationConfig
+        config = GenerationConfig(args.config / "data")
+        report = verify(args.folder, load_seed(args.seed, config=config), args.control, args.history,
+                        ue=args.ue, config=config,
                         physics_settings=args.physics_settings, repeat=args.repeat)
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf-8")
     except (KeyError, IndexError, TypeError, ValueError, OSError, SubprocessError) as exc:
         parser.error(str(exc))
+    if "limitation" in report:
+        print(report["limitation"])
     for key in ("control", "history", "repeat"):
         if key in report:
             print(key, json.dumps(report[key]["summary"]))

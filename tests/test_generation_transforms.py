@@ -45,6 +45,16 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(bases[1, 0, 1], tiny*2)
         self.assertEqual(bases[2, 2, 0], 0.)
 
+    def test_flush_subnormal_products_during_composition(self):
+        tiny = np.finfo(np.float32).tiny
+        local = np.eye(4, dtype=np.float32)
+        local[2, :2] = [tiny, 2*tiny]
+        parent = np.eye(4, dtype=np.float32)
+        parent[:2, :2] = [[.6, .8], [-.8, .6]]
+        expected = np.float32([-1.6, 1.2])*tiny
+        np.testing.assert_array_equal(compose(local, parent)[2, :2], expected)
+        np.testing.assert_array_equal(compose([local, local], parent)[:, 2, :2], [expected, expected])
+
     def test_invalid(self):
         with self.assertRaises(ValueError):
             matrix([0, 0, 0, 0])

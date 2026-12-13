@@ -23,7 +23,7 @@ def merge_materials(weights, patches, gpu):
     # The imp_raw_material_render layer is sorted BACK_FRONT. Visit the
     # terrain units in the opposite order to the forward level submission.
     for patch in reversed(patches):
-        matrix = np.asarray(patch.world, dtype=np.float32)
+        matrix = patch.projection()
         if (matrix.shape != (4, 4) or not np.isfinite(matrix).all()
                 or not np.array_equal(matrix[:3, 2], [0, 0, 1])
                 or not np.array_equal(matrix[2, :2], [0, 0])):

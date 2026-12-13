@@ -53,7 +53,9 @@ class MaterialPatchTest(unittest.TestCase):
         # Constant strips exercise the merge independently of filtering.
         weights = np.zeros((8, 2048, 2048, 4), "u1")
         rows = [{}, {0: 255}, {0: 254, 30: 9}, {3: 61, 9: 30},
-                {4: 7, 5: 1, 6: 21, 13: 4}, {1: 7, 2: 7, 3: 7, 4: 7}]
+                {4: 7, 5: 1, 6: 21, 13: 4}, {1: 7, 2: 7, 3: 7, 4: 7},
+                {2: 3, 6: 3, 20: 190, 22: 55, 24: 3},
+                {2: 3, 6: 190, 20: 55, 22: 3, 24: 3}]
         for i, values in enumerate(rows):
             for k, weight in values.items():
                 weights[k//4, i*8:i*8+8, :, k%4] = weight
@@ -70,6 +72,9 @@ class MaterialPatchTest(unittest.TestCase):
         self.assertEqual(out[56, 100], (3 << 26) | (9 << 21) | (84 << 8))
         self.assertEqual(out[72, 100], (4 << 26) | (6 << 21) | (13 << 16) | (167 << 8) | 31)
         self.assertEqual(out[88, 100] >> 16, (1 << 10) | (2 << 5) | 3)
+        # The third slot comes from two different inner compare pairs.
+        for y in (104, 120):
+            self.assertEqual(out[y, 100] >> 16, (6 << 10) | (20 << 5) | 22)
         # At overlap the first submitted stamp wins. ID 31 preserves the
         # previous layer in proportion to its weight, even at full coverage.
         self.assertEqual(out[2048, 1984], 4 << 26)

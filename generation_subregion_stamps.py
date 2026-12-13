@@ -4,8 +4,10 @@ import math
 
 import numpy as np
 
+from generation_footprints import _Rectangle, _box_contact, _project, _rect_contact, _road_contact
 from generation_locations import Random, rotation
 from generation_math import F, HALF_PI, PI, box_corners, cos_approx, sin_approx, stamp_radius
+from generation_math import direction_approx as _direction
 from generation_stamps import Stamp, bounds, unconnected_stamps
 from generation_voronoi_segments import expanded_bounds
 
@@ -42,55 +44,6 @@ class _Shape:
         return _Body(circles, boxes, box, layer)
 
 
-class _Rectangle:
-    def __init__(self, corners, x, y, yaw):
-        # +FCBDA0 builds the local polygon at yaw zero. Unlike bounds(),
-        # collision then applies a separate cosf/sinf transform.
-        self.x, self.y = x, y
-        c, s = self.c, self.s = F(math.cos(yaw)), F(math.sin(yaw))
-        self.vertices = tuple((x+(u*c-v*s), y+(u*s+v*c)) for u, v in corners)
-        self.planes = []
-        for (u, v), (a, b) in zip(corners, corners[1:] + corners[:1]):
-            # box_corners returns the vertices in clockwise order.
-            nx, ny = v-b, a-u
-            inv = F(1)/np.sqrt(nx*nx + ny*ny)
-            nx, ny = nx*inv, ny*inv
-            self.planes.append((nx, ny, u*nx+v*ny))
-
-
-def _project(u, v, x, y, ex, ey):
-    # +C07AE5 interpolates support points separately. Subtracting their
-    # weighted sums preserves the rounding used by the next placement retry.
-    ax, ay, bx, by = x-u, y-v, ex-u, ey-v
-    s = (bx-ax)*bx + (by-ay)*by
-    t = (ax-bx)*ax + (ay-by)*ay
-    if t <= 0:
-        return ax, ay
-    if s <= 0:
-        return bx, by
-    w = F(1)/(s+t)
-    s, t = s*w, t*w
-    return (x*s+ex*t)-(u*s+u*t), (y*s+ey*t)-(v*s+v*t)
-
-
-def _rect_contact(circle, rect):
-    x, y, r = circle
-    c, s = rect.c, rect.s
-    a = (x-rect.x)*c + (y-rect.y)*s
-    b = (y-rect.y)*c - (x-rect.x)*s
-    separation, nx, ny = max((a*i+b*j-dist, i, j) for i, j, dist in rect.planes)
-    if separation <= 0:
-        return r-separation, -(nx*c-ny*s), -(nx*s+ny*c)
-    vertices = rect.vertices
-    d2, dx, dy = min((i*i+j*j, i, j) for p, q in zip(vertices, vertices[1:]+vertices[:1])
-                     for i, j in [_project(x, y, *p, *q)])
-    if d2 == 0:
-        return r, -(nx*c-ny*s), -(nx*s+ny*c)
-    distance = np.sqrt(d2)
-    inv = F(1)/distance
-    return r-distance, dx*inv, dy*inv
-
-
 def _contact(body, other):
     depth, nx, ny = F(0), F(0), F(0)
     for a, b, r in body.circles:
@@ -111,7 +64,22 @@ def _contact(body, other):
             delta, i, j = _rect_contact(circle, rect)
             if delta > depth:
                 depth, nx, ny = delta, -i, -j
+        for box in other.boxes:
+            delta, i, j = _box_contact(rect, box)
+            if delta > depth:
+                depth, nx, ny = delta, i, j
     return depth, nx, ny
+
+
+def _overlaps(group):
+    """+F30A20. Per-layer overrides supersede the default for the same layer."""
+    layer = group.u8(48)
+    if not layer:
+        return {}
+    intervals = {layer: (F(group.f32(44)), F(group.f32(40)))}
+    for rule in group.array(56, 12):
+        intervals[rule.u8(0)] = F(rule.f32(8)), F(rule.f32(4))
+    return intervals
 
 
 def _collision(body, others, tolerance):
@@ -120,10 +88,12 @@ def _collision(body, others, tolerance):
         l, m, n, o = other.box
         if l > c or m > d or n < a or o < b:
             continue
-        max_depth = tolerance if body.layer and body.layer == other.layer else F(0)
+        low, high = tolerance.get(other.layer, (F(0), F(0)))
         depth, nx, ny = _contact(body, other)
-        if depth > max(F(1.1920929e-7), max_depth):
-            delta = F(float(depth) - float(max_depth)*.5)
+        if depth > F(1.1920929e-7) and not low <= depth <= high:
+            # An overlap below the lower bound is pushed clear of the
+            # surface. Above the upper bound aim for the interval midpoint.
+            delta = F(float(depth) - float(low+high)*.5) if depth > high else depth+F(.01)
             return nx*delta, ny*delta
     return None
 
@@ -133,6 +103,7 @@ class _Paths:
         self.bins = {}
         self.segments = []
         self.widths = widths
+        self.flags = flags
         if registered_widths is None:
             registered_widths = widths
         self.convoy = [(F(x), F(y), F(u-x), F(v-y)) for i, edge in enumerate(routes.edges)
@@ -153,7 +124,7 @@ class _Paths:
                     for j in range(int(min(y, v)-registered)//32, int(max(y, v)+registered)//32+1):
                         self.bins.setdefault((i, j), []).append(key)
 
-    def collision(self, body):
+    def collision(self, body, *, fixed=False):
         a, b, c, d = body.box
         ids = set()
         for i in range(int(a)//32, int(c)//32+1):
@@ -163,6 +134,9 @@ class _Paths:
             l, m, n, o, x, y, ex, ey, width = self.segments[k]
             if l > c or m > d or n < a or o < b:
                 continue
+            # +F30DB6 permits shallow road overlaps on a fixed-grid
+            # zone. Width here is the capsule radius, half the road width.
+            threshold = width*F(1.1) if fixed else F(0)
             for u, v, r in body.circles:
                 i, j = _project(u, v, x, y, ex, ey)
                 length2 = i*i+j*j
@@ -170,13 +144,19 @@ class _Paths:
                 if length2 < radius*radius:
                     length = np.sqrt(length2)
                     if not length:
-                        return F(0), radius
+                        if radius >= threshold:
+                            return F(0), radius
+                        continue
                     f = F(1)/length
                     delta = radius-length
                     # sqrtf can round up to the radius after the squared
                     # comparison succeeded. +F30DD8 ignores zero depth.
-                    if delta > 0:
+                    if delta > 0 and delta >= threshold:
                         return i*f*delta, j*f*delta
+            for rect in body.boxes:
+                move = _road_contact(rect, x, y, ex, ey, width)
+                if move is not None and (not fixed or np.hypot(*move) >= threshold):
+                    return move
         return None
 
     def cuts_convoy(self, x, y, radius):
@@ -196,7 +176,8 @@ class _Paths:
 
 
 class _Cell:
-    def __init__(self, index, routes, box, paths, corners):
+    def __init__(self, index, routes, box, paths, corners, map_type=0):
+        self.map_type = map_type
         self.index = index
         self.routes = routes
         self.paths = paths
@@ -309,8 +290,10 @@ def _points(cell, group, rng):
     if not step > 0 or not chance > 0:
         raise ValueError("Invalid group spacing or probability")
     l, b, r, t = cell.box
-    sx = int((r-l)/step)+1
-    sy = int((t-b)/step)+1
+    # +F33612 only adds a trailing row and column on an ordinary map.
+    extra = int(cell.map_type not in (1, 2))
+    sx = max(1, int((r-l)/step)+extra)
+    sy = max(1, int((t-b)/step)+extra)
     ox = cell.x - F(sx//2)*step
     oy = cell.y - F(sy//2)*step
     half = jitter*F(.5)
@@ -337,26 +320,117 @@ def _choose(choices, rng):
     return None
 
 
-def _grid_group(cell, group, choices, rng, center, mission, occupied, nearby, obstacles):
+def _boundary_samples(members, cells, widths):
+    # Merged regions keep the endpoints of the original active routes.
+    # Displaced intermediate samples do not participate in this filter.
+    routes, paths = cells[0].routes, cells[0].paths
+    active = {i for k in members for i in routes.cells[k] if i in paths}
+    return np.asarray([(x, y, F(widths[i])**2) for i in sorted(active)
+                       for x, y in routes.edges[i].points], F).reshape(-1, 3)
+
+
+def _in_boundary_band(x, y, boundary, low, high):
+    # +F33B53 applies the width correction to the squared distance.
+    if not len(boundary):
+        return False
+    d2 = (boundary[:, 0]-x)**2 + (boundary[:, 1]-y)**2 - boundary[:, 2]
+    return low*low <= max(F(0), d2.min()) <= high*high
+
+
+def _frontage(cell, labels, x, y, step, include_far):
+    """Classify a fixed plot by adjacent axis-aligned zone boundaries (+F31BD0)."""
+    routes = cell.routes
+    zone = labels[cell.index]
+    edges, corners = [], []
+    for eid in routes.cells[cell.index]:
+        e = routes.edges[eid]
+        a, b = (routes.vertices[k] for k in e.vertices)
+        if a[0] != b[0] and a[1] != b[1]:
+            continue
+        corners.extend(e.vertices)
+        u, v = (a[0]+b[0])*.5, (a[1]+b[1])*.5
+        if not include_far and (x-u)**2+(y-v)**2 > step*step:
+            continue
+        if any(k >= 0 and labels[k] != zone for k in e.cells):
+            edges.append((u, v))
+    if edges:
+        # A side, an exterior corner, or a plot enclosed on three sides.
+        u = next((a for a, _ in edges if abs(a-cell.x) > 1), x)
+        v = next((b for _, b in edges if abs(b-cell.y) > 1), y)
+        return (1 if len(edges) == 1 else 3 if len(edges) == 2 else 4), u-x, v-y
+    for k in corners:
+        u, v = routes.vertices[k]
+        if (x-u)**2+(y-v)**2 > step*step:
+            continue
+        for eid in routes.vertex_edges[k]:
+            e = routes.edges[eid]
+            a, b = (routes.vertices[v] for v in e.vertices)
+            if (a[0] == b[0] or a[1] == b[1]) and -1 not in e.cells and any(
+                    labels[j] != zone for j in e.cells):
+                return 2, u-x, v-y
+    return None
+
+
+def _facing(kind, x, y):
+    """Op 43 rotation 12. A diagonal uses a different facing for each corner type."""
+    if kind == 1:
+        if abs(x) > 10:
+            return F(0) if x < 0 else -PI
+        if abs(y) > 10:
+            return HALF_PI if y < 0 else -HALF_PI
+    elif abs(x) > 10 and abs(y) > 10:
+        # Index quadrants in clockwise order starting at the lower left.
+        quadrant = (0 if y < 0 else 1) if x < 0 else (3 if y < 0 else 2)
+        return ((F(0), -HALF_PI, -PI, HALF_PI) if kind == 2 else
+                (HALF_PI, F(0), -HALF_PI, -PI))[quadrant]
+    return None
+
+
+def _grid_group(cell, group, choices, rng, center, mission, occupied, nearby, obstacles, boundary, labels, fixed):
     layer = group.u8(48)
-    tolerance = F(group.f32(40))
+    tolerance = _overlaps(group)
     lo, hi = center*F(.04), center*F(1.96)
+    high, low = F(group.f32(76)), F(group.f32(80))
+    mask = group.u8(36) & 0x3c
     for x, y in _points(cell, group, rng):
+        facing = None
+        if mask:
+            edge = _frontage(cell, labels, x, y, F(group.f32(16)), bool(mask & 32))
+            if edge is None or not mask & (2 << edge[0]):
+                continue
+            facing = _facing(*edge)
         shape = _choose(choices, rng)
         if shape is None or min(x-lo, hi-x, y-lo, hi-y) < shape.radius:
             continue
+        if high > 0 and not _in_boundary_band(x, y, boundary, low, high):
+            continue
         start = x, y
-        for _ in range(4):
-            angle = rotation(shape.stamp, rng)
+        mode = shape.stamp.u8(0x60)
+        if mode == 7:
+            initial = F(rng.fraction())*PI*F(2)
+        for attempt in range(1, 17 if mode == 7 else 5):
+            if mode == 7:
+                # +F33F54 tests two complete turns from a single draw.
+                angle = F(float(initial)+float(F(attempt)*PI)*.25)
+            elif mode == 10:
+                # The ocean direction from op 159 (+Y) consumes no draw.
+                angle = HALF_PI
+            elif mode == 12 and facing is not None:
+                angle = facing
+            else:
+                angle = rotation(shape.stamp, rng)
             body = shape.body(x, y, angle, layer)
-            move = (_collision(body, occupied, tolerance) or obstacles.collision(body)
+            move = (_collision(body, occupied, tolerance) or obstacles.collision(body, fixed=fixed and mode != 7)
                     or _collision(body, nearby, tolerance))
             if move is not None:
-                if group.u8(0x58) & 1:
+                if (attempt == 8 if mode == 7 else group.u8(0x58) & 1):
                     x, y = x-move[0], y-move[1]
                 continue
-            if (not cell.contains(x, y) or np.sqrt((x-center)**2+(y-center)**2)-mission > group.f32(84)
-                    or obstacles.cuts_convoy(x, y, shape.radius)):
+            if not cell.contains(x, y) or np.sqrt((x-center)**2+(y-center)**2)-mission > group.f32(84):
+                if mode == 7:
+                    break
+                continue
+            if obstacles.cuts_convoy(x, y, shape.radius):
                 continue
             nearby.append(body)
             offset = cell.corners.offset(shape, *start)
@@ -371,18 +445,6 @@ def _shuffle(seed, n):
         j = rng.index(i+1)
         order[i], order[j] = order[j], order[i]
     return rng.state, order
-
-
-def _direction(x, y):
-    u, v = abs(x), abs(y)
-    ratio = min(u, v)/max(u, v)
-    t = ratio*ratio
-    angle = ((F(.15931422)-F(.046496473)*t)*t-F(.32762277))*t*ratio + ratio
-    if v > u:
-        angle = HALF_PI-angle
-    if x < 0:
-        angle = PI-angle
-    return -angle if y < 0 else angle
 
 
 def _turn(dx, dy, angle):
@@ -439,20 +501,29 @@ def _edge_points(cell, merge):
 def _edge_group(cell, group, choices, rng, center, mission, inner, outer, merge, occupied, nearby, obstacles):
     chance = group.f32(28)
     layer = group.u8(48)
-    tolerance = F(group.f32(40))
-    if len(choices) != 1:
-        raise ValueError("Unsupported multi-template edge group")
-    shape, weight = choices[0]
+    tolerance = _overlaps(group)
+    if not choices:
+        return
+    # +F3291B skips priority edges before both the density and choice
+    # draws. The exclusion applies to the whole chain, including its ends.
     for eid, u, v, dx, dy, yaw in _edge_points(cell, merge):
+        if obstacles.flags[eid] & 8 and not group.u16(36) & 0x200:
+            continue
         if chance < 1 and rng.fraction() > chance:
             continue
         distance = F(obstacles.widths[eid])*F(.55)+F(group.f32(72))
         x, y = u+dx*distance, v+dy*distance
-        body = shape.body(x, y, yaw, layer)
-        if (_collision(body, occupied, tolerance) or obstacles.collision(body)
-                or _collision(body, nearby, tolerance)):
+        # +F316E9 tests each candidate independently. Only clear variants
+        # contribute to the weighted draw. A fully blocked group consumes none.
+        available = []
+        for option, weight in choices:
+            body = option.body(x, y, yaw, layer)
+            if (weight > 0 and not _collision(body, occupied, tolerance)
+                    and not obstacles.collision(body) and not _collision(body, nearby, tolerance)):
+                available.append(((option, body), weight))
+        if not available:
             continue
-        rng.draw()
+        shape, body = _choose(available, rng) or available[0][0]
         d2 = (x-center)**2+(y-center)**2
         if (not cell.contains(x, y) or d2 >= outer*outer or
                 (d2 >= inner*inner and not group.u8(36) & 1) or
@@ -472,11 +543,14 @@ def _root(root, state, permutation, zones, areas, merge, cells, shapes, params, 
     groups = zone.array(0x10, 0x70)
     center = F(params["world"]*.5)
     outer = center*F(params["fraction"])
-    mission = center*F(params["mission_fraction"])
+    mission = center*F(params.get("boundary_fraction", params["mission_fraction"]))
     inner = mission + F(params["margin"])
     nearby = []
     blocked = set()
+    boundary = None
     for ordinal, group in enumerate(groups):
+        if group.f32(76) > 0 and boundary is None:
+            boundary = _boundary_samples(merge["order"][begin:end], cells, obstacles.widths)
         candidates = group.array(0, 104)
         choices = [(shapes[t.u64(8)], F(t.f32(84))) for t in candidates]
         if any(t.u8(80) or (t.u16(96) >> 2) & 255 != 255 for t in candidates):
@@ -495,7 +569,8 @@ def _root(root, state, permutation, zones, areas, merge, cells, shapes, params, 
                                        occupied, nearby, obstacles)
             else:
                 for placement in _grid_group(cell, group, choices, rng, center, mission,
-                                             occupied, nearby, obstacles):
+                                             occupied, nearby, obstacles, boundary, areas["cells"],
+                                             bool(zone.u8(0x170) & 1)):
                     yield placement
                     if group.u8(36) & 64:
                         blocked.add(cell.index)
@@ -504,22 +579,27 @@ def _root(root, state, permutation, zones, areas, merge, cells, shapes, params, 
 
 
 def subregion_stamps(config, fields, seed, routes, areas, merge, paths, locations, flags, widths,
-                     *, grid, corner_heights, registered_widths=None):
+                     *, grid, corner_heights, registered_widths=None, parameters=None, extra_stamps=()):
     """Place stamps in root index order. Supply regular-grid heights in metres for offsets."""
-    params = config.parameters(fields)
-    if params["region_name"] != "region_sandy_mountain_islands":
-        raise ValueError("Unsupported subregion stamp settings")
+    params = parameters if parameters is not None else config.parameters(fields)
     zones = config.records("zone_data")
+    if (len(areas["cells"]) != len(routes.cells) or any(
+            not 1 <= z <= len(zones) for z in areas["cells"])):
+        raise ValueError("Expected a valid zone for every subregion stamp cell")
     state, permutation = _shuffle(seed, len(routes.cells))
     obstacles = _Paths(paths, routes, flags, widths, registered_widths)
     # +F88856 registers satellite obstacles during op142. The regular
     # locations enter the same collision grid at +F788AD in op141. A
     # collision resolves the first obstacle encountered, even on a retry.
-    collision_order = sorted(locations, key=lambda loc: loc.kind != 0)
+    # Crossings are also kind 0, but are registered in the second op 141.
+    collision_order = sorted(locations, key=lambda loc: not hasattr(loc, "parent_index"))
     occupied = [_Shape(p.stamp_id, config.stamps[p.stamp_id]).body(F(p.x), F(p.y), p.yaw, 1)
                 for p in unconnected_stamps(config, collision_order)]
+    for p in extra_stamps:
+        sid = int(p["stamp_id"], 16)
+        occupied.append(_Shape(sid, config.stamps[sid]).body(F(p["x"]), F(p["y"]), F(p["yaw"]), 1))
     corners = _CornerField(grid, corner_heights, params["world"])
-    cells = [_Cell(i, routes, box, paths, corners)
+    cells = [_Cell(i, routes, box, paths, corners, params["map_type"])
              for i, box in enumerate(expanded_bounds(routes, paths))]
     ids = {t.u64(8) for z in set(areas["cells"]) for g in zones[z-1].array(16, 112)
            for t in g.array(0, 104)}

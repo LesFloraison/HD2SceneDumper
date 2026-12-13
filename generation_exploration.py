@@ -1,13 +1,14 @@
-"""Op 160. Mandatory and optional exploration stamps on ordinary route cells."""
+"""Ops 160 and 161. Exploration locations and the remaining level quota."""
 from collections import Counter
 from dataclasses import dataclass, replace
 
 import numpy as np
 
-from generation_locations import Location, Random, allowed_map, eligible, rotation
+from generation_config import LAYOUT_MISSIONS
+from generation_locations import Location, LocationFilter, Random, rotation, subregions
 from generation_math import F
 from generation_routes import poisson_rectangle
-from generation_spread import Shape, _Sampler, collides, ordered, spacing
+from generation_spread import Shape, _Sampler, collides, ordered, placement_zones, spacing
 from generation_voronoi_regions import link_locations
 
 
@@ -26,12 +27,11 @@ class _Template:
     min_distance: F
     weight: F
     zones: dict
+    cluster: int
+    reach: F
 
 
-def _queue(settings, fields, state, optional):
-    # +F95310 receives a copy of the shared seed from the first invocation.
-    rng = Random(0, _MANDATORY)
-    rng.state = state
+def _queue(settings, fields, rng, optional):
     entries = []
     for row in settings.array(0x70, 20):
         low, high = row.u8(16) & 15, row.u8(16) >> 4
@@ -46,31 +46,63 @@ def _queue(settings, fields, state, optional):
     return [tag for tag, _ in ordered(entries, key=lambda item: item[1])]
 
 
+def _queue_rng(seed):
+    # +F95B0D stores the first mandatory draw for all queue invocations.
+    rng = Random(seed, _MANDATORY)
+    rng.draw()
+    return rng
+
+
+def remaining_tags(settings, fields, seed, locations):
+    """+F972FC calls +F95310 in mode 2, then checks off existing locations."""
+    rng = _queue_rng(seed)
+    mandatory = _queue(settings, fields, rng, False)
+    # In mode 2 the mandatory shuffle advances the optional count stream.
+    # Standalone op 160 calls each receive their own copy of the initial state.
+    optional = _queue(settings, fields, rng, True)
+    counts = Counter(loc.get("exploration_tag", 0) for loc in locations)
+    for tag in mandatory + optional:
+        if counts[tag]:
+            counts[tag] -= 1
+        else:
+            yield tag
+
+
 def _templates(config, settings, fields):
-    maps = {r.u8(0): r.u16(2) for r in settings.array(0x180, 4)}
-    filters = {r.u32(0): r for r in settings.array(0x170, 0x38)}
-    planet_type = config.planet(fields["planet_settings"]).u32(0x2d0)
+    allowed = LocationFilter(config, fields)
+    zones = placement_zones(config, fields)
     tags = {r.u32(0) for r in settings.array(0x70, 20)}
     for i, cat in enumerate(config.locations[_GROUP].array(0x28, 24)):
         for j, v in enumerate(cat.array(8, 456)):
-            if not allowed_map(maps, fields["race"], planet_type, v):
-                continue
-            if not eligible(v, fields, filters, set()):
+            if not allowed(v):
                 continue
             active = {r.u32(0) for r in v.array(0x180, 4)} & tags
             if not active:
                 continue
-            if v.u8(0x1b8):
-                raise ValueError("Unsupported exploration attachment requirement")
-            loc = Location(_GROUP, i, j, 0., 0., 10, 1, 2, v.u64(8), 0.)
-            yield _Template(loc, Shape.read(config, loc), active, v.u8(0x15c), v.u32(0x168),
+            flag, = subregions(v)
+            loc = Location(_GROUP, i, j, 0., 0., 10, flag, 2, v.u64(8), 0.)
+            yield _Template(loc, Shape.read(config, loc, zones), active, v.u8(0x15c), v.u32(0x168),
                             F(v.f32(0x164)), F(v.f32(0x68)),
-                            {r.u32(0): F(r.f32(4)) for r in v.array(0x170, 8)})
+                            {r.u32(0): F(r.f32(4)) for r in v.array(0x170, 8)},
+                            v.u8(0x1b8), F(v.f32(0x1bc)))
+
+
+def _within_cluster(groups, kind, reach, x, y):
+    """+F96B3F..+F96BD8 compares distance to the rim of an op 24 cluster."""
+    for group in groups:
+        if group.subregion == kind:
+            dx, dy = F(group.x) - x, F(group.y) - y
+            if np.sqrt(dy*dy + dx*dx) - F(group.radius) <= reach:
+                return True
+    return False
 
 
 def _sites(rng, settings, center, radius):
     lo, hi = center - radius, center + radius
-    points = poisson_rectangle(_Sampler(rng), F(settings.f32(0x68)), (lo, lo, hi, hi))
+    # The difficulty table can request twice the ordinary radius. Use
+    # the larger placement grid, independently of the route-site cap.
+    points = poisson_rectangle(_Sampler(rng), F(settings.f32(0x68)), (lo, lo, hi, hi),
+                               grid_limit=256)
     for i in range(len(points)):
         j = i + rng.index(len(points) - i)
         points[i], points[j] = points[j], points[i]
@@ -126,22 +158,24 @@ def _select(rng, choices):
     return choices[-1][:2]
 
 
-def explorations(config, fields, seed, locations, grid, routes, owners, areas, *, optional=False):
+def explorations(config, fields, seed, locations, grid, routes, owners, areas, *, optional=False, groups=()):
     """Return new locations and end state. Areas must include op 124 overrides."""
     settings, = config.records("generation_settings")
     params = config.parameters(fields)
-    if params["region_name"] != "region_sandy_mountain_islands":
-        raise ValueError("Unsupported exploration region")
+    if fields["mission_kind"] not in LAYOUT_MISSIONS or params["map_type"] not in (0, 1, 2, 3):
+        raise ValueError("Unsupported exploration placement")
     center = F(params["world"] * .5)
     radius = center * F(params["mission_fraction"])
     rng = Random(seed, _OPTIONAL if optional else _MANDATORY)
-    state = Random(seed, _MANDATORY).draw() if optional else rng.draw()
-    queue = _queue(settings, fields, state, optional)
+    if not optional:
+        rng.draw()
+    queue = _queue(settings, fields, _queue_rng(seed), optional)
     templates = list(_templates(config, settings, fields))
     limits = {r.u32(0): r.u32(4) for r in settings.array(0x80, 8)}
     used = Counter()
     counts = Counter(loc.stamp_id for loc in locations)
-    placed = [(Shape.read(config, loc), loc) for loc in locations]
+    zones = placement_zones(config, fields)
+    placed = [(Shape.read(config, loc, zones), loc) for loc in locations]
     result = []
     forbidden = _forbidden(config.region(fields), routes, areas, center, radius)
     points = _sites(rng, settings, center, radius)
@@ -177,6 +211,8 @@ def explorations(config, fields, seed, locations, grid, routes, owners, areas, *
                     continue
                 if any(loc.stamp_id == sid and (x-loc.x)**2 + (y-loc.y)**2 < t.min_distance**2
                        for loc in result):
+                    continue
+                if t.cluster and not _within_cluster(groups, t.cluster, t.reach, x, y):
                     continue
                 angle = rotation(t.shape.stamp, rng)
                 if not collides(settings, t.shape, x, y, angle, placed):

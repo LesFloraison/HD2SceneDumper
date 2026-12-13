@@ -35,6 +35,81 @@ LOGGED = {
         "89d445330eb04e4a0eb04e4aab4f05c9c46443b2b454d9caf1969b14f981c2c70302010800000300000000"),
 }
 DURGEN = LOGGED["20261213_020622_348"]
+CONFIG = EXAMPLES.parents[1] / "build" / "independent-config"
+
+
+@unittest.skipUnless((CONFIG / "mission_rules.json").is_file(), "Requires static mission tables")
+class ConfiguredSeedTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from generation_config import GenerationConfig
+        cls.config = GenerationConfig(CONFIG / "data")
+
+    def test_static_operation_tables_match_logged_descriptors(self):
+        for name, expected in LOGGED.items():
+            with self.subTest(name=name):
+                self.assertEqual(load_seed(EXAMPLES / (name + ".json"), config=self.config), expected)
+
+    def test_additional_mission_and_biome_variants(self):
+        recipe = json.loads((EXAMPLES / "20261213_020622_348.json").read_bytes())
+        for seed, region in ((1343994931, "mountain_islands"), (1343994953, "surrounding_mountains"),
+                             (1343995053, "mix")):
+            fields = derive_fields(dict(recipe, operation_seed=seed), config=self.config)
+            self.assertEqual(self.config.parameters(fields)["region_name"], "region_sandy_" + region)
+            if seed == 1343994931:
+                self.assertEqual(fields["mission_id"], 0x2ef80b86)
+                from generation_seed import _report
+                report = _report(encode_seed(fields), config=self.config)
+                self.assertTrue(all(report["cross_checks"].values()))
+                self.assertTrue(all(report["labels"]["objectives"]))
+
+    def test_projectors_resolve_for_all_planets_and_factions(self):
+        from generation_projectors import projectors
+        self.assertEqual(len(self.config.planets), 438)
+        for key in self.config.planets:
+            for race, name in enumerate(("bugs", "bots", "illuminate"), 2):
+                names = projectors(self.config, dict(planet_settings=key, race=race))
+                self.assertEqual(len(names), 4)
+                self.assertIn(name + "_enemy_faction_projector", names)
+
+    def test_structured_projector_depends_on_variant(self):
+        from generation_projectors import projectors
+        for planet, mission, expected in ((897386910, 0x3428204c, "super_earth_city"),
+                                          (3621417917, 0x4e931a5a, "factory_city")):
+            recipe = dict(planet_settings=planet, difficulty=7, operation_seed=1, mission_index=1,
+                          mission_id=mission, flag_c5=0, effect_ids=[])
+            fields = derive_fields(recipe, config=self.config)
+            names = projectors(self.config, fields)
+            self.assertEqual([n for n in names if "scenario" in n], [expected + "_scenario_projector"])
+
+    def test_extended_difficulty_has_its_own_location_and_distance_rows(self):
+        from generation_outposts import _counts
+        recipe = dict(planet_settings=0x221bb955, difficulty=11, operation_seed=2, mission_index=0,
+                      flag_c5=0, effect_ids=[])
+        for operation, quota in ((0x8c136427, [0, 3, 6, 3]), (0xa7508e58, [0, 3, 6, 3]),
+                                 (0xa6b6b774, [3, 3, 6, 0])):
+            fields = derive_fields(dict(recipe, operation_settings_id=operation), config=self.config)
+            self.assertEqual(_counts(fields, config=self.config), quota)
+            self.assertAlmostEqual(self.config.parameters(fields)["mission_fraction"], .76)
+            with self.assertRaises(ValueError):
+                _counts(fields)
+            with self.assertRaises(ValueError):
+                self.config.parameters(dict(fields, difficulty=12))
+
+    def test_blitz_retry_radius_saturates(self):
+        fields = decode_seed(LOGGED["20261212_193633_479"])
+        values = [self.config.parameters(dict(fields, _restarts=i))["mission_fraction"]
+                  for i in (0, 1, 10, 15)]
+        self.assertLess(values[0], values[1])
+        self.assertLess(values[1], values[2])
+        self.assertEqual(values[2], values[3])
+        self.assertAlmostEqual(values[2], .38)
+
+    def test_static_projection_rejects_corruption(self):
+        from generation_mission_rules import MissionRules
+        payload = (CONFIG / "mission_rules.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unexpected mission rules"):
+            MissionRules(payload[:-1])
 
 
 class GenerationSeedTests(unittest.TestCase):

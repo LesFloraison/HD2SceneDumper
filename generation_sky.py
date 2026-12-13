@@ -3,6 +3,7 @@
 The F3FB planet name key selects the solar system and atmosphere. The
 surface cell and the simulation clock also determine the light and orbits.
 """
+from collections import Counter
 import math
 
 import numpy as np
@@ -10,12 +11,14 @@ import numpy as np
 from generation_entities import _models
 from generation_transforms import local_pose
 from mission_objectives import _advance, _f32, _fraction
+from stingray_hash import id_string64
 
 
 _DOMES = (0x8c32a3b5c1c02873, 0x1060e16f6d54705f)
 _BACKGROUND = 0x0c6567f9e37920e1
 _LIGHT = 0x6c86c7947576caf8
 _Y, _Z = np.eye(3)[1:]
+_LUMA = np.array([.299, .587, .114])
 
 
 def _select(config, fields):
@@ -49,7 +52,7 @@ def _select(config, fields):
     return system.u64(0), i, template, sky.u64(0), j, variants[j]
 
 
-def _body(row, index, seed):
+def _body(row, index, seed, sibling_index, sibling_count):
     """+1015CC0 initializes one orbit. The ordinal seeds its private stream."""
     state = (seed+50*index+25) & 0xffffffff
     slot = row.u8(0x78)
@@ -60,20 +63,66 @@ def _body(row, index, seed):
         t = _fraction(state)
         return _f32(_f32(row.f32(offset)*_f32(1.-t))+_f32(row.f32(offset+4)*t))
 
+    a, b = (_f32(row.f32(k)*_f32(math.pi/180)) for k in (0xbc, 0xc0))
+    if a < 0:
+        # +1015E4E..+1015E93. Both endpoints get the same angle, but the
+        # two later draws still interpolate them using float arithmetic.
+        fraction = _f32((sibling_index % sibling_count) / sibling_count)
+        a = b = _f32(2 * _f32(fraction * _f32(math.pi)))
+
     def phase(offset):
         # +101C853 and +1022375 use the slot, independently of visit order.
         t = _fraction(_advance((seed+offset+slot) & 0xffffffff))
-        a, b = (_f32(row.f32(k)*_f32(math.pi/180)) for k in (0xbc, 0xc0))
-        if a < 0:
-            raise ValueError("Evenly spaced satellite phases are unsupported")
         return _f32(_f32(a*_f32(1.-t))+_f32(b*t))
 
     return dict(index=slot, parent=row.u8(0x79), resource=f"0x{row.u64(0):016x}",
                 radius=sample(0x70), orbit_radius=row.f32(0x7c),
+                fog_sun_multiplier=row.f32(0xb8),
                 axial_tilt_deg=sample(0xa8), axial_node_deg=sample(0xb0),
                 inclination_deg=sample(0x80), node_deg=sample(0x88),
                 period_s=sample(0x90), spin_period_s=sample(0x98),
                 phase_rad=phase(0x10ec), spin_phase_rad=phase(0x10e3))
+
+
+def _bodies(rows, seed):
+    # +1013E60..+1013F12 counts all children, even those with an authored
+    # phase range. The sibling ordinal follows template order, not slot ID.
+    counts = Counter(row.u8(0x79) for row in rows)
+    seen = Counter()
+    for k, row in enumerate(rows):
+        parent = row.u8(0x79)
+        yield _body(row, k, seed, seen[parent], counts[parent])
+        seen[parent] += 1
+
+
+def _variants(template_name, object_types, objects):
+    # +10106CD..+1010956. A template has one stream, seeded from the high
+    # word of its name hash. Types are outermost and the primary is last
+    # within its type. Repeated types draw without replacement until empty.
+    state = id_string64(template_name) >> 32
+    for entry in object_types:
+        variants = entry.array(8, 0x60)
+        remaining = list(range(len(variants)))
+        for obj in objects:
+            if entry.u64(0) != int(obj["resource"], 16):
+                continue
+            if not variants or "variant_index" in obj:
+                raise ValueError("Empty or duplicate celestial object type")
+            state = _advance(state)
+            choice = (state >> 32) % (len(remaining) or len(variants))
+            if remaining:
+                index = remaining[choice]
+                remaining[choice] = remaining[-1]
+                remaining.pop()
+            else:
+                index = choice
+            row = variants[index]
+            obj.update(variant_index=index, unit=f"0x{row.u64(0):016x}",
+                       flare=f"0x{row.u64(0x28):016x}", flare_scale=row.f32(0x38),
+                       reflectance=[row.f32(k) for k in (0x3c, 0x40, 0x44)],
+                       emission_rgb=[_f32(row.f32(k)*row.f32(0x54)) for k in (0x48, 0x4c, 0x50)])
+    if any(obj["index"] and "variant_index" not in obj for obj in objects):
+        raise ValueError("Unknown celestial object type")
 
 
 def _parameters(config, fields):
@@ -89,30 +138,21 @@ def _parameters(config, fields):
     atmosphere = dict(rayleigh_beta=vector(atmo, 0), mie_beta=atmo.f32(0x30),
                       mie_height=atmo.f32(0x58), sky_phase_g=atmo.f32(0x5c),
                       atmosphere_minimum_light=atmo.f32(0x6c),
-                      atmosphere_intensity=template.f32(0x100),
+                      # shading_env_code_dynamic.entity, property 0x6d8e4cc2.
+                      atmosphere_intensity=3.,
                       phases=phases)
-    objects = [_body(o, k, fields["planet_name_id"])
-               for k, o in enumerate(template.array(0xd0, 0xc8))]
-    # All the Durgen variants for a given type share the same unit, flare
-    # and light. Do not assume this for a new solar system.
+    objects = list(_bodies(template.array(0xd0, 0xc8), fields["planet_name_id"]))
     types, = config.records("planet_types_settings")
-    variants = {q.u64(0): q.array(8, 0x60) for q in types.array(0, 0x18)}
-    primary = dict(index=9, resource=f"0x{template.u64(8):016x}")
-    for o in objects + [primary]:
-        if o["index"] == 0:
-            continue
-        rows = variants.get(int(o["resource"], 16), ())
-        choices = {(q.u64(0), q.u64(0x28), q.f32(0x38), *vector(q, 0x48, 4)) for q in rows}
-        if len(choices) != 1:
-            raise ValueError("Unsupported celestial object type variants")
-        (unit, flare, scale, red, green, blue, power), = choices
-        o.update(unit=f"0x{unit:016x}", flare=f"0x{flare:016x}", flare_scale=scale)
-        if o["index"] == 9:
-            color = [_f32(c*power) for c in (red, green, blue)]
+    primary = dict(index=9, resource=f"0x{template.u64(8):016x}",
+                   fog_sun_multiplier=template.f32(0xc0))
+    _variants(template.text(0), types.array(0, 0x18), objects+[primary])
+    fallback = [_f32(c*template.f32(0x100)) for c in vector(template, 0xf4)]
     return dict(version=1, source="planet_settings", time_of_day_resolved=False,
                 solar_system=f"0x{system:016x}", template_index=i, template=template.text(0),
                 primary_radius_range=vector(template, 0x78, 2), objects=objects,
-                primary=primary, space_sun_light_color=color+[1.],
+                primary=primary, space_sun_light_color=primary["emission_rgb"]+[1.],
+                reflected_light_intensity=template.f32(0xf0), fallback_light_color=fallback,
+                fallback_fog_multiplier=template.f32(0x104),
                 sky_settings=f"0x{sky:016x}", atmosphere_index=j, atmosphere=atmosphere,
                 star_intensity=atmo.f32(0xac))
 
@@ -142,34 +182,53 @@ def _axes(o, seconds):
             _tilt(o["axial_tilt_deg"], o["axial_node_deg"]), _rotation(spin-math.pi/2))
 
 
+def _orbit_frames(context, war_seconds):
+    """Compose the system before applying each body's own spin."""
+    if not math.isfinite(war_seconds) or war_seconds < 0:
+        raise ValueError("Expected a nonnegative simulated war time")
+    objects = {o["index"]: o for o in context["objects"]}
+    if len(objects) != len(context["objects"]) or not objects.keys() <= set(range(9)):
+        raise ValueError("Invalid orbit hierarchy, duplicate or out-of-range slot")
+    if 0 not in objects:
+        raise ValueError("Missing planet orbit")
+
+    # +101D844 recurses until parent 9. Parent slots can follow their
+    # children in the table. +1022375 and +1024B68 apply spin separately.
+    frames = {9: (np.zeros(3), np.eye(3), np.eye(3))}
+    active = set()
+
+    def resolve(slot):
+        if slot in frames:
+            return frames[slot]
+        if slot not in objects or slot in active:
+            raise ValueError("Invalid orbit hierarchy, missing parent or cycle")
+        active.add(slot)
+        body = objects[slot]
+        origin, basis, _ = resolve(body["parent"])
+        frame, tilt, spin = _axes(body, war_seconds)
+        position = origin + basis @ (frame[:, 0]*body["orbit_radius"])
+        frames[slot] = (position, basis @ (frame @ tilt), spin)
+        active.remove(slot)
+        return frames[slot]
+
+    for slot in objects:
+        resolve(slot)
+    return frames
+
+
+def _relative_positions(frames):
+    origin, basis, spin = frames[0]
+    return {slot: ((position-origin) @ basis @ spin).tolist()
+            for slot, (position, _, _) in frames.items()}
+
+
 def orbital_positions(context, war_seconds):
     """Return positions in the rotating planet frame before surface projection.
 
     Slot 9 is the system centre. The returned coordinates are in game sky
     units and centred on slot 0. They are not world-space unit transforms.
     """
-    if not math.isfinite(war_seconds) or war_seconds < 0:
-        raise ValueError("Expected a nonnegative simulated war time")
-    positions = {}
-    for o in context["objects"]:
-        slot = o["index"]
-        frame, tilt, spin = _axes(o, war_seconds)
-        if slot in positions or slot >= 9 or o["parent"] not in (0, 9):
-            raise ValueError("Unsupported orbit hierarchy")
-        positions[slot] = frame[:, 0]*o["orbit_radius"]
-        if slot == 0:
-            if o["parent"] != 9:
-                raise ValueError("Expected a central orbit for slot zero")
-            planet, rotation = frame @ tilt, spin
-    if 0 not in positions:
-        raise ValueError("Missing planet orbit")
-    # +101C7C0 composes each body's transform with its parent. Express
-    # the two system-level orbits in the same frame as the satellites.
-    positions[9] = np.zeros(3)
-    origin = positions[0]
-    for slot in [9] + [o["index"] for o in context["objects"] if o["parent"] == 9]:
-        positions[slot] = (positions[slot]-origin) @ planet
-    return {slot: (p @ rotation).tolist() for slot, p in positions.items()}
+    return _relative_positions(_orbit_frames(context, war_seconds))
 
 
 def _normal(v):
@@ -217,10 +276,16 @@ def _surface(config, fields, context, territory_index, start, radius):
 
 
 def _transmission(direction, atmosphere):
-    """+1747A10 direct daylight transmittance at 500 m above the planet."""
+    """+1747A10 atmospheric transmittance at 500 m above the planet."""
     f = np.float32
     d = np.asarray(direction, dtype=f)
     radius = f(6360500.)
+    # +1747DDC subtracts the angle below the planet's apparent limb.
+    limb = math.asin(6360000. / (float(radius)+.0001))
+    hidden = limb-math.acos(min(1., max(-1., -float(d[2]))))
+    visible = 1.-min(1., max(0., 30.*hidden))
+    if not visible:
+        return np.zeros(3, dtype=f)
     projection = -radius*d[2]
     distance = min(f(1e6), np.sqrt(f(6380000.**2)-(radius*radius-projection*projection))+projection)
     x = distance*(np.arange(50, dtype=f)/f(50))
@@ -233,81 +298,182 @@ def _transmission(direction, atmosphere):
         return (np.exp((-h*f(1/scale)).astype(float))*dx).astype(f).cumsum()[-1]
     beta = np.array(atmosphere["rayleigh_beta"], f)*f(1e-6)
     optical_depth = density(8000)*beta+density(1200)*f(atmosphere["mie_beta"]*1e-6)
-    return np.maximum(0., np.exp(-optical_depth.astype(float)).astype(f)-f(.0001))
+    return np.maximum(0., np.exp(-optical_depth.astype(float)).astype(f)-f(.0001))*f(visible)
 
 
-def _daylight(context, sun, radius):
+def _rotate(v, axis, angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return c*v+s*np.cross(axis, v)+(1.-c)*(axis@v)*axis
+
+
+def _disc_rays(center, incoming, angle):
+    """+1021130 and +1021CE0, reflected and direct light from a finite disc."""
+    cosine = min(1., max(-1., center@incoming))
+    shift = (.5*(1.-cosine))**.4
+    axis = np.cross(incoming, center)
+    if np.linalg.norm(axis) > .0001:
+        axis = _normal(axis)
+        reflected = _rotate(center, axis, shift*angle)
+    else:
+        reflected = center
+    # Intersect the bottom of the disc with the horizon. The partially
+    # visible crescent changes the centre of reflected as well as direct light.
+    horizon = np.cross(_Z, center)
+    if np.linalg.norm(horizon) <= .0001:
+        return reflected, center
+    horizon = _normal(horizon)
+    bottom = _rotate(center, horizon, angle)
+    if bottom[2] >= 0:
+        return reflected, center
+    hidden = math.acos(min(1., max(-1., bottom@_normal(np.r_[center[:2], 0.]))))
+    direct = _rotate(center, horizon, -min(.5*hidden, .98*angle))
+    phase = math.acos(-cosine)*min(1., .5*hidden/angle)*axis[2]
+    reflected = _rotate(reflected, center, phase)
+    height = 1.
+    if reflected@center < .9999:
+        tangent = _normal(reflected-center*(reflected@center))
+        height = math.sqrt(max(0., 1.-(1.-tangent[2]**2)*shift**2))-abs(tangent[2])*shift
+    return _rotate(reflected, horizon, -.5*hidden*height), direct
+
+
+def _body_light(context, obj, position, sun):
+    """+1020452, combine a body's emission with illuminated disc reflection."""
+    distance = np.linalg.norm(position)+.0001
+    size = obj["radius"]/distance
+    if not 0. < size < 1.:
+        raise ValueError("Invalid apparent celestial radius")
+    angle = math.asin(size)
+    center = _normal(position)
+    incoming = _normal(position-sun)
+    phase = min(1., max(0., .5*(1.+(center@incoming)*math.atan(size)/angle)))
+    reflected, direct = _disc_rays(center, incoming, angle)
+    altitude = min(1., max(0., reflected[2]))**.2
+    solid = math.pi*obj["radius"]**2/(4.*math.pi*distance**2+.001)
+    power = math.sqrt(phase*solid)*altitude*context["reflected_light_intensity"]
+    reflection = np.array(context["space_sun_light_color"][:3])*np.array(obj["reflectance"])*power
+    emission = np.array(obj["emission_rgb"])*context.get("celestial_light_multiplier", 1.)
+    color = emission*altitude+reflection
+    amount = (reflection@_LUMA)/(color@_LUMA+.0001)
+    ray = _normal((1.-amount)*direct + amount*reflected)
+    return ray, color*_transmission(ray, context["atmosphere"]), 1000.*angle*phase**2
+
+
+def _lighting(context, positions, objects, radius):
+    sun = positions[9]
     direction = _normal(sun)
-    z = direction[2]
-    if z < 0:
-        raise ValueError("Night-side lighting and eclipse projections are unsupported")
-    # +101EFB0 bends the atmosphere light towards the sky. The light unit
-    # follows this direction. The flare bisects it and the geometric ray.
-    t = z/.35
-    atmo = _elevation(direction, .25+(.15*t-.05)*t*t) if z <= .35 else direction
-    flare = _normal(direction+atmo)
     atmosphere = context["atmosphere"]
     atmosphere["atmosphere_enabled"] = True
     space = np.array(context["space_sun_light_color"][:3])
     rgb = space*_transmission(direction, atmosphere)
     # +1013880 bases both blends on the ratio of the two luminances.
-    weights = np.array([.299, .587, .114])
-    ratio = (rgb@weights)/(space@weights)
-    sunset = 1.-min(1., max(0., (ratio-1/3.)/(1/1.25-1/3.)))**2
-    night = (1.-min(1., ratio*12.))**4
+    source = space@_LUMA
+    received = rgb@_LUMA
+    sunset = 1.-min(1., max(0., (received-source/3.)/max(.001, source/1.25-source/3.)))**2
+    night = (1.-min(1., received/max(.001, source/12.)))**4
     colors = atmosphere["phases"]
     for key in colors["day"]:
         a, b, c = (np.asarray(colors[phase][key]) for phase in ("day", "sunset", "night"))
         atmosphere[key] = (((1-sunset)*a+sunset*b)*(1-night)+night*c).tolist()
-    angular = 1000.*math.asin(radius/np.linalg.norm(sun))
-    light = rgb.tolist()+[1.]
-    context.update(sun_light_direction=(-direction).tolist(), sun_light_color=light,
+    angular = 1000.*math.asin(radius/(np.linalg.norm(sun)+.0001))
+    # +1026A00..+1026FE7 picks the brightest source, with later slots
+    # winning ties. A new world starts at full strength. Source changes in
+    # a running session can have an additional history-dependent fade.
+    candidates = {i: _body_light(context, obj, positions[i], sun)
+                  for i, obj in objects.items() if i}
+    candidates[9] = (direction, rgb, angular)
+    selected = max(candidates, key=lambda i: (candidates[i][1]@_LUMA, i))
+    ray, color, size = candidates[selected]
+    fallback = np.array(context["fallback_light_color"])
+    bend = np.eye(3)
+    if fallback@_LUMA > color@_LUMA:
+        selected = None
+        atmo, color, size = _normal(_Y+_Z), fallback, .5
+        fog_multiplier = context["fallback_fog_multiplier"]
+    else:
+        fog_multiplier = (context["primary"] if selected == 9 else objects[selected])["fog_sun_multiplier"]
+        # +101EFB0 bends the selected light towards the sky. Its visible
+        # disc is rotated by half the correction, including its flare.
+        t = max(0., ray[2]/.35)
+        atmo = _elevation(ray, .25+(.15*t-.05)*t*t) if t <= 1. else ray
+        bend = _align(ray, _normal(ray+atmo))
+    flare = bend@direction if selected == 9 else direction
+    light = color.tolist()+[1.]
+    context.update(sun_light_direction=(-direction).tolist(), sun_light_color=rgb.tolist()+[1.],
                    atmosphere_light_direction=(-atmo).tolist(), atmosphere_light_color=light,
                    high_altitude_atmosphere_light_color=light, flare_light_direction=(-flare).tolist(),
-                   sun_angular_size=angular, lightsource_angular_size=angular,
+                   sun_angular_size=angular, lightsource_angular_size=size,
+                   light_source_slot=selected, light_selection="instantaneous",
+                   fog_sun_multiplier=fog_multiplier,
                    sunset_amount=sunset, night_amount=night)
-    return flare
+    return selected, bend
 
 
-def _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds):
+def _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds, *, accepted_seed=None):
+    from generation_weather import weather_context
+
     context = _parameters(config, fields)
     geometry = []
     if war_seconds is None:
         if sky_start_seconds is not None or territory_index is not None:
             raise ValueError("Expected war_seconds for a timed sky")
+        if accepted_seed is not None:
+            context["weather"] = weather_context(config, fields, accepted_seed, context)
         return context, geometry
     start = war_seconds if sky_start_seconds is None else sky_start_seconds
     if start > war_seconds:
         raise ValueError("Sky start follows the supplied war clock")
-    radius, end = context["primary_radius_range"]
-    if radius != end or not radius > 0:
-        raise ValueError("Variable primary star radius is unsupported")
-    positions = orbital_positions(context, war_seconds)
+    # +1013F9E copies the primary record directly. +10248AE reads its
+    # first endpoint (manager +0x60 +0x1128), without the +1015CC0 draw.
+    radius = context["primary_radius_range"][0]
+    if not math.isfinite(radius) or radius <= 0:
+        raise ValueError("Invalid primary star radius")
+    frames = _orbit_frames(context, war_seconds)
+    positions = _relative_positions(frames)
     objects = {o["index"]: o for o in context["objects"]}
     planet = objects[0]
     surface, center = _surface(config, fields, context, territory_index, start, planet["radius"])
-    frame, tilt, spin = _axes(planet, war_seconds)
-    base = spin @ surface
-    system = frame @ tilt @ base
+    _, planet_basis, planet_spin = frames[0]
+    system = planet_basis @ (planet_spin @ surface)
     dome = _rotation(math.pi/2) @ system
     context.update(time_of_day_resolved=True, territory_index=territory_index,
                    war_seconds=war_seconds, sky_start_seconds=start,
                    skydome_rotation_row0=dome[:, 0].tolist(),
                    skydome_rotation_row1=dome[:, 1].tolist(),
                    skydome_rotation_row2=dome[:, 2].tolist())
-    for i, o in list(objects.items()) + [(9, context["primary"])]:
+    projected = {i: p @ surface + center for i, p in positions.items()}
+    if accepted_seed is not None:
+        # +1020296 and +1020659 multiply emission and reflection by the
+        # current weather. Without last frame's light state, initialize the
+        # blend from the unobscured sky. Apply the chosen fog scale below.
+        transmission = _transmission(_normal(projected[9]), context["atmosphere"])
+        space = np.array(context["space_sun_light_color"][:3])
+        amount = (1.-min(1., ((space*transmission)@_LUMA)/max(.001, (space@_LUMA)/12.)))**4
+        inputs = dict(war_seconds=war_seconds, night_amount=amount, fog_sun_multiplier=1.)
+        weather = weather_context(config, fields, accepted_seed, inputs)
+        weather["light_input"] = "unmodulated_sky"
+        context["weather"] = weather
+        multiplier = weather.get("celestial_light_multiplier")
+        if multiplier is not None:
+            context["celestial_light_multiplier"] = multiplier
+            context["space_sun_light_color"] = [_f32(x*y) for x, y in zip(space, multiplier)]+[1.]
+    selected, bend = _lighting(context, projected, objects, radius)
+    if accepted_seed is not None:
+        fog = context["weather"]["fog"]
+        fog["fog_sun_intensity"] = _f32(fog["fog_sun_intensity"]*context["fog_sun_multiplier"])
+    for i, o in sorted(objects.items()) + [(9, context["primary"])]:
         if not i:
             continue
-        position = positions[i] @ surface + center
+        position = projected[i]
         if i == 9:
-            flare = _daylight(context, position, radius)
-            basis = dome @ _align(_normal(position), flare).T
-            position = flare*np.linalg.norm(position)
+            basis = dome
             scale = radius
         else:
-            frame, tilt, spin = _axes(o, war_seconds)
-            basis = (frame @ tilt @ spin).T @ (system if o["parent"] == 9 else base)
+            _, frame, spin = frames[i]
+            basis = (frame @ spin).T @ system
             scale = o["radius"]
+        if i == selected:
+            basis = basis @ bend.T
+            position = bend @ position
         geometry.append((int(o["unit"], 16), _pose(position, basis*scale)))
         if int(o["flare"], 16):
             basis = _align(_Z, _normal(position)).T
@@ -346,8 +512,20 @@ def _geometry():
 
 def sky_units(config, fields, settings, first_id=1, *, territory_index=None, war_seconds=None,
               sky_start_seconds=None):
-    """Emit ordinary Durgen mission sky geometry, optionally with celestial bodies."""
+    """Emit ordinary mission sky geometry, optionally with celestial bodies."""
     _, moving = _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds)
+    yield from _units(moving, settings, first_id)
+
+
+def sky_scene(config, fields, settings, accepted_seed, first_id=1, *, territory_index=None,
+              war_seconds=None, sky_start_seconds=None):
+    """Resolve the sky and weather together for a static observation."""
+    context, moving = _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds,
+                                accepted_seed=accepted_seed)
+    return context, list(_units(moving, settings, first_id))
+
+
+def _units(moving, settings, first_id):
     geometry = list(_geometry()) + moving
     metadata = _models({key for key, _ in geometry}, settings)
     for k, (key, pose) in enumerate(geometry):

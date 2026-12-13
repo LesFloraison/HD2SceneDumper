@@ -102,6 +102,22 @@ class VerifiedImport:
             if (identity in self.meshes or remainder or len(set(hidden)) != len(hidden)
                     or any(not 0 <= i < count for i in hidden)):
                 raise ValueError(f"Invalid instance table for {key}")
+            if "road_source_units" in asset or "road_sha256" in asset:
+                # The UE instance is a single identity matrix. All source
+                # placement and bending is in the baked vertex buffers.
+                ids = asset.get("road_source_units")
+                hashes = asset.get("road_sha256")
+                if (match[1] != "unit" or count != 1 or not isinstance(ids, list) or not ids
+                        or not all(type(i) is int for i in ids) or len(set(ids)) != len(ids)
+                        or not isinstance(hashes, dict) or hashes.keys() != {"geometry", "attributes"}):
+                    raise ValueError(f"Invalid baked road metadata for {key}")
+                for field, suffix in (("geometry", ".mesh"), ("attributes", ".attributes")):
+                    baked = folder / (key + suffix)
+                    if Path(asset.get(field, "")) != baked:
+                        raise ValueError(f"Invalid baked road path for {key}")
+                    self.check(baked)
+                    if hashlib.sha256(baked.read_bytes()).hexdigest() != hashes[field]:
+                        raise ValueError(f"Invalid baked road digest for {key} {field}")
             self.meshes[identity] = asset
             total += count
             masked += len(hidden)
@@ -190,7 +206,9 @@ def _instances(a, b):
     for identity in sorted(a.meshes.keys() | b.meshes.keys()):
         first, second = a.meshes.get(identity), b.meshes.get(identity)
         x, y = _rows(first), _rows(second)
-        if np.array_equal(x, y):
+        if (first or {}).get("road_sha256") != (second or {}).get("road_sha256"):
+            matches = 0
+        elif np.array_equal(x, y):
             matches = len(x)
         elif not len(x) or not len(y):
             matches = 0
@@ -224,11 +242,13 @@ def compare(reference, generated):
                 landscape=landscape, stamps=stamps, projected_decals=decals, instances=instances,
                 scope="Exact job inputs for unpadded heights, RGBA weights and slot bindings, "
                       "stamp hashes and matrices, projected decal material IDs, keys and matrices, "
-                      "per-mesh instance matrices and mask/helper flags.",
+                      "per-mesh instance matrices and mask/helper flags, and byte hashes of baked road "
+                      "geometry and vertex attributes in job order.",
                 readback="Existing UE Verify logs. The commandlet checks heights and weight pixels bytewise, "
                          "stamp and decal matrices within 1e-4 and instance matrices within 1e-5 in UE coordinates.",
                 limitations="No fresh map load. File times only detect later edits. Includes dynamic placements. "
-                            "Does not compare mesh geometry, material graphs, decal textures, water, lighting or renders.")
+                            "Does not compare other mesh geometry, material graphs, decal textures, water, lighting "
+                            "or renders.")
 
 
 def main():

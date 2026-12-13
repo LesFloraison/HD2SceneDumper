@@ -1,4 +1,4 @@
-"""Read the live snow bindings and split the four full-resolution PNRB slices."""
+"""Read live or static snow bindings and split the four full-resolution PNRB slices."""
 
 import json
 import logging
@@ -10,7 +10,7 @@ from PIL import Image
 
 from assets import _cache_version
 from environment_settings import _CORE, _decode, _number, _vector
-from terrain_materials import _pattern, _run
+from terrain_materials import _pattern, _resource, _run
 
 
 # Local 25480438 shading_environment_mapping resources, indexed by shader name.
@@ -95,13 +95,50 @@ def _images(game, fd, folder):
     return dict(pnrb=list(map(str, layers)), glints=str(glints))
 
 
+def _static_bindings(grading, game, fd):
+    """Resolve the planet grading asset and the full-resolution snow texture set."""
+    from generation_height import _extract
+    from stingray_hash import id_string64
+    resources = id_string64("content/art_shared/shading_environments/snow_resources_fullres")
+    keys = (int(grading, 16), resources)
+    data = _extract(set(keys), "entity", dict(game=game, filediver=fd))
+    components = []
+    types = {"SettingType_F32": 2, "SettingType_String": 3, "SettingType_Vector": 4}
+    for key, (name, template, _) in zip(keys, (_CONTROL, _RESOURCES), strict=True):
+        infos = json.loads(data[key][".json"])["infos"]
+        matches = [(i, c["data"]) for info in infos for i, c in enumerate(info["components"])
+                   if c.get("categories") == ["shading_environment", template.rsplit("/", 1)[1]]
+                   and name in c["thin_hashes"]]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one {name} in entity {key:016x}")
+        index, properties = matches[0]
+        props = []
+        for p, item in properties.items():
+            kind, value = types[item["type"]], item["data"]
+            if kind == 3:
+                value = value.rstrip("\0")
+            props.append(dict(key=p, type=kind, value=value))
+        components.append(dict(entity=index, component_hash=_resource(name)[:10],
+                               template=template, properties=props))
+    snow = _bindings(dict(version=1, status="ok", components=components))
+    if snow:
+        # Record source asset hashes. A generated scene has no runtime entity IDs.
+        snow.update(control_entity=grading, resource_entity=f"0x{resources:016x}")
+    return snow
+
+
 def resolve_snow(source, game, fd, cache):
-    """Return shared resources only for a single matching live environment."""
+    """Resolve either a live environment or the independent planet configuration."""
     try:
         path = Path(source) / "environment.json"
-        if not path.is_file():
-            return None
-        snow = _bindings(json.loads(path.read_bytes()))
+        if path.is_file():
+            snow = _bindings(json.loads(path.read_bytes()))
+        else:
+            terrain = Path(source) / "terrain.json"
+            grading = json.loads(terrain.read_bytes()).get("asset_grading_entity") if terrain.is_file() else None
+            if not grading:
+                return None
+            snow = _static_bindings(grading, game, fd)
         if not snow:
             return None
         game, fd = Path(game).resolve(), Path(fd).resolve()

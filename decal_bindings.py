@@ -21,6 +21,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from generation_transforms import local_pose
+
 
 DECAL_HASH = "0x1b798f4f99a0b8c8"  # core/stingray_renderer/helper_units/decals/decal_box
 SLOT = 0x130F2A92  # high 32 bits of Stingray IdString64("decal"), also the g_box material slot
@@ -168,8 +170,13 @@ def _references(data, start, count, base=0):
     # Both the level and prefab reference tables use 72-byte records.
     if start + count*72 > len(data):
         raise ValueError("Truncated prefab reference list")
-    return [(base + pos, _local(struct.unpack_from("<10f", data, pos + 16)), _id(data, pos + 8))
-            for pos in range(start, start + 72*count, 72)]
+    if not count:
+        return []
+    # Several mission and extraction levels store linked rotations with
+    # squared length 0.5. Use the same normalization as prefab placement.
+    values = np.ndarray((count, 10), dtype="<f4", buffer=data, offset=start+16, strides=(72, 4))
+    return [(base + pos, pose, _id(data, pos + 8))
+            for pos, pose in zip(range(start, start + 72*count, 72), local_pose(values), strict=True)]
 
 
 @dataclass

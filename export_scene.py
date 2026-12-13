@@ -214,7 +214,9 @@ def ground(scene, source, folder, cfg, report):
     report["terrain_grid"] = [w, h]
     report["scatter_complete"] = data.get("scatter_complete", False)
     for field in ("static_tree_count", "static_trees_complete", "procedural_count",
-                  "invalid_instances", "levels_complete", "missing_species", "static_cell_occupancy_included"):
+                  "invalid_instances", "levels_complete", "missing_species", "missing_species_instances",
+                  "missing_models", "missing_model_instances", "static_cell_occupancy_included",
+                  "experimental_structured", "structured_limitations", "city_models"):
         if field in data:
             report[field] = data[field]
     report["scatter_count"] = data["scatter_count"]
@@ -298,8 +300,11 @@ def prepare(scene, source, folder, cfg, report, level):
                 aspect = result["aspect_ratio"] = projection["aspect_ratio"]
                 result["horizontal_fov"] = math.degrees(2*math.atan(math.tan(math.radians(vfov)/2)*aspect))
     units = defaultdict(list)
+    missing = Counter()
     for u in scene["units"]:
-        if u["meshes"] > 0:
+        if u.get("missing_model"):
+            missing[u["hash"].lower()] += 1
+        elif u["meshes"] > 0:
             units[u["hash"].lower()].append(u)
     report.update(test_only=bool(scene.get("test_only")), build=scene["build"], world_count=scene["world_count"],
                   captured_units=len(scene["units"]), skipped=scene.get("skipped", {}),
@@ -307,6 +312,8 @@ def prepare(scene, source, folder, cfg, report, level):
                   imported_instances=0, imported_units=0, imported_trees=0, materials_without_albedo=[],
                   approximated_materials=[], hidden_helpers=[], hidden_instances=0,
                   terrain=scene["terrain"], full_fidelity_verified=False)
+    report["unmapped"].extend(dict(type="unit", hash=key, instances=count)
+                              for key, count in sorted(missing.items()))
     scatter = np.empty(0, SCATTER)
     if scene["terrain"]:
         result["terrain"], scatter = ground(scene, source, folder, cfg, report)
@@ -334,6 +341,10 @@ def prepare(scene, source, folder, cfg, report, level):
     helpers = classify(cfg["game"], cfg["filediver"], ROOT/".cache"/"models") if units else {}
     from rock_materials import resolve_rocks
     rocks = resolve_rocks(ROOT, cfg, folder, report)
+    planet = None
+    if generated and scene["terrain"]:
+        from planet_materials import prepare_planet_materials
+        planet = prepare_planet_materials(source, cfg, ROOT/".cache"/"models", resolved, rocks, report)
     from arctic_weather import resolve_weathering, daylight_preview
     weather = resolve_weathering(source, cfg, ROOT/".cache"/"terrain", report)
     if weather and rocks:
@@ -353,6 +364,7 @@ def prepare(scene, source, folder, cfg, report, level):
     report.update(rock_overridden_instances=0, rock_parameter_instances=0, unresolved_rocks=[])
     bindings = {}
     if generated:
+        from city_road_import import bake_road_mesh
         from generation_visibility import load_visibility, partition as generated_partition
         visibility = load_visibility(cfg, read(source/"stamps.json")["levels"], scene["units"])
         report["generated_visibility"] = dict(source="unit_bitset_and_geleta_v7",
@@ -420,7 +432,11 @@ def prepare(scene, source, folder, cfg, report, level):
                 items = []
                 for asset, members, poses in batches:
                     transforms = positions(poses) if kind == "unit" else foliage(matches)
-                    item = convert_model(path, kind, asset, folder, rocks, model=model, part_names=members)
+                    item = convert_model(path, kind, asset, folder, rocks, model=model, part_names=members,
+                                         planet=planet)
+                    if generated and kind == "unit" and resource not in helpers:
+                        transforms = bake_road_mesh(item, units[resource], transforms, model, folder,
+                                                    report, partitioned=bool(predicted))
                     if kind == "speedtree" and snow:
                         bind_snow_scatter(item, snow, count, report)
                     masked = mask_zero.get(item["parts"][0])
@@ -490,11 +506,17 @@ def prepare(scene, source, folder, cfg, report, level):
                     if mat.get("approximate") or mat["source"] != "pbr":
                         report["approximated_materials"].append([item["key"], mat["name"], mat["source"]])
                 result["assets"].append(item)
-                report["imported_instances"] += count
+                report["imported_instances"] += 1 if "road_source_units" in item else count
             report["imported_units" if kind == "unit" else "imported_trees"] += count
     if not result["assets"] and "terrain" not in result:
         raise ValueError("No importable meshes or terrain in snapshot")
     report["mesh_assets"] = len(result["assets"])
+    if "glb_overrides" in report:
+        slots = [m for item in result["assets"] for m in item["materials"]]
+        report["glb_overrides"].update(
+            material_slots=sum("material_override" in m for m in slots),
+            texture_slots=sum("texture_overrides" in m for m in slots),
+            applied_materials=sorted({m["material_override"]["target"] for m in slots if "material_override" in m}))
     report["meshes_with_vertex_colors"] = sum(bool(a.get("vertex_colors")) for a in result["assets"])
     report["meshes_with_secondary_uv"] = sum(a.get("uv_channels", 1) > 1 for a in result["assets"])
     report["tangents"] = dict(sum((Counter(a.get("tangent_stats", {})) for a in result["assets"]), Counter()))

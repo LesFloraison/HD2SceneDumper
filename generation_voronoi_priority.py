@@ -1,4 +1,4 @@
-"""Normal-map route widths, stamp entry selection and priority connections."""
+"""Zone-dependent route widths, stamp entry selection and priority connections."""
 import math
 
 import numpy as np
@@ -6,6 +6,7 @@ from numpy import float32 as f32
 
 from generation_math import HALF_PI, _center, box_corners
 from generation_passes import pass_seed
+from generation_routes import _Stream
 from generation_spread import ordered
 from generation_voronoi_regions import _contains, link_locations, route_path
 
@@ -71,25 +72,79 @@ def select_endpoint(config, grid, routes, owners, flags, loc, other, world=2048)
     return e, min(ends, key=lambda item: item[0])[1], entry
 
 
-def priority_routes(config, fields, seed, grid, routes, owners, areas, locations):
-    """Ops 8 and 134. Compute priorities in two passes, reusing previous paths.
+def _traversal_costs(routes, ids):
+    # +FC66B1..+FC674D uses welded route vertices and adjacent subregion IDs.
+    points = np.asarray(routes.vertices, f32)
+    edges = np.asarray([edge.vertices for edge in routes.edges], np.intp)
+    delta = points[edges[:, 0]] - points[edges[:, 1]]
+    length = np.sqrt(np.sum(delta*delta, axis=1))
+    count = [sum(k >= 0 and 1 <= ids[k] <= 6 for k in edge.cells) for edge in routes.edges]
+    return length * np.asarray([1, 10, 25], f32)[count]
 
-    Restricted to the uniform width, ordinary terrain variant. With IDs 7
-    and above, the type 1..6 traversal multipliers never apply.
+
+def route_widths(zones, cells, edges, types, seed):
+    """Op 8, +F36420. Use the adjacent zone ranges before convoy widening."""
+    stream = _Stream(seed, "adjust_routes_for_zones")
+    rules = {}
+    for cell in set(cells):
+        if not 1 <= cell <= len(zones):
+            raise ValueError("Invalid route zone")
+        zone = zones[cell - 1]
+        low, high = f32(zone.f32(0x198)), f32(zone.f32(0x19c))
+        if not np.isfinite((low, high)).all() or min(low, high) < 0:
+            raise ValueError("Invalid route width range")
+        rules[cell] = (bool(zone.u8(0x170) & 2), low, high)
+    widths = []
+    for edge, kind in zip(edges, types, strict=True):
+        if kind == 3:
+            widths.append(2.)
+            continue
+        sides = [rules[cells[k]] for k in edge.cells if k >= 0]
+        if not sides:
+            raise ValueError("Route has no adjacent zone")
+        # +F36590. Only urban sides contribute on a city boundary.
+        # Two urban zones use the larger minimum. Natural zones use
+        # the smaller one. Even a fixed range consumes a draw.
+        urban = [side for side in sides if side[0]]
+        low = (max if urban else min)(side[1] for side in urban or sides)
+        high = max(side[2] for side in urban or sides)
+        low = min(low, high)
+        widths.append(float(low + stream.fraction() * (high - low)))
+    return widths, stream.state
+
+
+def priority_routes(config, fields, seed, grid, routes, owners, areas, locations):
+    """Ops 8 and 134. Structured maps only schedule the width pass.
+
+    Uniform width routes use a traversal penalty for each adjacent type 1..6
+    cell. The pre-existing road discount is applied by route_path.
     """
     params = config.parameters(fields)
-    if params["map_type"] or min(areas["ids"]) < 7:
-        raise ValueError("Unsupported priority route map or traversal weights")
+    if params["map_type"] not in (0, 1, 2, 3) or len(areas["ids"]) != len(routes.cells):
+        raise ValueError("Unsupported priority route map or inconsistent subregions")
     zones = config.records("zone_data")
-    widths = set()
+    flags = list(areas["flags"])
+    structured = params["map_type"] == 2
+    types = [1 if structured else 3] * len(flags)
+    widths, state = route_widths(zones, areas["cells"], routes.edges, types, seed)
+    if structured:
+        flags = [f | 0x104 for f in flags]
+        return dict(flags=flags, types=types, widths=widths, paths=[], end_state=None,
+                    width_state=state)
+    no_priority = set()
     for cell in set(areas["cells"]):
         zone = zones[cell - 1]
-        if zone.u8(0x170) & 10:
+        # +F36543 considers bit 1 (city road geometry), independently
+        # of the fixed-grid and expansion flags on colony zones.
+        if zone.u8(0x170) & 2:
             raise ValueError("Unsupported zone restrictions on priority routes")
-        widths.update((zone.f32(0x198), zone.f32(0x19c)))
-    if widths != {2.}:
-        raise ValueError("Variable route widths are unsupported")
-    flags = list(areas["flags"])
+        if zone.u8(0x170) & 8:
+            no_priority.add(cell)
+    costs = _traversal_costs(routes, areas["ids"])
+
+    def path_between(start, target):
+        return route_path(routes, start, target, allowed=allowed, flags=flags,
+                          cost_fn=lambda e, i, j: costs[e])
     world = params["world"]
     half = world * .5
     radius = half * params["mission_fraction"]
@@ -101,15 +156,18 @@ def priority_routes(config, fields, seed, grid, routes, owners, areas, locations
         start = select_endpoint(config, grid, routes, owners, flags, locations[0], other, world)
         target = select_endpoint(config, grid, routes, owners, flags, other, locations[0], world)
         if start and target:
-            path = route_path(routes, start[1], target[1], allowed=allowed, flags=flags)
+            path = path_between(start[1], target[1])
             if path:
                 candidates.append((start[1], target[1], len(path)))
     paths = []
     for start, target, _ in ordered(candidates, key=lambda item: item[2]):
-        path = route_path(routes, start, target, allowed=allowed, flags=flags)
+        path = path_between(start, target)
         for edge in path:
-            flags[edge] |= 8
+            # +F8A449 and +F8A487 check both zones after the search.
+            # The path can pass through a colony without splitting it.
+            if not any(k >= 0 and areas["cells"][k] in no_priority for k in routes.edges[edge].cells):
+                flags[edge] |= 8
         paths.append(path)
-    return dict(flags=flags, types=[3] * len(flags), widths=[2.] * len(flags), paths=paths,
+    return dict(flags=flags, types=types, widths=widths, paths=paths,
                 end_state=pass_seed(seed, "generate_priority_routes"),
-                width_state=pass_seed(seed, "adjust_routes_for_zones"))
+                width_state=state)

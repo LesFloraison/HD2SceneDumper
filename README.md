@@ -1,10 +1,10 @@
 # HD2 Scene Dumper
 
-本机离线 HellForge 的任务场景导出工具。已适配游戏 build 25480438、HellForge SDK 20 和 Unreal Engine 5.6.1。落地后按 **F9**，外部转换器用本局数据生成可编辑的 `Scene.umap` 及依赖资源。本机样例包含两个沿海任务和一个终结族苔原任务，均使用 moor 系列地表。尚未验证其他生态、全部任务组合或逐帧画面一致性。
+本机离线 HellForge 的任务场景生成与导出工具。已适配游戏 build 25480438、HellForge SDK 20 和 Unreal Engine 5.6.1。可以从开局参数独立生成初始静态地图，也可以落地后按 **F9** 采集实际对局。两条路径均能导出可编辑的 `Scene.umap` 及依赖资源。
 
 ## 从行动输入正向生成
 
-[独立场景生成器](docs/standalone_scene.md)从[七项行动输入](examples/seeds/20261213_020622_348.json)和本地静态资源推算杜尔根样例，输出场景并导入 UE。准备好静态表后，生成阶段不启动游戏，不读历史场景或过程记录。使用新的输出目录。
+[独立场景生成器](docs/standalone_scene.md)从[七项行动输入](examples/seeds/20261213_020622_348.json)和本地静态资源计算布局、地形、物件与植被并导入 UE。生成阶段不启动游戏，不调用游戏生成器，也不读历史场景或过程记录。**仍依赖同版本 HD2 的静态表和原始资产**。首次准备见[配置与验证范围](docs/standalone_scene.md#配置与验证范围)。使用新的输出目录。
 
 ```powershell
 .\generation_material_build.ps1
@@ -14,7 +14,16 @@ python -B tests/check_independent.py build/independent/durgen
 
 [原始后端请求](docs/generation_seed.md#从后端的两份请求开始)和离线战争静态数据可直接推导本例的七项输入。`--context` 是可选的领土、时钟与背景船信息，决定[日照](docs/standalone_sky.md)和[天气](docs/standalone_weather.md)。本机可直接打开[俯瞰对照](build/independent/standalone-11/same-importer/Compare.html)和[近景对照](build/independent/standalone-11/same-importer/CompareClose.html)，或运行 `.\OpenLatest.ps1 -Capture build/independent/standalone-11` 查看独立 UE 地图。
 
-目标局和两组变更种子的对照中，高度、区域、初始材质、全部植被和子关卡均精确匹配。独立 UE 地图回读 441,755 个实例，按网格、矩阵、辅助标记和隐藏状态精确匹配历史 F9 中的 441,567 / 442,091 个实例（99.8815%）。适用范围为当前版本已验证的沙地任务分支。完整运行时状态、物理物件和落地后地表变化仍有差异。详见[字段与格式](docs/generation_seed.md)、[布局](docs/standalone_layout.md)及[独立验证](docs/standalone_scene.md)。
+本机构建的 438 条行星记录、25 个行动配置和 28 套生态散布表均可读取。23 种正权重可达生态各有至少一张独立生成的原始场景。82 种地域与地图类型组合各通过一次布局检查，覆盖自然地貌、殖民地、超大城市、工厂和蜂巢。测试涉及终结族、机器人和光能族。难度 11 的配额仍为实验值。详见[行星与行动的限制](docs/generation_seed.md#行星和行动的组合检查)、[布局范围](docs/standalone_layout.md)及[跨地域对照](docs/standalone_scene.md#跨地域对照)。
+
+超大城市和工厂有独立的[实验入口](docs/standalone_scene.md#超大城市和工厂实验)。本机静态表中 33 个符合条件的启用任务各通过一组布局检查。[超级地球](UE/Content/Captures/Mission_mega03_183417_732744/Scene.umap)和[赛博斯坦闪击](UE/Content/Captures/Mission_cyber03_185103_187267/Scene.umap)均通过 UE 保存和回读，尚无同局 HD2 初始地图对照。下面的静态测试配方不依赖当前战役是否开放该任务。生成器会在清单里列出未核验或有缺失的步骤。
+
+```powershell
+python -B generate_independent.py --seed examples/structured/superearth.json --experimental-structured --output build/independent/superearth --ue
+python -B generate_independent.py --seed examples/structured/cyberstan_blitz.json --experimental-structured --output build/independent/cyberstan --ue
+```
+
+杜尔根三局与初始对照的高度、区域、材质、完整植被和有序子关卡精确匹配。其中一局的 UE 地图回读 441,755 个实例，按网格、矩阵、辅助标记和隐藏状态精确匹配历史 F9 中的 441,567 / 442,091 个实例（99.8815%）。其他星球的同局对照采自落地后，局部地形、植被和动态根变换有差异。尚不能保证任意对局或画面完全一致。
 
 ### 原生对照模式
 

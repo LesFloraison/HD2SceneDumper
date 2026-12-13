@@ -125,6 +125,10 @@ class VisibilityTests(unittest.TestCase):
         self.assertEqual(evaluate(), ([True, False], {2}))
         weather["transition_amount"] = .75
         self.assertEqual(evaluate(), ([True, True], set()))
+        weather["night_amount"] = .5
+        self.assertEqual(evaluate(), ([True, True], set()))
+        weather["night_amount"] = 1.
+        self.assertEqual(evaluate(), ([True, False], {2}))
 
     def test_light_hides_only_gizmo_group(self):
         struct.pack_into("<I", self.resource.main, 0x84, id_string64("gizmo") >> 32)

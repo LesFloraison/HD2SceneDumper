@@ -49,6 +49,8 @@ class Candidate:
     weight: float = 1.0
     minimum_level: int = 1
     maximum_level: int = 11
+    exclusion: int = 0
+    fixed: bool = False
 
     @property
     def id(self):
@@ -243,36 +245,55 @@ def mission_fields(mission_id: int, difficulty: int, seed: int) -> dict:
     row = _MISSIONS[mission_id]
     if type(difficulty) is not int or not row.minimum_level <= difficulty <= min(10, row.maximum_level):
         raise ValueError("Difficulty outside the supported mission interval")
-    optional, secondary, cap = _BUDGETS[difficulty - 1]
+    mode = _HORDE if row.kind == 2 else _MODE[row.race]
+    return select_objectives(mission_id, difficulty, seed, row, _OPTIONAL[row.race],
+                             _BUDGETS[difficulty - 1], mode)
+
+
+def select_objectives(mission_id, difficulty, seed, row, optional_pool, budget, mode):
+    """Consume the ordered candidate rows supplied by the selected build."""
+    optional, secondary, cap = budget
     if row.kind == 2:
         optional = 0
     # +175708D. Interpolate a total, then roll extra main/step slots. All
     # supported main candidates have weight one. Keep the original row order.
-    counts = {item: item.start for item in row.main}
+    counts = {item: item.start for item in row.main if not item.fixed}
     lo = sum(counts.values())
-    hi = sum(item.maximum for item in row.main)
-    t = _f32((difficulty - row.minimum_level) / (row.maximum_level - row.minimum_level))
+    hi = sum(item.maximum for item in counts)
+    span = row.maximum_level - row.minimum_level
+    t = _f32((difficulty - row.minimum_level) / span) if span else 0.
     target = _f32(_f32(_f32(1 - t) * lo) + _f32(t * hi))
     state = seed
     for _ in range(min(cap, int(target + 0.5)) - lo):
-        pool = [item for item in row.main if counts[item] < item.maximum]
+        pool = [item for item in counts if counts[item] < item.maximum]
         state = _advance(state)
         counts[pool[_pick([item.weight for item in pool], state)]] += 1
-    ids = [item.id for item, count in counts.items() for _ in range(count)]
+    # +1757370 writes preallocated objectives in their original slot order,
+    # including steps that precede the main objective and fixed class 4.
+    ids = [item.id for item in row.main for _ in range(counts.get(item, item.start))]
     # +1757870. Class 3 precedes class 2. Capped entries are removed by
     # swapping in the last active element, which changes subsequent rolls.
-    for entries, amount in ((_OPTIONAL[row.race], optional), (row.secondary, secondary)):
+    for entries, amount in ((optional_pool, optional), (row.secondary, secondary)):
         pool = [item for item in entries if item.minimum_level <= difficulty <= item.maximum_level]
+        excluded = 0
         for _ in range(amount):
+            if excluded:
+                i = 0
+                while i < len(pool):
+                    if pool[i].exclusion & excluded:
+                        pool[i] = pool[-1]
+                        pool.pop()
+                    else:
+                        i += 1
             if not pool:
                 break
             state = _advance(state)
             index = _pick([item.weight for item in pool], state)
             item = pool[index]
             ids.append(item.id)
+            excluded |= item.exclusion
             if ids.count(item.id) >= item.maximum:
                 pool[index] = pool[-1]
                 pool.pop()
-    mode = _HORDE if row.kind == 2 else _MODE[row.race]
     return dict(mission_id=mission_id, mission_kind=row.kind, mission_mode=f"0x{mode:016x}",
                 race=row.race, objective_ids=ids, mission_tags=list(row.tags))

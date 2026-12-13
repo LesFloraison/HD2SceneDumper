@@ -4,6 +4,7 @@ import math
 import numpy as np
 from numpy import float32 as f32
 
+from generation_footprints import _Rectangle, _road_contact
 from generation_passes import pass_seed
 from generation_voronoi import Diagram
 
@@ -139,11 +140,13 @@ def _path(routes, start, target):
 
 def _spread(routes, occupied, result, special_id, path, min_length, depth):
     """Paint both banks of long edges on the path, then their neighbours."""
-    if not 1 <= depth <= 32:
-        raise ValueError("Expected a bounded positive special-region width")
+    if not 0 <= depth <= 32:
+        raise ValueError("Expected a bounded nonnegative special-region width")
     edges = {e for v in path for e in routes.vertex_edges[v]}
     touched = set()
-    for _ in range(depth):
+    # +F66908 passes width - 1 as a signed recursion counter. +F65B4F
+    # paints the first bank even when this counter is zero or negative.
+    for _ in range(max(1, depth)):
         cells = {i for e in edges if math.dist(*routes.edges[e].points) >= min_length
                  for i in routes.edges[e].cells if i >= 0 and i not in occupied}
         cells -= touched
@@ -336,14 +339,33 @@ def basic_heights(seed, grid: Diagram, routes: Diagram, region, *, special_types
                 draws=rng.draws, end_state=rng.state)
 
 
-def select_regions(seed, region, heights, special_types):
-    """Ops 119/120/17 for the two-group variant with no mission overrides.
+def distance_groups(region, sites, groups, spacing):
+    """Op 119. Measure from the original set of low cells before reclassification."""
+    if not (region.f32(0xc) or region.f32(0x10)):
+        return list(groups)
+    xy = np.asarray(sites, f32)
+    result = np.array(groups, np.int32)
+    if xy.shape != (len(result), 2) or not np.isfinite(xy).all():
+        raise ValueError("Expected one XY site per height group")
+    source = result == (1 if 1 in groups else 2)
+    if not source.any():
+        return list(groups)
+    delta = xy[:, None] - xy[source]
+    distance = np.sqrt((delta * delta).sum(axis=2).min(axis=1))
+    # The minimum route-site separation is the inner radius of the ramp.
+    distance = np.maximum(distance - f32(spacing), f32(0))
+    maximum = min(f32(region.f32(0x3c)), distance.max())
+    eps = np.finfo(f32).eps
+    if maximum > eps:
+        upper = np.cumsum([region.f32(i) for i in (20, 16, 12)], dtype=f32)
+        ticket = np.minimum(distance / maximum, f32(1)) * upper[-1]
+        positive = distance > eps
+        result[positive] = 2 + np.searchsorted(upper, ticket[positive], side="left")
+    return result.tolist()
 
-    The distance-based op 119 preserves both occupied groups when the two
-    upper weights are zero. Restrict this case explicitly until validated.
-    """
-    if region.f32(0xc) or region.f32(0x10):
-        raise ValueError("Distance-based reassignment of high terrain is unsupported")
+
+def select_regions(seed, region, heights, special_types):
+    """Ops 120 and 17. Resolve weighted rules in the adjusted height groups."""
     special = {region.u8(off): region.u32(off + 12) for off in range(0x80, 0x160, 28)}
     rules = {}
     for i in range(16):
@@ -378,7 +400,9 @@ def select_regions(seed, region, heights, special_types):
 def _segment_distance(point, a, b):
     delta = b - a
     length2 = (delta * delta).sum(axis=-1)
-    t = ((point - a) * delta).sum(axis=-1) / length2
+    # Op 164 retains collapsed city edges in the original edge array.
+    t = np.divide(((point - a) * delta).sum(axis=-1), length2,
+                  out=np.zeros_like(length2), where=length2 != 0)
     nearest = a + np.clip(t, f32(0), f32(1))[..., None] * delta
     return np.linalg.norm(nearest - point, axis=-1)
 
@@ -392,27 +416,17 @@ def _stamp_overlaps(stamp, loc, a, b, radius):
         center = _center(circle, loc.x, loc.y, f32(loc.angle) - HALF_PI)
         hit |= _segment_distance(center, a, b) < radius + f32(circle.f32(8))
     for rect in stamp.array(16, 28):
-        # The box is first built at yaw zero, then rotated with the CRT.
-        c, s = f32(math.cos(loc.angle)), f32(math.sin(loc.angle))
-        points = np.asarray(box_corners(rect, yaw=0), f32) @ np.asarray([[c, s], [-s, c]], f32)
-        points += np.asarray((loc.x, loc.y), f32)
-        offsets = points - np.roll(points, 1, axis=0)
-        # Test intersection by separating axes, and the rounded corners and
-        # side margins by distance to the nearest endpoint on either shape.
-        inside = np.ones(len(a), bool)
-        for u, v in zip(points, np.roll(points, 1, axis=0), strict=True):
-            if np.array_equal(u, v):
-                raise ValueError("Degenerate stamp rectangle")
-            hit |= _segment_distance(u, a, b) < radius
-            hit |= _segment_distance(a, u, v) < radius
-            hit |= _segment_distance(b, u, v) < radius
-        for direction in (offsets[0], offsets[1], b - a):
-            normal = direction[..., [1, 0]] * np.asarray((1, -1), f32)
-            projection = normal @ points.T
-            x, y = (normal * a).sum(axis=1), (normal * b).sum(axis=1)
-            inside &= projection.max(axis=-1) >= np.minimum(x, y)
-            inside &= projection.min(axis=-1) <= np.maximum(x, y)
-        hit |= inside
+        # +FCC340 invokes the same clipped capsule contact as op 43. An
+        # overlap on all separating axes need not produce a contact point.
+        corners = box_corners(rect, yaw=0)
+        if any(p == q for p, q in zip(corners, corners[1:] + corners[:1])):
+            raise ValueError("Degenerate stamp rectangle")
+        box = _Rectangle(corners, f32(loc.x), f32(loc.y), f32(loc.angle))
+        vertices = np.asarray(box.vertices)
+        near = ((np.maximum(a, b) >= vertices.min(axis=0) - radius) &
+                (np.minimum(a, b) <= vertices.max(axis=0) + radius)).all(axis=1)
+        for i in np.flatnonzero(near & ~hit):
+            hit[i] = _road_contact(box, *a[i], *b[i], radius) is not None
     return hit
 
 

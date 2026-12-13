@@ -118,7 +118,7 @@ def encode_seed(fields: dict) -> str:
     return data.hex()
 
 
-def derive_fields(recipe: dict) -> dict:
+def derive_fields(recipe: dict, *, config=None) -> dict:
     """Recompute a normal-map descriptor from operation and scenario inputs."""
     keys = {"operation_seed", "mission_index", "difficulty", "planet_settings",
             "flag_c5", "effect_ids"}
@@ -131,26 +131,35 @@ def derive_fields(recipe: dict) -> dict:
         raise ValueError(f"Expected operation fields {sorted(keys)} and optional planet_name_id")
     seed = objectives.mission_seed(recipe["operation_seed"], recipe["mission_index"])
     mission_id = recipe.get("mission_id")
-    if "operation_settings_id" in recipe:
-        mission_id = objectives.operation_mission_id(
-            recipe["operation_settings_id"], recipe["difficulty"],
-            recipe["operation_seed"], recipe["mission_index"])
-    mission = objectives.mission_fields(mission_id, recipe["difficulty"], seed)
-    # +12D28D5 fallback in these operations, then the corporation row at
-    # +32A5850 (stride 0x40), byte 4. The common mission tags are row +350.
     settings = recipe["planet_settings"]
     if type(settings) is not int or not 0 <= settings <= 0xffffffff:
         raise ValueError("Expected a uint32 planet settings hash")
-    expected, _ = _PLANETS.get(settings, (None, None))
+    if type(recipe["flag_c5"]) is not int or recipe["flag_c5"] not in (0, 1):
+        raise ValueError("Expected flag_c5 to be 0 or 1")
+    difficulty = recipe["difficulty"]
+    if type(difficulty) is not int or not 1 <= difficulty <= 11:
+        raise ValueError("Invalid mission difficulty")
+    rules = config.mission_rules if config is not None else None
+    if "operation_settings_id" in recipe:
+        args = (recipe["operation_settings_id"], difficulty, recipe["operation_seed"], recipe["mission_index"])
+        if rules:
+            flags = config.region_flags(settings, recipe["flag_c5"], recipe["effect_ids"])
+            mission_id, seed = rules.operation(*args, flags)
+        else:
+            mission_id = objectives.operation_mission_id(*args)
+    if rules:
+        _, _, mode = config.selection(dict(recipe, mission_id=mission_id, mission_seed=seed))
+        mission = rules.fields(mission_id, difficulty, seed, mode.u8(0x1c))
+    else:
+        mission = objectives.mission_fields(mission_id, difficulty, seed)
+    expected = config.planet(settings).u32(8) if config else _PLANETS.get(settings, (None, None))[0]
     planet = recipe.get("planet_name_id", recipe.get("planet_seed", expected))
     if type(planet) is not int or not 0 <= planet <= 0xffffffff:
         raise ValueError("Supply a uint32 planet_name_id for an unknown planet")
     if expected is not None and planet != expected:
         raise ValueError("planet_name_id disagrees with planet_settings")
     subfaction = 1 + (planet & 7)
-    tag = (6, 7, 8, 9, 10, 11, 12, 6)[subfaction - 1]
-    if type(recipe["flag_c5"]) is not int or recipe["flag_c5"] not in (0, 1):
-        raise ValueError("Expected flag_c5 to be 0 or 1")
+    tag = rules.tags[subfaction] if rules else (6, 7, 8, 9, 10, 11, 12, 6)[subfaction - 1]
     mission["mission_tags"].append(tag)
     fields = dict(mission, mission_seed=seed, planet_name_id=planet, difficulty=recipe["difficulty"],
                   roll=objectives.mission_roll(seed), planet_settings=recipe["planet_settings"],
@@ -165,7 +174,7 @@ def _json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def load_seed(value: Path | str) -> str:
+def load_seed(value: Path | str, *, config=None) -> str:
     """Accept a direct seed, a JSON fields file, or the CLI's full report."""
     if isinstance(value, str) and re.fullmatch("[0-9a-fA-F]+", value):
         return encode_seed(decode_seed(value))
@@ -175,7 +184,7 @@ def load_seed(value: Path | str) -> str:
     if not isinstance(obj, dict):
         raise ValueError("Expected a generation seed or JSON object")
     if "operation_seed" in obj:
-        return encode_seed(derive_fields(obj))
+        return encode_seed(derive_fields(obj, config=config))
     if "fields" not in obj and "seed" in obj:
         return encode_seed(decode_seed(obj["seed"]))
     seed = encode_seed(obj.get("fields", obj))
@@ -184,16 +193,23 @@ def load_seed(value: Path | str) -> str:
     return seed
 
 
-def _report(seed):
+def _report(seed, *, config=None):
     fields = decode_seed(seed)
     seed_value = fields["mission_seed"]
     checks = {"roll_from_mission_seed": objectives.mission_roll(seed_value) == fields["roll"]}
     planet, name = _PLANETS.get(fields["planet_settings"], (None, None))
+    rules = config.mission_rules if config else None
+    if config and fields["planet_settings"] in config.planets:
+        planet = config.planet(fields["planet_settings"]).u32(8)
     if planet is not None:
         checks["planet_name_id"] = fields["planet_name_id"] == planet
     try:
-        selected = objectives.mission_fields(fields["mission_id"], fields["difficulty"], seed_value)
-    except ValueError:
+        if rules:
+            flag = config.mode_settings(fields).u8(0x1c)
+            selected = rules.fields(fields["mission_id"], fields["difficulty"], seed_value, flag)
+        else:
+            selected = objectives.mission_fields(fields["mission_id"], fields["difficulty"], seed_value)
+    except (KeyError, ValueError):
         pass  # Unknown rows still round trip losslessly.
     else:
         checks["normal_map_objective_ids"] = selected["objective_ids"] == fields["objective_ids"]
@@ -203,7 +219,8 @@ def _report(seed):
         "labels": {
             "planet": name,
             "mode": _MODES.get(int(fields["mission_mode"], 16)),
-            "objectives": [objectives.OBJECTIVE_NAMES.get(i) for i in fields["objective_ids"]],
+            "objectives": [rules.objectives.get(i, {}).get("name") if rules
+                           else objectives.OBJECTIVE_NAMES.get(i) for i in fields["objective_ids"]],
         },
         "cross_checks": checks,
     }
@@ -297,14 +314,14 @@ def _locate_event(capture, root, source):
     return seed, start
 
 
-def extract_seed(capture: Path, hellforge_root: Path | None = None) -> dict:
+def extract_seed(capture: Path, hellforge_root: Path | None = None, *, config=None) -> dict:
     """Link one archived mission to its actual level log, never a minimap preview."""
     source = _capture_link(capture)
     if hellforge_root is None:
         game = _json(Path(__file__).with_name("settings.json"))["game"]
         hellforge_root = Path(game).parent
     seed, start_file = _locate_event(Path(capture), Path(hellforge_root), source)
-    result = _report(seed)
+    result = _report(seed, config=config)
     result["source"] = source
     if not start_file.is_file():
         return result
@@ -337,18 +354,23 @@ def extract_seed(capture: Path, hellforge_root: Path | None = None) -> dict:
                               "mission_id", "planet_settings", "flag_c5", "effect_ids")})
             if "operationSettingsId" in op:
                 try:
-                    mission_id = objectives.operation_mission_id(
-                        op["operationSettingsId"], op["difficulty"], op["seed"], start["missionIndex"])
+                    inputs = op["operationSettingsId"], op["difficulty"], op["seed"], start["missionIndex"]
+                    if config and config.mission_rules:
+                        flags = config.region_flags(fields["planet_settings"], fields["flag_c5"], fields["effect_ids"])
+                        mission_id, predicted = config.mission_rules.operation(*inputs, flags)
+                        checks["mission_seed_from_operation"] = predicted == fields["mission_seed"]
+                    else:
+                        mission_id = objectives.operation_mission_id(*inputs)
                 except ValueError as exc:
                     result["unsupported_operation"] = str(exc)
                 else:
                     checks["mission_id_from_operation"] = mission_id == fields["mission_id"]
                     del recipe["mission_id"]
                     recipe["operation_settings_id"] = op["operationSettingsId"]
-            if fields["planet_settings"] not in _PLANETS:
+            if not config and fields["planet_settings"] not in _PLANETS:
                 recipe["planet_name_id"] = fields["planet_name_id"]
             try:
-                derived = derive_fields(recipe)
+                derived = derive_fields(recipe, config=config)
             except ValueError as exc:
                 result["unsupported_recipe"] = str(exc)
             else:
@@ -364,11 +386,16 @@ def main():
     inputs.add_argument("--capture", type=Path, help="Capture directory for the session link")
     inputs.add_argument("--seed", help="Hex seed or path to JSON containing F3FB fields")
     parser.add_argument("--hellforge", type=Path, help="Override the HellForge root from settings.json")
+    parser.add_argument("--config", type=Path, help="Read planet IDs and prepared mission rules")
     parser.add_argument("--output", type=Path, help="JSON report path (default stdout)")
     args = parser.parse_args()
     try:
-        result = (extract_seed(args.capture, args.hellforge) if args.capture
-                  else _report(load_seed(args.seed)))
+        config = None
+        if args.config:
+            from generation_config import GenerationConfig
+            config = GenerationConfig(args.config/"data")
+        result = (extract_seed(args.capture, args.hellforge, config=config) if args.capture
+                  else _report(load_seed(args.seed, config=config), config=config))
         text = json.dumps(result, indent=2)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""Static textures, coverage geometry and noise layers for normal Durgen terrain."""
+"""Static textures, coverage geometry and noise layers for ordinary maps."""
 from pathlib import Path
 import struct
 import subprocess
@@ -46,6 +46,7 @@ def zone_noise(settings):
 
 def flattening_mask(routes, ids, region, *, world=2048):
     """+F3D660. Emit coverage before the op 148 filtering pass."""
+    # +F3D677..+F3D698 reads the original key, without the op 4 remap.
     rules = {region.u32(k): region.u8(k+33) for k in range(0x238, 0x678, 68)}
     image = np.zeros((1024, 1024), bool)
     for site, links, kind in zip(routes.sites, routes.cells, ids, strict=True):
@@ -182,7 +183,13 @@ def water_atlas(config, fields, grid, labels, *, world=2048):
     for key in reversed(batches):
         batch = batches[key]
         zone = zones[key-1]
-        level = _water_level(zone.f32(0xe4))
+        # +F6C74C..+F6C758. Both -500 and -501 skip drawing entirely.
+        # Writing zero here would introduce a false discontinuity at the
+        # edge of an otherwise uniform regional water plane.
+        height = zone.f32(0xe4)
+        if height <= -500:
+            continue
+        level = _water_level(height)
         cutoff = F(zone.f32(0xe8))
         batch[:, 1] = F(1)-batch[:, 1]
         for tri in batch.reshape(-1, 3, 3):

@@ -117,6 +117,12 @@ class Model:
         return result
 
     def texture(self, index, directory):
+        bound = getattr(self, "_bound_images", {}).get(index)
+        if bound is not None:
+            path = directory / bound.name
+            if not path.exists():
+                shutil.copyfile(bound, path)
+            return str(path)
         image = self.doc["images"][self.doc["textures"][index]["source"]]
         if "uri" in image:
             # Only the local content-addressed cache populated by compact_model.
@@ -135,6 +141,10 @@ class Model:
         return str(path)
 
     def _read_image(self, index):
+        bound = getattr(self, "_bound_images", {}).get(index)
+        if bound is not None:
+            with Image.open(bound) as img:
+                return np.asarray(img)
         image = self.doc["images"][self.doc["textures"][index]["source"]]
         if "uri" in image:
             if not SHARED_IMAGE.fullmatch(image["uri"]):
@@ -215,16 +225,25 @@ class Model:
                                                        "detail_mask_", base)):
             return
         ids = image_id("triplanar_detail_albedo"), image_id("triplanar_detail_data")
-        if ids == ("0x97d390d15d499b0c", "0xcdf23c25ccab7a90"):
+        placeholders = ids == ("0x97d390d15d499b0c", "0xcdf23c25ccab7a90")
+        replacement = rec.get("material_override")
+        if placeholders or (replacement and rocks):
             if not rocks:
                 rec["unresolved_rock"] = True
                 return
             from terrain_materials import _resource
             h = _resource(extra.get("filediver_material_name", ""))
-            params = rocks["params"].get(h,{})
-            if params:
-                rec["rock_override_material"] = h
-                extra = extra | params
+            if replacement:
+                # A full replacement GLB already has its own constants. Keep
+                # the original ID for provenance and the snow-cover branch.
+                rec["rock_override_material"] = replacement["source"]
+                params = {} if placeholders else dict(rock_textures=dict(
+                    albedo=_resource(ids[0]), normal=_resource(ids[1])))
+            else:
+                params = rocks["params"].get(h,{})
+                if params:
+                    rec["rock_override_material"] = h
+                    extra = extra | params
             arrays = rocks["material_arrays"](params).copy()
             rec["planet_override"] = True
         else:
@@ -255,7 +274,7 @@ class Model:
                 arrays["vista"][key] = extra.get(key,[1])[0]
         rec.update(rock=arrays, albedo=arrays["albedo"][0], source="vista" if vista else "rock_array")
 
-    def material(self, idx, directory, rocks=None):
+    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None):
         m = self.doc["materials"][idx] if idx is not None else {}
         pbr, extra = m.get("pbrMetallicRoughness", {}), m.get("extras", {})
         color = pbr.get("baseColorFactor")
@@ -266,6 +285,8 @@ class Model:
                    cutoff=m.get("alphaCutoff", 0.5), two_sided=m.get("doubleSided", False),
                    metallic=pbr.get("metallicFactor", 0), roughness=pbr.get("roughnessFactor", 0.75),
                    ao=False, source="constant")
+        if redirects:
+            rec.update(redirects)
         for key, ref in (("albedo", pbr.get("baseColorTexture")), ("normal", m.get("normalTexture")),
                          ("orm", pbr.get("metallicRoughnessTexture"))):
             if ref is not None:
@@ -302,7 +323,9 @@ class Model:
             if (not apply_colony(self, rec, extra, directory) and not apply_platform(self, rec, extra, directory)
                     and not apply_illuminate(self, rec, extra, directory)):
                 self._custom_surface(rec, pbr, extra, directory)
-        if self.path.name.endswith(".speedtree.glb"):
+        if speedtree is None:
+            speedtree = self.path.name.endswith(".speedtree.glb")
+        if speedtree:
             from speedtree_materials import apply_speedtree
             apply_speedtree(self, rec, extra, directory)
         else:
@@ -426,7 +449,7 @@ def compact_model(source: Path, target: Path):
 
 
 def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
-                  model=None, part_names=None):
+                  model=None, part_names=None, planet=None):
     from mesh_tangents import tangents
     if model is None:
         model = Model(path)
@@ -459,7 +482,8 @@ def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
         faces = remap.reshape(-1, 3)
         if mat not in slots:
             slots[mat] = len(materials)
-            materials.append(model.material(mat, folder, rocks))
+            materials.append(planet.material(model, mat, folder, rocks, kind) if planet and mat is not None
+                             else model.material(mat, folder, rocks))
         slot = slots[mat]
         xyz = (pos @ world[:3, :3].T + world[:3, 3]) * 100
         normals = (model.array(a["NORMAL"])[used] @ np.linalg.inv(world[:3, :3])

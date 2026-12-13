@@ -145,6 +145,76 @@ def _pattern(ids):
     return next(iter(ids)) if len(ids) == 1 else "{" + ",".join(sorted(ids)) + "}"
 
 
+def planet_tables(overrides):
+    """Validate IDs before using them in cache paths or Filediver filters."""
+    if not isinstance(overrides, dict):
+        raise ValueError("Invalid planet resource table")
+    materials = overrides.get("material", {})
+    textures = overrides.get("texture", {})
+    if not all(isinstance(table, dict) and all(isinstance(key, str) and re.fullmatch(r"0x[0-9a-f]{16}", key)
+                                               for pair in table.items() for key in pair)
+               for table in (materials, textures)):
+        raise ValueError("Invalid planet resource IDs")
+    return materials, textures
+
+
+def _city_snow(row):
+    # glacier_shared redirects this city slot to snow_tamped_cities. Its
+    # material_index (16) is independent of both the projector slot (28)
+    # and the slice in the environment's snow PNRB array (3).
+    return (row["projector"] == "super_earth_city_scenario_projector"
+            and row["projector_slot"] == 28
+            and row.get("original_material") == "0x9a5cb3ffb2771740"
+            and row["material"] == "0xc67989b95145d9ce"
+            and row.get("material_index") == 16
+            and row.get("shading") == dict(base_material="0x96eb0557e68fabdc",
+                                           displacement="0x119fe03a8a7bd62f",
+                                           glints="0x91a1cd28100d6a82", snow_index=3,
+                                           snow_tile=.75, grading_group_id=0, uv_mapping_technique=0))
+
+
+def _planet_materials(rows, overrides, game, fd, root):
+    """Resolve a selected projector's material first, then its texture bindings."""
+    materials, textures = planet_tables(overrides)
+    ids = {materials[row["material"]] for row in rows.values() if row["material"] in materials}
+    resolved = {}
+    if ids:
+        with TemporaryDirectory(dir=root) as directory:
+            out = Path(directory)
+            _run(game, fd, out, "material", _pattern(ids), "--material-format", "raw")
+            for file in out.rglob("*.material.main"):
+                name = file.relative_to(out).as_posix().removesuffix(".material.main")
+                key = _resource(name)
+                if key in ids:
+                    resolved[key] = dict(name=name, **_material(file.read_bytes()))
+    result = {}
+    for slot, row in rows.items():
+        target = materials.get(row["material"])
+        if target:
+            # Retain the projector slot and scale. Never mix the original
+            # material's shader parameters with a replacement's textures.
+            row = dict(resolved.get(target, {}), original_material=row["material"], material=target,
+                       projector=row["projector"], projector_slot=row["projector_slot"],
+                       tiling=row["tiling"], evidence=row["evidence"], baked=False)
+        else:
+            row = row.copy()
+        for key in ("albedo", "nar"):
+            if key in row:
+                row[key] = textures.get(row[key], row[key])
+        if "shading" in row:
+            shading = row["shading"] = row["shading"].copy()
+            for key in ("displacement", "glints"):
+                if key in shading:
+                    shading[key] = textures.get(shading[key], shading[key])
+        if target and "albedo" not in row:
+            if not _city_snow(row):
+                _LOG.warning("No supported planet material %s for terrain layer %d", target, slot)
+                continue
+            row["snow"] = True
+        result[slot] = row
+    return result
+
+
 def _catalogue(game, fd, root):
     cache = root / "projectors-v5.json"
     if cache.exists():
@@ -365,9 +435,11 @@ def _snow_layer(row, snow, root):
     base = "0x856baaff700e93ce" if windswept else "0x96eb0557e68fabdc"
     tile = data.get("snow_tile_01" if windswept else "snow_tile")
     index = data.get("snow_index")
-    if (row["projector"] != "arctic_planet_specific_projector"
-            or _SNOW_MATERIALS.get(slot) != (row["material"], index)
-            or data.get("base_material") != base or data.get("uv_mapping_technique") != 0
+    arctic = (row["projector"] == "arctic_planet_specific_projector"
+              and _SNOW_MATERIALS.get(slot) == (row["material"], index))
+    if not (arctic or _city_snow(row)):
+        return None
+    if (data.get("base_material") != base or data.get("uv_mapping_technique") != 0
             or data.get("glints") != "0x91a1cd28100d6a82"
             or not math.isclose(tile or 0, .2 if windswept else .75, abs_tol=1e-6)):
         return None
@@ -413,6 +485,8 @@ def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
         for layer in sorted(ambiguous):
             _LOG.warning("Ambiguous terrain material binding for layer %d", layer)
             del rows[layer]
+        if not legacy and terrain.get("resource_overrides"):
+            rows = _planet_materials(rows, terrain["resource_overrides"], game, filediver, root)
         if not rows:
             _LOG.warning("No terrain projector bindings available")
             return {}
@@ -452,4 +526,6 @@ def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
             result[slot]["nar"] = images[row["nar"]]
         if row.get("shading"):
             result[slot]["shading"] = row["shading"]
+        if "original_material" in row:
+            result[slot]["original_material"] = row["original_material"]
     return result

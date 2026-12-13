@@ -1,8 +1,11 @@
+import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
-from snow_resources import _bindings, _CONTROL, _RESOURCES
+from snow_resources import _bindings, _CONTROL, _RESOURCES, _static_bindings
 from speedtree_materials import apply_speedtree, bind_snow_scatter
+from stingray_hash import id_string64
 from terrain_materials import _resource
 
 
@@ -25,6 +28,23 @@ def environment():
 
 
 class SnowResourcesTest(unittest.TestCase):
+    def test_static_grading_and_full_resolution_entity(self):
+        resources = id_string64("content/art_shared/shading_environments/snow_resources_fullres")
+        kinds = {2: "SettingType_F32", 3: "SettingType_String", 4: "SettingType_Vector"}
+        raw = {}
+        for key, part in zip((17, resources), environment()["components"], strict=True):
+            props = {p["key"]: dict(type=kinds[p["type"]], data=p["value"] + "\0"
+                                    if p["type"] == 3 else p["value"]) for p in part["properties"]}
+            component = dict(categories=["shading_environment", part["template"].split("/")[-1]],
+                             thin_hashes=[part["properties"][1]["value"]], data=props)
+            raw[key] = {".json": json.dumps(dict(infos=[dict(components=[component])]))}
+        with patch("generation_height._extract", return_value=raw) as extract:
+            result = _static_bindings("0x11", "library", "fd")
+        extract.assert_called_once_with({17, resources}, "entity", dict(game="library", filediver="fd"))
+        self.assertEqual(result["shader"], _bindings(environment())["shader"])
+        self.assertEqual(result["control_entity"], "0x11")
+        self.assertEqual(result["resource_entity"], f"0x{resources:016x}")
+
     def test_single_bound_fullres_texture_and_separate_color_scalars(self):
         env = environment()
         data = _bindings(env)

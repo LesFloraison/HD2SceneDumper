@@ -48,23 +48,35 @@ class Placement:
     branches: tuple
 
 
-def _direct(data):
-    """Level stream. Resources are grouped by type and layer, then stored in runs."""
+def _direct(data, active_layers=(DEFAULT,)):
+    """Each resource has layer (name, first, count) runs and a shared record table."""
     start, end = struct.unpack_from("<II", data, 0xbc)
     if not 0x100 <= start <= end-4 or end > len(data):
         raise ValueError("Invalid level SpeedTree bounds")
     off = start+4
     for _ in range(_u32(data, start)):
-        if off+28 > end:
+        if off+16 > end:
             raise ValueError("Truncated SpeedTree run")
-        resource, layers, layer, first, last, count = struct.unpack_from("<Q5I", data, off)
-        off += 28
-        if (layers, first, last) != (1, 0, count) or off+48*count > end:
-            raise ValueError("Unsupported SpeedTree run")
-        if layer == DEFAULT:
-            for pos in range(off, off+48*count, 48):
-                x, y, z, scale = struct.unpack_from("<4f", data, pos)
-                yield Tree(resource, pos, (x, y, z), scale)
+        resource, layers = struct.unpack_from("<QI", data, off)
+        groups = off+12
+        off = groups+12*layers+4
+        if not layers or off > end:
+            raise ValueError("Invalid SpeedTree layer table")
+        count = _u32(data, off-4)
+        if off+48*count > end:
+            raise ValueError("Truncated SpeedTree instances")
+        cursor = 0
+        for j in range(layers):
+            layer, first, size = struct.unpack_from("<3I", data, groups+12*j)
+            if first != cursor or first+size > count:
+                raise ValueError("Invalid SpeedTree layer range")
+            cursor += size
+            if layer in active_layers:
+                for pos in range(off+48*first, off+48*cursor, 48):
+                    x, y, z, scale = struct.unpack_from("<4f", data, pos)
+                    yield Tree(resource, pos, (x, y, z), scale)
+        if cursor != count:
+            raise ValueError("Incomplete SpeedTree layer ranges")
         off += 48*count
     if off != end:
         raise ValueError("Unexpected trailing data in SpeedTree runs")

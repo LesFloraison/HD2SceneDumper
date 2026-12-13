@@ -91,14 +91,29 @@ def _adjust(q, normal, slope):
     return q
 
 
-def place(poses, align, normals, height):
-    """Apply op 94 point heights and optional three-point slope alignment."""
+def place(poses, align, normals, height, *, targets=None):
+    """Attach to op 94, or to a per-instance constant surface for a fixed stamp."""
     if height.shape != (4096, 4096) or height.dtype not in (np.dtype("<u2"), np.dtype("<f4")):
         raise ValueError("Expected the op94 R32 height field or a quantized u16 approximation")
     if height.dtype == np.dtype("<u2"):
         height = height.astype(np.float32)*(1000/65535)-500
 
-    def sample(xy):
+    # +F47041..+F4713F. FLT_MAX selects the map, all other heights
+    # (including zero) select a 2x2 texture filled with the stamp value.
+    sentinel = np.finfo(np.float32).max
+    if targets is not None:
+        targets = np.array([sentinel if z is None else z for z in targets], np.float32)
+        if targets.shape != (len(poses),) or not np.isfinite(targets).all():
+            raise ValueError("Invalid stamp height targets")
+        if np.all(targets == sentinel):
+            targets = None
+
+    def sample(xy, fixed):
+        if fixed is not None:
+            use_map = fixed == sentinel
+            result = fixed.copy()
+            result[use_map] = sample(xy[use_map], None)
+            return result
         # +d5dd0. Flip the row after integer conversion. Negating Y
         # before conversion chooses a different row at exact boundaries.
         x, y = ((xy/2048+.5)*4096).astype(np.int32).T
@@ -107,17 +122,19 @@ def place(poses, align, normals, height):
         return height[4095-y, x]
 
     xy = poses[:, 3, :2].astype(np.float32)
-    poses[:, 3, 2] = poses[:, 3, 2].astype(np.float32)+sample(xy)
+    poses[:, 3, 2] = poses[:, 3, 2].astype(np.float32)+sample(xy, targets)
     if not align.any():
         return
     xy = xy[align]
+    if targets is not None:
+        targets = targets[align]
     normal = np.asarray(normals[align], np.float32)
     if not np.isfinite(normal).all() or np.any(_length(normal) < 1e-5):
         raise ValueError("Invalid level surface normal")
 
     def corner(dx, dy):
         point = xy + np.array([dx, dy], np.float32)
-        return np.column_stack((point, sample(point)))
+        return np.column_stack((point, sample(point, targets)))
 
     right = corner(.5, -.5)
     left = corner(-.5, -.5)

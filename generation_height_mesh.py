@@ -60,16 +60,14 @@ def fine_triangles(cells, links, edges, heights):
 
 def layout_mesh(config, fields, row):
     """Independent op 3 and op 4 data from a generated layout."""
-    from generation_routes import predict_routes
-    from generation_voronoi import build_diagram
+    from generation_grid_heights import layout_routes
     from generation_voronoi_heights import mesh_heights
     from generation_voronoi_mesh import fine_mesh
+    from generation_voronoi_priority import route_widths
 
     seed = row["seed"]
     params = row["parameters"]
-    points = predict_routes(seed, mission_fraction=params["mission_fraction"], margin=params["margin"],
-                            world=params["world"], spacing=params["route_spacing"], fraction=params["fraction"])
-    routes = build_diagram(points["sites"], points["bounds"], routes=True)
+    routes = layout_routes(row, params)
     paths = {int(key): value for key, value in row["road_segments"].items()}
     areas = dict(cells=row["final_cell_types"], groups=row["final_height_groups"], ids=row["final_subregion_ids"])
     merged = dict(merged=row["merged"], order=row["merge_order"])
@@ -78,12 +76,11 @@ def layout_mesh(config, fields, row):
         raise ValueError("Rebuild the layout with --all-sites to include rejected attempts")
     mesh = fine_mesh(routes, paths, sites)
     # The convoy widens roads later. Use only the pre-convoy widths.
-    zones = config.records("zone_data")
-    widths = {zones[k-1].f32(off) for k in set(areas["cells"]) for off in (0x198, 0x19c)}
-    if len(widths) != 1:
-        raise ValueError("Variable route widths are unsupported")
-    cells, heights = mesh_heights(seed, config, fields, routes, areas, merged, paths,
-                                  [widths.pop()]*len(routes.edges), sites, mesh)
+    widths = row.get("registered_widths")
+    if widths is None:
+        widths, _ = route_widths(config.records("zone_data"), areas["cells"], routes.edges,
+                                 row["road_types"], seed)
+    cells, heights = mesh_heights(seed, config, fields, routes, areas, merged, paths, widths, sites, mesh)
     edges = [(*e.vertices, *e.points[0], *e.points[1]) for e in mesh.edges]
     site_xyz = ((*xy, z) for xy, z in zip(mesh.sites, np.concatenate(cells), strict=True))
     return fine_triangles(site_xyz, mesh.cells, edges, heights)

@@ -6,6 +6,7 @@ checks compare instance origins, which can intentionally be underground.
 """
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -98,13 +99,15 @@ def sample_scatter_float32(xy, height, meta):
     return z, np.stack((dx/length, dy/length, f(2)/length), axis=1)
 
 
-def scatter_float32(values, height, meta):
+def scatter_float32(values, height, meta, *, upright=None):
     """Replay procedural samples. Static trees can have intentional offsets and orientations."""
     z_differences = up_differences = 0
     max_z = max_up = 0.
     for start in range(0, len(values), 65536):
         batch = values[start:start+65536]
         z, up = sample_scatter_float32(batch[:, :2], height, meta)
+        if upright is not None:
+            up[upright[start:start+len(batch)]] = (0, 0, 1)
         z_differences += count(batch[:, 2] != z)
         up_differences += count(np.any(batch[:, 4:7] != up, axis=1))
         max_z = max(max_z, float(np.max(np.abs(batch[:, 2]-z))))
@@ -164,15 +167,20 @@ def scatter_group(records, height, meta, procedural):
             row["coverage"] = coverage(xy[mask & within], cell, radius)
         info["species"][key] = row
     if procedural:
-        info["float32_reference"] = scatter_float32(v, height, meta)
+        # Rotation mode 1 keeps the world Z axis on sloping ground.
+        fixed = [int(k, 16) for k, row in known.items() if row.get("rotation_mode") == 1]
+        upright = np.isin(ids, np.array(fixed, dtype="<u8"))
+        info["float32_reference"] = scatter_float32(v, height, meta, upright=upright)
         # A single float32 UV rounding on a steep slope can exceed 1 mm
         # against the ideal double-precision surface. Exempt only rows for
         # which the native callback's height AND up vector replay exactly.
-        outliers = v[np.abs(bilinear) > .001]
+        mask = np.abs(bilinear) > .001
+        outliers, fixed_up = v[mask], upright[mask]
         exact = 0
         for start in range(0, len(outliers), 65536):
             batch = outliers[start:start+65536]
             z, up = sample_scatter_float32(batch[:, :2], height, meta)
+            up[fixed_up[start:start+len(batch)]] = (0, 0, 1)
             exact += count((z == batch[:, 2]) & np.all(up == batch[:, 4:7], axis=1))
         info["height_bilinear"].update(exact_float32_over_1mm=exact,
                                        unexplained_over_1mm=len(outliers) - exact)
@@ -383,6 +391,27 @@ def _part_matrices(entries, binding, nodes, roots, reflection, parents=()):
     return matrices, len(indices)
 
 
+def _baked_road(folder, asset, entries):
+    """Road placements are baked into the vertices of one world-space mesh."""
+    from city_road_import import _CURBS, _MARKINGS
+    ids = [u["id"] for u in entries]
+    roles = {u.get("city_model") for u in entries}
+    if (len(roles) != 1 or not roles <= _CURBS | _MARKINGS or len(set(ids)) != len(ids)
+            or asset["road_source_units"] != ids or asset.get("masked_rows")
+            or set(asset["road_sha256"]) != {"geometry", "attributes"}):
+        raise ValueError("Invalid road source inventory")
+    for field, suffix in (("geometry", ".mesh"), ("attributes", ".attributes")):
+        path = folder / (asset["key"] + suffix)
+        if Path(asset[field]).name != path.name:
+            raise ValueError("Unexpected road geometry path")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != asset["road_sha256"][field]:
+                raise ValueError("Baked road geometry or vertex attributes changed")
+    if not np.array_equal(np.fromfile(folder / (asset["key"]+".transforms"), "<f4"),
+                          np.eye(4, dtype="<f4").ravel()):
+        raise ValueError("Baked roads require an identity transform")
+
+
 def compare_units(source, folder, job, issues):
     scene = load(source / "scene.json")
     groups = {}
@@ -399,6 +428,8 @@ def compare_units(source, folder, job, issues):
         return result
 
     checked = linked = placements = verified = masked = 0
+    baked = 0
+    scene_verified = False
     mismatch = []
     components = job.get("unit_components", {})
     generated = job.get("generated_visibility", {})
@@ -447,6 +478,20 @@ def compare_units(source, folder, job, issues):
                     raise ValueError("Unexpected component asset")
                 asset = assets.pop(subkey)
                 path = folder / Path(asset["instances"]).name
+                if "road_source_units" in asset or "road_sha256" in asset:
+                    if (info or scene.get("source") != "independent_generation"
+                            or path.name != key+".transforms"):
+                        raise ValueError("Unexpected baked road asset")
+                    if not scene_verified:
+                        digest = load(source / "independent.json")["sha256"]["scene.json"]
+                        with (source / "scene.json").open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                                raise ValueError("City source poses or control points changed")
+                        scene_verified = True
+                    _baked_road(folder, asset, entries)
+                    placements += 1
+                    baked += len(entries)
+                    continue
                 if path.stat().st_size != roots.nbytes:
                     raise ValueError("Instance file length mismatch")
                 raw = np.fromfile(path, "<f4")
@@ -516,6 +561,7 @@ def compare_units(source, folder, job, issues):
     if not stamps_ok:
         issues.append("stamp transforms or resources differ")
     return dict(checked=checked, missing={k:len(v) for k,v in groups.items()}, mismatched=mismatch,
+                baked_road_sources=baked,
                 placements=placements, verified_part_poses=verified, masked_placements=masked, with_stamp_reference=linked,
                 stamps=len(stamps), stamps_match=stamps_ok)
 
@@ -562,6 +608,8 @@ def check(source):
     words = grid(source, "material.u32", "<u4", meta["material_width"], meta["material_height"])
     zones = grid(source, "zone.u32", "<u4", meta["zone_width"], meta["zone_height"])
     issues = []
+    if meta.get("levels_complete") is False:
+        issues.append("capture reports incomplete level assets")
     scale, bias = meta.get("height_scale_m", 1000)/65535., meta.get("height_offset_m", -500)
     result = dict(issues=issues, height_grid=list(height.shape[::-1]),
                   elevation_range_m=[float(height.min())*scale+bias, float(height.max())*scale+bias],

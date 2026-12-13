@@ -91,6 +91,17 @@ class DecalBindingsTests(unittest.TestCase):
     def bind(self, raw=None):
         return decals.bind_decals(self.scene, self.stamps, {LEVEL: raw if raw is not None else level_bytes()})
 
+    def test_link_normalizes_authored_quaternion_and_preserves_scale(self):
+        raw = bytearray(prefab_level())
+        pos, = struct.unpack_from("<I", raw, 0x70)
+        struct.pack_into("<7f", raw, pos+28, 0, 0, .5, .5, 2, -3, 4)
+        (at, pose, key), = decals._roots(LEVEL, raw)
+        self.assertEqual((at, key), (pos, PREFAB))
+        self.assertEqual(pose.tolist(), [[0, 2, 0, 0], [3, 0, 0, 0], [0, 0, 4, 0], [1, 2, 0, 1]])
+        struct.pack_into("<4f", raw, pos+28, 0, 0, 0, 0)
+        with self.assertRaisesRegex(ValueError, "quaternion"):
+            decals._roots(LEVEL, raw)
+
     def test_direct_match_preserves_live_pose_and_evidence(self):
         report = json.loads(json.dumps(self.bind(), allow_nan=False))
         self.assertEqual((report["total"], report["level_zero"], report["matched"]), (2, 1, 1))

@@ -1,5 +1,7 @@
-"""Level generation op 24. Assign initial locations to shuffled radial clusters."""
+"""Ops 24 and 158. Group initial locations and compute final mission boundaries."""
 from dataclasses import dataclass, field
+
+import numpy as np
 
 from generation_locations import Random
 from generation_math import F, TAU, PI, sin_approx, cos_approx, stamp_radius
@@ -16,6 +18,28 @@ class Cluster:
 
 def variant(config, loc):
     return config.locations[loc.group].array(0x28, 24)[loc.category].array(8, 456)[loc.variant]
+
+
+def mission_boundary(config, params, locations):
+    """Op 158, +F85B70. Only expand the boundary once all locations are frozen."""
+    half = F(params["world"] * .5)
+    radius = half * F(params["mission_fraction"])
+    satellites = None
+    for loc in locations:
+        if not loc.stamp_id or loc.variant == 255 or loc.category == 255:
+            continue
+        if hasattr(loc, "parent_index"):
+            if satellites is None:
+                satellites = {r.u32(0): r for r in config.records("satellite_groups")}
+            template = satellites[loc.group].array(8, 0x1e8)[loc.variant]
+        else:
+            template = variant(config, loc)
+        if template.f32(0x16c) != np.finfo(F).max:
+            continue
+        dx, dy = F(loc.x) - half, F(loc.y) - half
+        extent = np.sqrt(dx*dx + dy*dy) + stamp_radius(config.stamps[loc.stamp_id])
+        radius = max(radius, extent)
+    return float(radius / half)
 
 
 def arrange(groups, rng, params, settings, centered):
@@ -61,16 +85,16 @@ def clusters(config, fields, seed, locations):
             total = sum((radii[j] for j in subset), F(0))
             count = min(4, int(total / F(150) + F(1)))
         groups.extend(Cluster(subregion=i+1) for _ in range(min(len(subset), count)))
-    if not groups or any(t.kind not in (1, 3, 5, 6, 7, 8) for t in locations):
+    if not groups or any(t.kind not in (1, 3, 5, 6, 7, 8, 9) for t in locations):
         raise ValueError("Unsupported cluster population")
     arrange(groups, rng, config.parameters(fields), settings, any(v & 0x100 for v in flags))
 
     def special(i):
         return locations[i].kind == 6 or flags[i] & 0x80
 
-    # +F79FD8. Mission anchors first. An outpost prefers the group with the
-    # fewest outposts. Other kinds use the smallest sum of bounding radii.
-    for kinds in ((7,), (6,), (3,), (1, 5, 8)):
+    # +F79FD8..+F7A0C6. Outposts and then respawn points (+F79110)
+    # balance their own counts. Other kinds minimize the total radius.
+    for kinds in ((7,), (6,), (3,), (9,), (1, 5, 8)):
         for j, loc in enumerate(locations):
             if loc.kind not in kinds:
                 continue
@@ -78,8 +102,8 @@ def clusters(config, fields, seed, locations):
                           and not (special(j) and any(special(i) for i in g.members))]
             if not candidates:
                 raise ValueError("No matching location cluster")
-            if loc.kind == 3:
-                best = min(candidates, key=lambda g: sum(locations[i].kind == 3 for i in g.members))
+            if loc.kind in (3, 9):
+                best = min(candidates, key=lambda g: sum(locations[i].kind == loc.kind for i in g.members))
             else:
                 best = min(candidates, key=lambda g: g.radius)
             best.members.append(j)

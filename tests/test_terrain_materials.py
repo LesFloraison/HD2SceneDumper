@@ -116,6 +116,32 @@ class TerrainMaterialsTest(unittest.TestCase):
             self.assertFalse(fallback[12]["verified"])
             self.assertEqual(fallback[12]["albedo"], "c.png")
 
+    def test_planet_material_then_texture_overrides(self):
+        original, target, albedo, replacement, nar = [f"0x{i:016x}" for i in range(1, 6)]
+        source = self.catalogue[self.specific]["12"]
+        source.update(material=original, shading={"snow_index": 3})
+        terrain = dict(projectors=[self.specific],
+                       resource_overrides=dict(material={original: target}, texture={albedo: replacement}))
+
+        def extract(game, fd, folder, kind, pattern, *options):
+            self.assertEqual((kind, pattern), ("material", target))
+            data = bytearray(136)
+            struct.pack_into("<I", data, 64, 2)
+            data.extend(struct.pack("<2I2Q", 0xdc88db85, 0x1d6fe607, int(albedo, 16), int(nar, 16)))
+            (folder / (target + ".material.main")).write_bytes(data)
+
+        with patch.object(tm, "_catalogue", return_value=self.catalogue), \
+                patch.object(tm, "_run", side_effect=extract), \
+                patch.object(tm, "_textures", return_value={replacement: "new.png", nar: "normal.png"}):
+            row = tm.resolve_terrain({}, terrain, self.game, self.fd, self.cache)[12]
+            self.assertEqual((row["original_material"], row["material"]), (original, target))
+            self.assertEqual((row["albedo"], row["nar"]), ("new.png", "normal.png"))
+            self.assertNotIn("snow_index", row.get("shading", {}))
+            self.assertEqual((source["material"], source["albedo"]), (original, "0x002"))
+            terrain["resource_overrides"]["material"][original] = "*"
+            with self.assertLogs("terrain_materials", level="WARNING"):
+                self.assertFalse(tm.resolve_terrain({}, terrain, self.game, self.fd, self.cache))
+
     def test_arctic_pnrb_maps_and_distinct_sampling_rates(self):
         projector = "arctic_planet_specific_projector"
         rows = {}
@@ -159,6 +185,61 @@ class TerrainMaterialsTest(unittest.TestCase):
             self.assertEqual(set(resolve()), {13,16})
             bindings.return_value = None
             self.assertEqual(resolve(), {})
+
+    def test_city_snow_requires_matching_redirect_and_environment(self):
+        name = "super_earth_city_scenario_projector"
+        original, target = "0x9a5cb3ffb2771740", "0xc67989b95145d9ce"
+        source = dict(material=original, albedo="paving", nar="normals", tiling=.25, baked=False)
+        rows = {"28": source}
+        overrides = dict(material={original: target}, texture={})
+        terrain = dict(projectors=[name], resource_overrides=overrides)
+        slices = [self.game / f"{i}.png" for i in range(4)]
+        Image.new("RGBA", (2, 2), (11, 22, 255, 44)).save(slices[3])
+        snow = dict(texture="snow_pnrb_array", glints="glitter.png", pnrb=slices,
+                    shader=dict(snow_base_color=[1, .5, 0], snow_roughness=.8),
+                    control_entity=33, resource_entity=34)
+        params = {0x51764e98: 16, 0x016ba55d: 3, 0xed8bddbe: .75, 0x8499a8cd: 0, 0x2c0e446c: 0}
+
+        def extract(game, fd, folder, kind, pattern, *options):
+            self.assertEqual((kind, pattern), ("material", target))
+            data = bytearray(136)
+            struct.pack_into("<Q", data, 24, 0x96eb0557e68fabdc)
+            struct.pack_into("<I", data, 64, 2)
+            struct.pack_into("<I", data, 104, len(params))
+            data.extend(struct.pack("<2I2Q", 0x09bdff27, 0x213aa1e1,
+                                    0x119fe03a8a7bd62f, 0x91a1cd28100d6a82))
+            for i, key in enumerate(params):
+                data.extend(struct.pack("<5I", 0, 1, key, 4*i, 4))
+            data.extend(struct.pack(f"<{len(params)}f", *params.values()))
+            (folder / (target + ".material.main")).write_bytes(data)
+
+        def resolve(build=25480438):
+            return tm.resolve_terrain(dict(build=build), terrain, self.game,
+                                      self.fd, self.cache, source=self.game)
+
+        with patch.object(tm, "_catalogue", return_value={name: rows}), \
+                patch.object(tm, "_run", side_effect=extract), \
+                patch("snow_resources.resolve_snow", return_value=snow) as bindings:
+            row = resolve()[28]
+            self.assertEqual((row["original_material"], row["material"]), (original, target))
+            self.assertEqual((row["projector_slot"], row["shader_material_index"]), (28, 16))
+            self.assertEqual((row["snow"]["slice"], row["snow"]["repeats_per_metre"]), (3, .140625))
+            self.assertTrue(row["verified"] and row["snow"]["rotated"])
+            self.assertFalse(row["minimap"])
+            self.assertEqual(source["albedo"], "paving")
+            self.assertEqual(resolve(build=1), {})
+            bindings.return_value = None
+            self.assertEqual(resolve(), {})
+            bindings.return_value = snow
+            with self.assertLogs("terrain_materials", level="WARNING"):
+                overrides["texture"]["0x119fe03a8a7bd62f"] = "0x0000000000000001"
+                self.assertEqual(resolve(), {})
+                overrides["texture"].clear()
+                params[0x016ba55d] = 2
+                self.assertEqual(resolve(), {})
+                params[0x016ba55d] = 3
+                rows["27"] = rows.pop("28")
+                self.assertEqual(resolve(), {})
 
     def test_legacy_fixture_uses_material_index_only_for_old_build(self):
         self.catalogue[self.specific]["12"]["material_index"] = 18

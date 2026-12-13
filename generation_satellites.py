@@ -1,4 +1,4 @@
-"""Op 142. Satellite stamps orbit existing locations on ordinary maps."""
+"""Op 142. Orbital, entry-based and structured roadside satellite stamps."""
 from collections import Counter
 from dataclasses import dataclass
 
@@ -6,9 +6,10 @@ import numpy as np
 
 from generation_clusters import variant
 from generation_exploration import _border_distance2, _forbidden
-from generation_locations import Location, Random, allowed_map, eligible, rotation
-from generation_math import F, TAU, PI, box_corners, cos_approx, sin_approx, stamp_radius
-from generation_spread import Shape, spacing
+from generation_locations import Location, LocationFilter, Random, rotation, subregions
+from generation_math import (F, TAU, PI, HALF_PI, _center, box_corners, cos_approx, direction_approx,
+                             sin_approx, stamp_radius)
+from generation_spread import Shape, placement_zone, placement_zones, spacing, zone_conflict
 
 
 @dataclass
@@ -17,6 +18,13 @@ class _Candidate:
     index: int
     record: object
     shape: Shape
+
+
+@dataclass(kw_only=True)
+class _Satellite(Location):
+    # Original location index, before the terrain pass filters out placeholders
+    # and locations without flattening. Multiple parents may share a group.
+    parent_index: int
 
 
 def _bounds(shape, loc):
@@ -35,45 +43,77 @@ def _bounds(shape, loc):
     return F(loc.x) + (dx*c-dy*s), F(loc.y) + (dy*c+dx*s), radius
 
 
-def _pool(config, fields, parent, groups, maps, filters):
-    planet = config.planet(fields["planet_settings"])
+def _pool(config, parent, groups, allowed, zones):
     result = []
     for key in parent.array(0x100, 4):
         group = key.u32(0)
         for index, v in enumerate(groups[group]):
-            if v.u8(0x1c8) != 1 or not allowed_map(maps, fields["race"], planet.u32(0x2d0), v):
-                continue
-            if not eligible(v, fields, filters, set()):
-                continue
-            if v.u8(0x1d5) & 1:
+            if v.u8(0x1c8) != 1 or not allowed(v):
                 continue
             stamp = config.stamps[v.u64(8)]
             radius = stamp_radius(stamp)
-            shape = Shape(stamp, radius, radius, v.u16(0x160), F(v.f32(0x58)), F(v.f32(0x16c)), 1)
+            flag, = subregions(v)
+            shape = Shape(stamp, radius, radius, v.u16(0x160), F(v.f32(0x58)), F(v.f32(0x16c)), flag,
+                          placement_zone(v, zones), F(v.f32(0x148)))
             result.append(_Candidate(group, index, v, shape))
     return result
 
 
-def _position(rng, candidate, loc, radius):
+def _entry_point(stamp, entry):
+    spline = stamp.array(0x30, 32)[entry.u8(9)]
+    return spline.array(8, 8)[entry.u8(10)]
+
+
+def _position(rng, candidate, loc, parent, entries, *, roadside=False):
     v = candidate.record
     low, high = F(v.f32(0x1cc)), F(v.f32(0x1d0))
     distance = F(rng.fraction())*(high-low) + (low+candidate.shape.radius)
     rng.draw()  # +F2CA20. Even one active subregion consumes a draw.
-    direction = F(rng.fraction()) * TAU
+    if not roadside and v.u8(0x1d5) & 1:
+        # +F87A29 and +F29BD0. Use the parent's entry spline and heading
+        # as an anchor. Rejected placements leave that entry available.
+        slot = rng.index(len(entries))
+        entry = entries[slot]
+        angle = F(loc.angle) - HALF_PI
+        x, y = _center(_entry_point(parent.stamp, entry), loc.x, loc.y, angle)
+        direction = F(entry.f32(4)) + angle
+    else:
+        slot = None
+        direction = F(rng.fraction()) * TAU
     c, s = cos_approx(direction), sin_approx(direction)
-    return F(loc.x)+c*radius+c*distance, F(loc.y)+s*radius+s*distance, direction
+    if roadside:
+        x, y = F(loc.x), F(loc.y)
+    elif slot is None:
+        x, y = F(loc.x)+c*parent.radius, F(loc.y)+s*parent.radius
+    return x+c*distance, y+s*distance, direction, slot
 
 
-def _rotation(rng, candidate, direction):
+def _rotation(rng, candidate, direction, parent, *, roadside=False):
     mode = candidate.record.u8(0x1d4)
     if mode in (0, 1):
-        if candidate.shape.stamp.u32(0x28):
-            raise ValueError("Unsupported entry-relative orientation")
-        return float(direction-PI+(PI if mode == 1 else F(0)))
+        angle = direction - PI
+        stamp = candidate.shape.stamp
+        for entry in stamp.array(0x20, 12):
+            if entry.u8(8) == 1:
+                # +F88502. Face the first compatible entry toward the parent.
+                p = _entry_point(stamp, entry)
+                x, y = F(p.f32(0)), F(p.f32(4))
+                length = np.sqrt(x*x+y*y)
+                if length < F(.0001):
+                    raise ValueError("Satellite entry at the stamp origin")
+                heading = direction_approx(x/length, y/length)
+                angle = F(float(angle) - (float(heading) - float(HALF_PI)))
+                break
+        return float(angle+(PI if mode == 1 else F(0)))
+    if mode == 2:
+        return parent.angle
     if mode == 3:
         return float(F(rng.fraction()) * TAU)
     if mode == 4:
         return rotation(candidate.shape.stamp, rng)
+    if mode == 5:
+        # +F886AF. Only the roadside fit replaces the initial zero heading.
+        return float(direction) if roadside else 0.
     raise ValueError("Unsupported satellite rotation")
 
 
@@ -84,17 +124,20 @@ def satellites(config, fields, seed, locations, routes, areas):
     center = F(params["world"] * .5)
     radius = center * F(params["mission_fraction"])
     groups = {r.u32(0): r.array(8, 0x1e8) for r in config.records("satellite_groups")}
-    maps = {r.u8(0): r.u16(2) for r in settings.array(0x180, 4)}
-    filters = {r.u32(0): r for r in settings.array(0x170, 56)}
+    allowed = LocationFilter(config, fields)
+    zones = placement_zones(config, fields)
     rng = Random(seed, "add_satellite_locations")
-    placed = [Shape.read(config, loc) for loc in locations]
+    placed = [Shape.read(config, loc, zones) for loc in locations]
     bounds = np.array([_bounds(shape, loc) for shape, loc in zip(placed, locations)], F)
     forbidden = _forbidden(config.region(fields), routes, areas, center, radius)
     limits = Counter()
     result = []
+    lots = None
+    roadside_indices = set()
     for index, parent in enumerate(locations):
         rec = variant(config, parent)
-        pool = _pool(config, fields, rec, groups, maps, filters)
+        pool = _pool(config, rec, groups, allowed, zones)
+        entries = list(placed[index].stamp.array(0x20, 12))
         placed_here = 0
         minimum = {}
         for _ in range(256):
@@ -103,7 +146,8 @@ def satellites(config, fields, seed, locations, routes, areas):
             i = 0
             while i < len(pool):
                 v = pool[i].record
-                if v.u8(0x15c) and limits[v.u64(8)] >= v.u8(0x15c):
+                if ((v.u8(0x15c) and limits[pool[i].group, pool[i].index] >= v.u8(0x15c))
+                        or (v.u8(0x1d5) & 1 and not entries)):
                     pool[i] = pool[-1]
                     pool.pop()
                 else:
@@ -114,7 +158,16 @@ def satellites(config, fields, seed, locations, routes, areas):
             v = candidate.record
             shape = candidate.shape
             sid = v.u64(8)
-            x, y, direction = _position(rng, candidate, parent, placed[index].radius)
+            roadside = params["map_type"] == 2 and bool(v.u8(0x1d5) & 2)
+            x, y, direction, slot = _position(rng, candidate, parent, placed[index], entries, roadside=roadside)
+            if roadside:
+                from generation_city_placement import RoadsideLots
+                if lots is None:
+                    lots = RoadsideLots(routes, locations, center, radius)
+                choice = lots.find((x, y), sid, shape.stamp)
+                if choice is None:
+                    continue
+                cell, (x, y, direction) = choice
             d = np.sqrt((x-center)**2 + (y-center)**2)
             if d + shape.radius > radius - shape.radius*F(settings.f32(0x2c)):
                 continue
@@ -123,15 +176,35 @@ def satellites(config, fields, seed, locations, routes, areas):
                 limits_by_shape[index] *= F(1) - F(v.f32(0x1d8))
                 minimum[sid] = limits_by_shape
             distances = np.sqrt((x-bounds[:, 0])**2 + (y-bounds[:, 1])**2)
-            if np.any(distances - (shape.radius + bounds[:, 2]) < minimum[sid]):
+            clearance = distances - (shape.radius + bounds[:, 2])
+            if roadside and roadside_indices:
+                # +F87D00. Occupied roadside lots are already excluded.
+                clearance[list(roadside_indices)] = np.inf
+            if np.any(clearance < minimum[sid]):
+                continue
+            if any(zone_conflict(shape, other, px-x, py-y, gap)
+                   for other, (px, py, _), gap in zip(placed, bounds, clearance)):
                 continue
             if _border_distance2(x, y, forbidden) < shape.radius**2:
                 continue
-            angle = _rotation(rng, candidate, direction)
-            loc = Location(candidate.group, 0, candidate.index, float(x), float(y), 0, 1, 2, sid, angle)
+            angle = _rotation(rng, candidate, direction, parent, roadside=roadside)
+            if roadside:
+                from generation_subregion_stamps import _Shape, _contact
+                lots.used.add(cell)
+                anchor = _Shape(parent.stamp_id, placed[index].stamp).body(F(parent.x), F(parent.y), parent.angle, 1)
+                child = _Shape(sid, shape.stamp).body(x, y, angle, 1)
+                if _contact(anchor, child)[0] > np.finfo(F).eps:
+                    continue
+                roadside_indices.add(len(placed))
+            loc = _Satellite(candidate.group, 0, candidate.index, float(x), float(y), 0,
+                             shape.subregion, 0x102 if roadside else 2, sid, angle,
+                             parent_index=index)
             result.append(loc)
             placed.append(shape)
-            limits[sid] += 1
+            limits[candidate.group, candidate.index] += 1
+            if slot is not None:
+                entries[slot] = entries[-1]
+                entries.pop()
             placed_here += 1
             bounds = np.vstack((bounds, _bounds(shape, loc)))
             minimum.clear()

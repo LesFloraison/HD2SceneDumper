@@ -45,8 +45,22 @@ class TestGenerationRoutes(unittest.TestCase):
         self.assertFalse(report["verified"])
         self.assertEqual(report["matching_sites"], 2)
 
+    def test_city_grid_is_clipped_before_random_thinning(self):
+        from generation_grid import predict_grid
+        from generation_passes import pass_seed
+        settings = dict(world=128, spacing=16, fraction=.75, map_type=1, margin=2)
+        bounds, sites = predict_grid(128, 16, .75)
+        full = predict_routes(11, mission_fraction=.75, **settings)
+        self.assertEqual(full["sites"], sites)
+        self.assertEqual(full["bounds"], bounds)
+        self.assertEqual(full["draws"], 0)
+        self.assertEqual(full["end_state"], pass_seed(11, "generate_routes"))
+        thin = predict_routes(11, mission_fraction=.4, **settings)
+        self.assertLess(set(thin["sites"]), set(sites))
+        self.assertGreater(thin["draws"], 0)
+
     def test_unknown_map_or_unavailable_data(self):
-        for field, value in (("map_type", 1), ("finalized", True), ("spacing", 0),
+        for field, value in (("map_type", 4), ("finalized", True), ("spacing", 0),
                              ("seed", True), ("margin", -1), ("mission_fraction", float("nan"))):
             data = sample()
             data[field] = value

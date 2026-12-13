@@ -54,8 +54,11 @@ def compose(local, parent):
     b = np.asarray(parent, dtype=np.float32)
     if a.shape[-2:] != (4, 4) or b.shape[-2:] != (4, 4):
         raise ValueError("Expected row-vector transforms")
-    result = (a[..., :, 0, None]*b[..., None, 0, :] +
-              a[..., :, 1, None]*b[..., None, 1, :] +
-              a[..., :, 2, None]*b[..., None, 2, :])
-    result[..., 3, :] += b[..., 3, :]
+    # A small yaw can put an otherwise normal basis component into the
+    # subnormal range. SSE discards that product before accumulating it.
+    a, b = _flush(a), _flush(b)
+    result = _flush(a[..., :, 0, None]*b[..., None, 0, :])
+    for k in (1, 2):
+        result = _flush(result + _flush(a[..., :, k, None]*b[..., None, k, :]))
+    result[..., 3, :] = _flush(result[..., 3, :] + b[..., 3, :])
     return result

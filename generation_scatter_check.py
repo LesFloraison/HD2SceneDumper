@@ -106,7 +106,13 @@ def main():
     parser.add_argument("rasters", type=Path)
     parser.add_argument("--reference", type=Path, help="Check the predicted prefix against this capture")
     parser.add_argument("--output", type=Path, help="New file for the procedural prefix only")
-    parser.add_argument("--sandy", type=Path, help="Use raw build-specific rules instead of bundled constants")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--sandy", type=Path, help="Use raw build-specific rules instead of bundled constants")
+    source.add_argument("--seed", help="Recipe or descriptor for the planet and faction")
+    parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
+    parser.add_argument("--palette", nargs="+", type=int, help="Ordered IDs from the preceding zone pass")
+    parser.add_argument("--density-tier", type=int, choices=range(4), default=2)
+    parser.add_argument("--radius-m", type=float, help="Override radius from generation settings")
     parser.add_argument("--stamps", type=Path, help="Also test authored branch coverage for these stamp poses")
     parser.add_argument("--levels", type=Path, help="Raw level directory with hash filenames")
     parser.add_argument("--settings", type=Path, default=Path("settings.json"))
@@ -115,7 +121,22 @@ def main():
         parser.error("Specify --output, --reference or both")
     if args.stamps and not args.reference:
         parser.error("--stamps requires --reference")
-    settings = {}
+    if (args.palette is None) != (args.seed is None):
+        parser.error("Provide --seed and --palette together")
+    settings = dict(density_tier=args.density_tier)
+    if args.seed is not None:
+        from generation_config import GenerationConfig
+        from generation_scatter_tables import rules_for
+        from generation_seed import decode_seed, load_seed
+        config = GenerationConfig(args.config / "data")
+        fields = decode_seed(load_seed(args.seed, config=config))
+        cfg = json.loads(args.settings.read_text(encoding="utf-8-sig"))
+        rules = rules_for(config, fields, args.palette, cfg)
+        params = config.parameters(fields)
+        settings.update(zone_palette=args.palette, active_filter=fields["race"], species_rules=rules,
+                        radius_m=params["world"] * params["fraction"] * .5)
+    if args.radius_m is not None:
+        settings["radius_m"] = args.radius_m
     if args.sandy:
         from generation_scatter_tables import from_binary
         settings["species_rules"] = from_binary(args.sandy.read_bytes())

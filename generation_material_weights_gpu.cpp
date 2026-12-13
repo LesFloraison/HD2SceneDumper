@@ -22,6 +22,8 @@ Texture2D<float> property0 : register(t3);
 Texture2D<float> property1 : register(t4);
 Texture2D<float> routes : register(t5);
 Texture2D<float4> grain : register(t6);
+Texture2D<float> height2 : register(t7);
+Texture2D<float> height3 : register(t8);
 SamplerState linearClamp : register(s0);
 SamplerState wrapNoise : register(s1);
 cbuffer Brush : register(b0) {
@@ -80,11 +82,14 @@ float peaks(Vertex v) : SV_TARGET {
 }
 float heightAt(float2 uv) {
     return mip == 0 ? height0.SampleLevel(linearClamp, uv, 0)
-                    : height1.SampleLevel(linearClamp, uv, 0);
+         : mip == 1 ? height1.SampleLevel(linearClamp, uv, 0)
+         : mip == 2 ? height2.SampleLevel(linearClamp, uv, 0)
+                    : height3.SampleLevel(linearClamp, uv, 0);
 }
 float angle(float2 uv) {
-    float step = mip == 0 ? 1./2048 : 1./1024;
-    float k = mip == 0 ? 1.0 : .5;
+    float side = 2048 >> int(mip + .5);
+    float step = 1. / side;
+    float k = side / 2048.;
     float u = heightAt(uv-float2(step,0))*k - heightAt(uv+float2(step,0))*k;
     float v = heightAt(uv+float2(0,step))*k - heightAt(uv-float2(0,step))*k;
     float3 normal = float3(u,v,2);
@@ -93,6 +98,22 @@ float angle(float2 uv) {
     a = a * (2*r) - .2121143937;
     a = a * (2*r) + 1.5707287788;
     return a * sqrt(1-2*r) * .6366183162;
+}
+float heightBand(float2 uv) {
+    // a844132fbd92fe17. The third brush parameter is the full width
+    // of each edge of the band, not a mip. Do the subtraction after
+    // converting to the normalized height domain, as in the material.
+    float2 limits = float2(start, end);
+    float2 lo = (limits - mip*.5) + 500;
+    float2 hi = (limits + mip*.5) + 500;
+    // Preserve the driver's fused normalization of the sampled height.
+    // Rounding metres + 500 first changes some narrow blends by one byte.
+    precise float h = max(.00001, mad(height0.SampleLevel(linearClamp, uv, 0), .001, .5));
+    precise float2 bottom = lo*.001;
+    precise float2 width = mad(hi, .001, -bottom);
+    precise float2 dist = mad(-lo, .001, h);
+    float2 t = dist / width;
+    return saturate(t.x) * saturate(1-t.y);
 }
 float opacity(Vertex v) {
     if (mode == 0) return v.weight;
@@ -105,7 +126,14 @@ float opacity(Vertex v) {
     float mask = 1;
     if (mode == 2) mask = saturate((angle(v.uv)-start)/(end-start));
     if (mode == 3) mask = saturate((routes.Sample(linearClamp,v.uv)-start)/(end-start));
-    float n = grain.Sample(wrapNoise, v.noiseUV)[uint(channel)];
+    if (mode == 6) mask = heightBand(v.uv);
+    // The shader saturates a ramp per component. Integer IDs 4..7
+    // therefore select alpha, like 3, instead of indexing past float4.
+    float4 noise = grain.Sample(wrapNoise, v.noiseUV);
+    float n = noise.x*saturate(1-channel)
+            + noise.y*saturate(channel)*saturate(2-channel)
+            + noise.z*saturate(channel-1)*saturate(3-channel)
+            + noise.w*saturate(channel-2);
     float level = mask * bias * factor;
     float weight = saturate((n*sharpness + (level*sharpness+level))-sharpness);
     if (mode == 4) {
@@ -305,8 +333,15 @@ struct Renderer {
         auto noise = input(256, DXGI_FORMAT_R8G8B8A8_UNORM, 9);
         vertex("screen",false);
         auto height0 = pass("down",ground,2048);
-        auto half = pass("down",height0,1024);
-        auto height1 = pass("blurY",pass("blurX",half,1024),1024);
+        // terrain_generator_properties generates each subsequent mip from
+        // the previous filtered output. Zone 68 requests mip 3 for slopes.
+        auto nextHeight = [&](Surface sourceHeight, UINT side) {
+            auto down = pass("down",sourceHeight,side);
+            return pass("blurY",pass("blurX",down,side),side);
+        };
+        auto height1 = nextHeight(height0,1024);
+        auto height2 = nextHeight(height1,512);
+        auto height3 = nextHeight(height2,256);
         auto property0 = pass("peaks",height0,2048,DXGI_FORMAT_R16_FLOAT);
         auto property1 = pass("peaks",height1,1024,DXGI_FORMAT_R16_FLOAT);
         // +F52CC0. Each quadrant has its own local viewport. Rendering directly
@@ -322,8 +357,9 @@ struct Renderer {
         viewport(2048);
         ctx->OMSetRenderTargets(8,targets,nullptr);
         ID3D11ShaderResourceView* srvs[] = {ground.view.Get(), height0.view.Get(), height1.view.Get(),
-            property0.view.Get(),property1.view.Get(), routes.view.Get(), noise.view.Get()};
-        ctx->PSSetShaderResources(0,7,srvs);
+            property0.view.Get(),property1.view.Get(), routes.view.Get(), noise.view.Get(),
+            height2.view.Get(), height3.view.Get()};
+        ctx->PSSetShaderResources(0,9,srvs);
         vertex("project",true);
         auto erase = pixel("erase"), paint = pixel("addBrush");
         auto multiply = blend(false), add = blend(true);

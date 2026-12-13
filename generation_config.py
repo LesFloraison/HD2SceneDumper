@@ -5,6 +5,17 @@ from pathlib import Path
 import re
 import struct
 
+from generation_mission_rules import LEGACY_MODIFIERS, MISSION_MODIFIERS_SHA256, STRUCTURED_DISTANCES_SHA256
+from stingray_hash import id_string64
+
+
+_RESOURCE_TYPES = {id_string64(name): name for name in
+                   ("level", "prefab", "unit", "speedtree", "material", "texture", "particles")}
+
+OUTPOST_MISSIONS = (1, 6, 7, 8)
+COMPONENT_MISSIONS = (2, 3)
+LAYOUT_MISSIONS = (*OUTPOST_MISSIONS, *COMPONENT_MISSIONS)
+
 
 def dl_hash(name):
     """DataLibrary type names use a different hash from Stingray assets."""
@@ -153,6 +164,30 @@ def _f32(value):
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
+def _structured_distance(region, row, difficulty, distances=None):
+    """+F417BB. Map type 2 indexes by difficulty and the region's pattern type."""
+    if distances is None:
+        # Compatibility with configs prepared before structured_distances.bin.
+        distances = ((.65, .65, .70), (.70, .70, .75), (.75, .75, .80),
+                     (.80, .80, .85)) + ((.85, .85, .90),)*6
+    if row is None or not 1 <= difficulty <= len(distances)+1:
+        raise ValueError("Structured maps require matching build 25480438 difficulty settings")
+    values = distances[min(difficulty, len(distances))-1]
+    if difficulty > len(distances):
+        # HellForge SDK 20 +6F508..+6F578 copies the final triplet and
+        # multiplies it by the same map_scale as the normal +F0..FC row.
+        scale = row.f32(0xf0)
+        if not 1 <= scale <= 2 or row.f32(0xf4) != scale or row.f32(0xfc) != scale:
+            raise ValueError("Inconsistent extended difficulty map scale")
+        values = tuple(_f32(_f32(v)*scale) for v in values)
+    if row.f32(0xf8) != _f32(values[0]):
+        raise ValueError("Structured maps require matching build 25480438 difficulty settings")
+    kind = region.u8(0x678)
+    if kind >= len(values):
+        raise ValueError("Unknown structured route pattern")
+    return _f32(values[kind])
+
+
 def _choose(seed, weights):
     # +1758E5F and +175920B. Use the whole u64 modulo the weight sum.
     units = [int(_f32(weight * 1000)) for weight in weights]
@@ -198,6 +233,65 @@ class GenerationConfig:
         self.directory = Path(directory)
         self._tables = {}
 
+    @cached_property
+    def mission_rules(self):
+        from generation_mission_rules import MissionRules
+        path = self.directory.parent / "mission_rules.json"
+        return MissionRules(path.read_bytes()) if path.is_file() else None
+
+    @cached_property
+    def mission_modifiers(self):
+        from generation_mission_rules import mission_modifiers
+        path = self.directory.parent / "mission_modifiers.bin"
+        return mission_modifiers(path.read_bytes()) if path.is_file() else None
+
+    @cached_property
+    def structured_distances(self):
+        from generation_mission_rules import structured_distances
+        path = self.directory.parent / "structured_distances.bin"
+        return structured_distances(path.read_bytes()) if path.is_file() else None
+
+    def _distances(self, kind):
+        from generation_mission_rules import mission_distances
+        if not self.mission_rules or not (self.directory.parent/"mission_deltas.json").is_file():
+            raise ValueError(f"Mission kind {kind} requires mission_deltas.json from prepare_mission_rules.py")
+        return mission_distances(self.directory.parent, self.mission_rules.missions, kind)
+
+    @cached_property
+    def horde_distances(self):
+        return self._distances(2)
+
+    @cached_property
+    def objective_distances(self):
+        return self._distances(3)
+
+    def difficulty(self, level):
+        if not self.mission_rules:
+            return None
+        if type(level) is not int or not 1 <= level <= len(self.mission_rules.difficulty):
+            raise ValueError("Invalid difficulty level")
+        body = self.mission_rules.difficulty[level-1]
+        return DLRecord(body, 0, 0, len(body))
+
+    def objective_name(self, key):
+        if self.mission_rules:
+            return self.mission_rules.objectives[key]["name"]
+        from mission_objectives import OBJECTIVE_NAMES
+        return OBJECTIVE_NAMES[key]
+
+    def objective_kind(self, mission_id, objective_id):
+        if self.mission_rules:
+            slots = self.mission_rules.missions[mission_id]["slots"]
+            return next((slot[3] for slot in slots if slot[0] == objective_id), None)
+
+    def objective_unplaced(self, key):
+        if self.mission_rules:
+            return self.mission_rules.objectives[key]["unplaced"]
+
+    def region_flags(self, settings, branch, effects):
+        return {m.u8(0x1c) for v, r in self.variants(settings, branch) if v.f32(0x10) > 0
+                for m in _modes(r) if not m.u32(8) or m.u32(8) in effects}
+
     def records(self, table):
         if not re.fullmatch("[a-z0-9_]+", table):
             raise ValueError("Expected table name without generated_ prefix or .dl_bin suffix")
@@ -226,6 +320,46 @@ class GenerationConfig:
             return self.planets[settings]
         except KeyError as exc:
             raise ValueError("Unknown planet settings ID") from exc
+
+    @cached_property
+    def _override_groups(self):
+        groups = {}
+        for table in self.records("planet_override_settings"):
+            for group in table.array(0, 40):
+                key = group.u32(8)
+                name = group.text(0)
+                if not name or id_string64(name) >> 32 != key or key in groups:
+                    raise ValueError("Invalid or duplicate planet override group")
+                groups[key] = group
+        return groups
+
+    def resource_overrides(self, fields):
+        """Return per-type resource redirects for this planet and selected mission mode."""
+        planet = self.planet(fields["planet_settings"])
+        flag = self.mode_settings(fields).u8(0x1c)
+        result = {name: {} for name in _RESOURCE_TYPES.values()}
+        previous = {}
+        # +F75597..+F755BD compares the selector to the region flag. City
+        # and factory regions share map type 2 but use different flags.
+        for ref in planet.array(0x350, 8):
+            if ref.u8(4) not in (0, flag):
+                continue
+            group = self._override_groups.get(ref.u32(0))
+            if group is None:
+                raise ValueError(f"Unknown planet override group 0x{ref.u32(0):08x}")
+            for row in group.array(24, 24):
+                kind = _RESOURCE_TYPES.get(row.u64(0))
+                source, target = row.u64(8), row.u64(16)
+                if kind is None or not source or not target:
+                    raise ValueError("Invalid planet override resource")
+                # +F75700..+F75764 also redirects the earlier destination
+                # when a variant overrides a shared resource a second time.
+                prior = previous.setdefault((kind, source), [])
+                for old_target in prior:
+                    result[kind][old_target] = target
+                result[kind][source] = target
+                prior.append(target)
+        return result
 
     def territory(self, settings, index):
         """Use the backend territoryIndex to locate the original planet cell."""
@@ -259,7 +393,8 @@ class GenerationConfig:
 
     def selection(self, fields):
         """Choose the original region and mode once, before any placement retries."""
-        flags = _FLAGS.get(fields["mission_id"])
+        flags = (self.mission_rules.region_flags(fields["mission_id"]) if self.mission_rules
+                 else _FLAGS.get(fields["mission_id"]))
         if not flags:
             raise ValueError("Unknown mission region flags")
         seed = fields["mission_seed"]
@@ -277,7 +412,7 @@ class GenerationConfig:
     def mode_settings(self, fields):
         return self.selection(fields)[2]
 
-    def parameters(self, fields, *, restarts=0):
+    def parameters(self, fields, *, restarts=None):
         """InitLevel and SetupMissionDistance. No live scenario or campaign overrides."""
         config, = self.records("generation_settings")
         variant, region, mode = self.selection(fields)
@@ -286,20 +421,51 @@ class GenerationConfig:
         map_type = mode.u8(0x1d)
         difficulty = fields["difficulty"]
         kind = fields["mission_kind"]
-        if map_type not in (0, 1) or not 1 <= difficulty <= 10 or kind not in (1, 2, 6):
+        maximum = len(self.mission_rules.difficulty) if self.mission_rules else 10
+        if (map_type not in (0, 1, 2, 3) or type(difficulty) is not int or
+                not 1 <= difficulty <= maximum or kind not in LAYOUT_MISSIONS):
             raise ValueError("Unsupported mission size settings")
-        if kind == 2:
+        override = -1.
+        sources = {}
+        if kind in COMPONENT_MISSIONS:
+            distances = self.horde_distances if kind == 2 else self.objective_distances
+            override = distances.get(fields["mission_id"])
+            if override is None or (override != -1. and not 0 < override <= 1):
+                raise ValueError(f"Invalid mission kind {kind} radius override")
+        if override != -1.:
+            mission = _f32(override * _f32(.38))
+        elif kind == 2:
+            # +F4168B and +F41E74. A sentinel keeps the Horde radius
+            # in metres. Kind 3 instead keeps the ordinary difficulty row.
             mission = _f32(config.f32(0x44) / (world * .5))
         else:
-            # Difficulty row +F0, type-indexed. Blitz loosens its cap after retries.
-            limits = ((.575, .7, .82), (.7, .8, .9))[map_type]
-            scale = _f32(limits[difficulty-1]) if difficulty <= 3 else 1.
-            if kind == 6:
+            # Difficulty row +F0, type-indexed.
+            row = self.difficulty(difficulty)
+            if map_type == 2:
+                scale = _structured_distance(region, row, difficulty, self.structured_distances)
+                sources["structured_distances_sha256"] = (
+                    STRUCTURED_DISTANCES_SHA256 if self.structured_distances is not None else None)
+            elif row:
+                scale = row.f32(0xf0 + 4*map_type)
+            else:
+                # Type 3 (hive world) has the same +FC values as type 1's +F4.
+                limits = (.575, .7, .82) if map_type == 0 else (.7, .8, .9)
+                scale = _f32(limits[difficulty-1]) if difficulty <= 3 else 1.
+            modifiers = self.mission_modifiers or LEGACY_MODIFIERS
+            if kind in modifiers:
+                sources["mission_modifiers_sha256"] = (
+                    MISSION_MODIFIERS_SHA256 if self.mission_modifiers is not None else None)
+                # +F419FD..+F41B1D. The target is the maximum map multiplier.
+                # The starting value for type 2 is indexed by route pattern.
+                item = modifiers[kind]
+                base = item.patterns[region.u8(0x678)] if map_type == 2 else item.maps[map_type]
+                target = max(m.maps[map_type] for m in modifiers.values())
+                if restarts is None:
+                    restarts = fields.get("_restarts", 0)
                 retry = min(1., _f32(_f32(.1) * restarts))
-                base = (.75, .875)[map_type]
-                scale = _f32(scale * _f32(_f32(_f32(1 - retry) * base) + retry))
+                scale = _f32(scale * _f32(_f32(_f32(1 - retry) * base) + _f32(target * retry)))
             mission = _f32(scale * _f32(.38))
         return dict(world=world, spacing=config.f32(0), route_spacing=config.f32(4),
                     fraction=config.f32(0xc), mission_fraction=mission, margin=config.f32(0x48),
                     map_type=map_type, region_flag=mode.u8(0x1c), region_id=variant.u32(0xc),
-                    region_name=variant.text(0))
+                    region_name=variant.text(0), **sources)

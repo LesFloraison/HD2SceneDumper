@@ -1,6 +1,97 @@
-# 从行动参数独立生成杜尔根地图
+# 从行动参数独立生成 HD2 的 UE 地图
 
-本页对应离线 build `25480438`、UE 5.6.1 和普通沙地任务 `region_sandy_mountain_islands`。目标局为 `20261213_020622_348`。输入、推算和核验分别由不同的入口负责。可以在退出游戏、没有历史记录和过程记录的情况下完成推算与 UE 导入。
+适用离线 build `25480438` 和 UE 5.6.1。输入、推算和核验分别由不同的入口负责。准备好同版本资源后，可以在退出游戏、没有历史记录和过程记录的情况下完成推算与 UE 导入。以下用杜尔根 `20261213_020622_348` 演示。
+
+## 配置与验证范围
+
+[生成入口](../generate_independent.py)接受原始 F3FB 或可推导 F3FB 的行动参数。它使用本仓库的 Python、NumPy、C++ 与 HLSL 实现生成逻辑。静态配置和资产仍需来自用户本机。Filediver 按需读取原始关卡、预制体、模型、地形图层、材质和贴图，所以只有代码与行动种子无法重建场景。生成时不需要游戏进程、原版生成器或历史地图。仅将采集记录用于生成后的对照。
+
+在[准备静态表与关卡](standalone_layout.md#本机复算)后，从已有的本版本静态导出补充行动规则和全生态散布表。本机路径示例如下。
+
+```powershell
+python -B prepare_mission_rules.py --source .cache/gen
+python -B generation_scatter_tables.py ../HF_analysis/out/all_biomes_scatter_rules.json --prepare-config build/independent-config
+```
+
+* 行动投影包含 25 个行动配置、162 个任务、152 个目标、11 档难度及 9 条公司标签记录，其中包括禁用的条目。详见[静态行动表](generation_seed.md#静态行动表)。缺少投影时只能使用旧样例规则。
+* [散布表](standalone_scatter.md)含 28 个生态的 118 个预设。星球表有 438 条记录。能解析配置、能生成一局、与 HD2 逐项匹配是三种不同的验证。上述统计只表示数据覆盖。
+* 默认入口覆盖终结族、机器人和光能族的普通及闪击任务（种类 1、6）、[歼灭与防守](standalone_layout.md#歼灭与防守任务)（种类 2）及[部分特殊星球任务](standalone_layout.md#特殊星球任务)（种类 3、7、8）。可生成自然地貌、殖民地和[蜂巢](standalone_layout.md#蜂巢地图)（地图类型 0、1、3）。[难度 11](standalone_layout.md#实验性难度-11) 与类型 2 的超大城市、工厂仍在实验。实时战役覆盖及特殊地形分支尚不完整。
+* 要对齐静态地图，需使用同一构建、星球及领土分支、行动配置、任务序号、难度、有效效果列表和本地密度等设置。日照、天气、补给另需对应环境输入。静态物件展开、物理、可见性、部分着色器与运行时事件仍有差异。UE 回读只验证导入过程。
+
+### 生态覆盖与资源缺口
+
+本版本的 28 套生态表中，有 23 套可由星球、地域变体和正权重模式引用，均至少有一局独立生成至原始场景文件。其中 `cyberstan`、`superearth` 仅用于类型 2。`forest`、`rift`、`rocky`、`savanna` 和 `snowy_forest` 未出现在正权重组合中。按星球、地域序号、地图类型和阵营去重，438 条行星记录涉及的 9,852 组分区散布规则全部可解析。其中类型 0、1、3 合计 7,545 组，类型 2 另有 2,307 组。此检查不判断行动是否在当前战役开放。
+
+```powershell
+python -B tests/check_biome_coverage.py --output build/generalization/biomes.json
+python -B tests/check_tree_resources.py --output build/generalization/trees.json
+```
+
+第一条命令后可追加多个生成目录，逐个核对产物散列、重算地域选择，按生态列出已提供的样本。报告中的 `untested` 表示本次未提供样本的可达生态。第二条命令从本机资源库检查 1,921 个原始关卡和 620 个外部预制体。算上替换链，267 种静态树都能找到，266 种程序化植被中有 264 种能找到。另有 6 个关卡含缺失的预制体引用。单个样本无法证明同一生态的所有地图都正确。
+
+* `primordial_blue` 和 `swamp` 实测分别有 31,245 和 127,838 个散布实例找不到原始树模型。`magma` 样本缺一个单位模型。相应 ID、变换和缺失统计保留在本机输出里，详见[资源清单](standalone_config.md)和[植被表](standalone_scatter.md)。
+* `rift_active` 样本有 1,682 个关卡、885,242 条程序化植被和 13,419 棵有效静态树。另有 1,049 条作者缩放为零的树，完成预制体选择后单独计数。部分远景仍使用不透明 GLB 近似投影，清单标明 `vista_projection`。
+
+### 超大城市和工厂（实验）
+
+地图类型 2 需显式传入 `--experimental-structured`。可以使用原始行动参数、完整 F3FB 或下面两份测试配方。命令从头计算路网、建筑、地形和单位。保留 `--intermediates` 可查看按顺序记录的地块和中间高度图。
+
+```powershell
+python -B generate_independent.py --seed examples/structured/superearth.json --experimental-structured --output build/independent/city --intermediates --ue
+python -B generate_independent.py --seed examples/structured/cyberstan_blitz.json --experimental-structured --output build/independent/factory --ue
+python -B tests/check_structured_layouts.py --workers 3 --output build/generalization/urban-layouts.json
+```
+
+[布局检查](../tests/check_structured_layouts.py)按本版静态表筛选启用且能匹配正权重、无需额外效果的类型 2 模式的任务，直接给定任务 ID，每项运行一组输入。33 项均成功生成有序关卡，并通过建筑中心不重复、坐标范围及关卡矩阵有限值检查。其中共享城市 26 项，冰原工厂 7 项。按阵营分为终结族 9、机器人 15、光能族 9，按任务分为普通 22、歼灭或防守 6、闪击 4、特殊 1。此检查不要求每项都导出完整场景或获得原生对照。
+
+下表三例均从静态配置开始，生成清单未报告缺失模型或物种。混合工厂对应[布局示例](standalone_layout.md#超大城市与工厂的分区和地点)的第四行。关卡数包含任务地点和远景。道路模型另计，超级地球样例生成 1,604 个道路相关单位。工厂没有这一步。
+
+|测试输入|关卡|道路地块|建筑地块|墙体地块|自然地块|程序化植被|静态树|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|[超级地球](../examples/structured/superearth.json)|1,280|254|1,010|0|0|393,593|3,845|
+|[赛博斯坦闪击](../examples/structured/cyberstan_blitz.json)|634|52|570|0|0|364,723|0|
+|沙地混合工厂|801|35|331|99|319|152,629|1,055|
+
+其中两张地图已经 UE 保存、重新加载和回读。两份报告中未映射单位和资产错误均为零。`verified=true` 表示回读符合导入作业。`full_fidelity_verified=false` 表示没有证明与游戏完全一致。
+
+|本机地图|关卡原点|网格资源|实例|地表权重图|近似材质记录|导入报告|
+|---|---:|---:|---:|---:|---:|---|
+|[超级地球](../UE/Content/Captures/Mission_mega03_183417_732744/Scene.umap)|1,280|564|414,502|6|548|[mega03](../build/generalization/mega03/report.json)|
+|[赛博斯坦闪击](../UE/Content/Captures/Mission_cyber03_185103_187267/Scene.umap)|634|338|377,929|3|270|[cyber03](../build/generalization/cyber03/report.json)|
+
+可执行 `.\OpenLatest.ps1 -Capture build/generalization/mega03` 或 `.\OpenLatest.ps1 -Capture build/generalization/cyber03` 打开地图。赛博斯坦使用投影后的两份二进制配置，第一轮即接受布局。高度、区域、材质、关卡、场景、地形元数据、天空、水面及植被共九份原始输出与调整重试公式前的同配方结果逐文件 SHA-256 一致。混合工厂只生成了原始输出。
+
+目前没有上述三局的原版初始地图可供比对。`independent.json`、`terrain.json` 及 UE 报告中的 `structured_limitations` 记录未验证的摆放、道路、墙体、着色和预制体选择等项目。特殊护送路线需要额外的道路拓宽处理，遇到该分支会明确报错。只需检查单次路网时可使用 `generate_layout.py --structured-roads`，输出标记为 `structured_roads`，不包含完整关卡。
+
+### 跨地域对照
+
+杜尔根和两组留出种子有原生初始状态摘要，三张栅格、完整植被、有序关卡和直接物件资源计数全部匹配。下表六局只有落地后 F9，全部有序关卡的资源与姿态、分区图和静态树均匹配。每张图有 16,777,216 个采样点。程序化植被按完整记录的多重集合取交集，保留重复项。
+
+| 行动输入 | 有序关卡 | 高度差点数 | 材质差点数 | 静态树 | 程序化植被交集 / 独立生成 / F9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Matar Bay 普通](../examples/seeds/20261212_172732_520.json) | 1,030 | 0 | 174 | 515 | 923,779 / 923,794 / 923,795 |
+| [Matar Bay 殖民地闪击](../examples/seeds/20261212_193633_479.json) | 748 | 0 | 251 | 574 | 891,949 / 891,965 / 891,963 |
+| [Crucible 普通](../examples/seeds/20261212_212823_395.json) | 1,173 | 0 | 100 | 1,998 | 533,174 / 533,179 / 533,182 |
+| [Crucible 歼灭](../examples/seeds/20261212_231025_223.json) | 224 | 68 | 169 | 633 | 826,946 / 826,959 / 826,963 |
+| [New Stockholm 光能族殖民地](../examples/seeds/20261212_232744_197.json) | 1,140 | 0 | 240 | 498 | 381,274 / 381,274 / 381,277 |
+| [Julheim 普通](../examples/seeds/20261213_015401_222.json) | 1,119 | 0 | 192 | 114 | 89,401 / 89,407 / 89,415 |
+
+Crucible 歼灭任务的高度差异集中在 9×10 范围内，最大差 0.1984 米。Julheim 的 UE 第 10、11 层着色尚未核验。仅凭 F9 无法判断局部差异是在初始生成时还是在后续地表变化时产生。两种沙地地域 `region_sandy_mix` 和 `region_sandy_surrounding_mountains` 已完成独立生成，缺少同局初始对照。
+
+New Stockholm 逐位匹配未绑定动态根碰撞的 8,324 个直接单位和 6,717 个预制体单位。独立选择的 62 个样本均匹配，全部 112 个衍生标记中有 81 个根变换与 F9 精确一致。该局、Matar Bay 殖民地闪击和 Crucible 普通任务的 UE 回读分别通过 397,870、905,159 和 549,956 个实例。三份报告的 `verified` 均为真，但 `full_fidelity_verified` 均为假。回读检查对象是导入作业，游戏画面的光照、材质、碰撞和运行时状态需分别验证。
+
+将上表六局与杜尔根一局合并，七局共 7,045 个关卡的资源、顺序和姿态匹配。按资源 ID 和 float32 根矩阵逐项配对，配额生成的可采集样本匹配 407/407。连同其他道具、拾取物和附件，衍生标记只匹配 1,115/1,279。更新后的 Matar Bay 殖民地闪击、Crucible 普通及歼灭标记只核对了原始输出，前述三局中的后两份 UE 地图仍是标记调整前的版本。
+
+只有落地后记录时，先独立生成，再运行下列对照。完整记录有差异时退出码为 1，报告会保留各部分的结果。加入 `--ue` 需两边都已完成 UE 导入和回读。
+
+```powershell
+$id = '20261212_232744_197'
+$dir = 'build/generalization/new-stockholm'
+python -B generate_independent.py --seed "examples/seeds/$id.json" --output $dir
+python -B verify_independent.py $dir --seed "examples/seeds/$id.json" --history "captures/$id" --physics-settings settings.json --output "$dir/verification.json"
+```
+
+另外用静态配置构造五组种类 2 的输入，均已生成地形、关卡、单位和植被。机器人冰地与光能族岩浆地貌的显式范围任务分别生成 284、194 个关卡。终结族沼地、机器人沙地与光能族岩浆地貌的防守任务分别生成 149、242、204 个关卡，输入见[防守任务测试](../tests/test_generation_horde.py)。这五组的生成清单均未报告缺失模型或物种，未核验游戏原图和 UE 导入。
 
 ## 本机复算
 
@@ -57,6 +148,14 @@ f3fb2392a89415d0f65a03085e221bb9550b2bbb282ac9bfda01e7a328ac010889d445330eb04e4a
 8. [天空](standalone_sky.md)使用行星名键选择太阳系模板和大气表，按领土格和战争秒数推进轨道，用大气透射率求日照。带样例上下文时共 18 个天空单位。背景船按 4 个预留槽位中第 0 个可见处理。[天气](standalone_weather.md)另用有效任务种子计算天气周期内的进度，混合雾和扬尘。生成的 `sky.json` 与采集的环境文件分开，UE 读取计算的光源方向、相对颜色、角直径、散射和高度雾。
 9. `scene.json` 保留单位来源，`stamps.json` 保存地块，`terrain.json` 保存栅格和物种信息。`scatter.bin` 先写程序化实例，后写预置树，每项为小端 u64 资源 ID 和 12 个 float32。`independent.json` 保存实际描述串、重试序列、静态清单摘要、输出统计与九个场景交换文件的散列。导入器按 `(X,−Y,Z)×100` 换算 UE 厘米，写入独立目录并由第二个 UE 进程回读。
 
+### 超大城市的道路模型（实验）
+
+部分类型 2 地图的生成配方包含第 168 步。[道路模型生成](../generation_city_models.py)使用路网、路口高程、分区的道路模板和已有地块的足迹，计算路沿、四种标线、街灯及信号灯的位置。工厂配方跳过这一步。`scene.json` 中的 `city_model` 标识用途，弯路沿的 `curb_corners` 保存四个平面控制点。道路布局可单独计算，展开灯杆预制体、获取模型信息和转换材质仍要读取本机 HD2 的静态资源。
+
+[生成场景导入](../city_road_import.py)按原始材质的顶点程序计算双边三次 Hermite 曲线。路沿和标线沿道路分别以 4 米和 14 米重复纹理，标线用原始颜色贴图的 Alpha 通道按 0.5 裁剪。每个适用的道路资源合成一个世界坐标网格。作业的 `road_source_units` 记录源单位编号，报告的 `imported_units` 计源单位，`imported_instances` 计实际导入的实例。街灯和信号灯按普通单位导入。遇到共用资源、分组显隐或未知材质覆盖时保留原始实例，原因记入 `city_road_meshes.skipped`。
+
+在本机 `3428204c` 配方中，1,369 个路沿及标线单位合并为 6 个网格，包含 368 段弯路沿。首次检查按单位逐一比较矩阵，误报合并网格的数量不符。修订后的检查器对同一作业复核源单位编号、源记录散列、几何、顶点属性和合并网格的单位矩阵。复核通过，未改动已保存的地图和 UE 回读数据。报告保留 `initial_snapshot_check_issues` 和 `snapshot_rechecked_after_import`。尚无同局原生道路对照，短路段筛选、灯具边界和灯杆预制体的随机顺序待核实，标线未叠加地表破损遮罩。
+
 ## 比较方法
 
 历史 F9 在进入任务后约 16.393 秒。另取相同 F3FB 在进入任务后 2.5 秒的原生记录作为早期对照。该对照仍包含运行时对象。静态输入不含玩家操作、投放细节、物理模拟时刻和完整的当地日照上下文，两份对照的差异见[原生复测](scene_generation.md)。
@@ -74,6 +173,8 @@ python -B compare_visibility.py $history $out --output "$out/visibility-comparis
 
 核验器在生成结束后才打开对照。它核对控制输入、生成清单和栅格散列，逐项比较三张图、有序关卡、两段散布文件的全部字节，以及带有关卡号的单位根变换多重集合。`shared_roots` 统计在两份对照中完全相同的记录，保持重复计数。它不能证明对象一定静止。`contact_heights` 只在模型、水平位置与基矩阵全相同且唯一配对时计算高度误差。`--repeat` 核对相同输入、延迟及投放位置的独立原生复测。`--physics-settings` 读取[原始物理主体及模型关节绑定](standalone_physics.md)。`--ue` 还检查两边已有的 UE 存盘回读证据与实际导入文件。发现不一致时报告照常写出，退出码为 1。不要把 `verified_import` 当成两张地图一致的判定。
 
+合批后的道路使用单位矩阵，顶点文件已经包含各段的平移、朝向及形变。`compare_imports.py` 对这类资源另行重算 `.mesh` 和 `.attributes` 的 SHA-256，先按各自作业中的 `road_sha256` 校验文件，再比较两份作业。顶点顺序变化也会造成差异。此检查不覆盖普通模型的顶点、材质图或最终画面。
+
 `tests/check_independent.py` 提供无需本机历史记录的回归核对。它只读已生成目录，在[三组原生摘要](../tests/independent_controls.json)中按 F3FB 匹配对应的早期对照。核对三张栅格、完整 `scatter.bin`、有序地块和直接物件的资源计数。地块按每条 `<Q16f` 编码，将有符号零规范成正零。直接物件按 `(关卡号, 资源)` 排序后按 `<IQ` 编码。加 `--physics-settings settings.json` 还核对关卡及预制体模型中未绑定动态根碰撞的 43,614 条姿态记录。测试不检查物理移动后的单位根或屏幕渲染。摘要只用于测试，不参与生成。
 
 ## 三组实测
@@ -90,7 +191,7 @@ python -B compare_visibility.py $history $out --output "$out/visibility-comparis
 
 ## UE 实测与同机位对照
 
-最新的本机目录为 `build/independent/standalone-11`。程序用 `--requests` 从目标局开局的两份请求和冻结战争数据推算七项输入，得到完整 F3FB。密度档 2，积分概率 30，背景槽位 0，天空和观察时刻使用日志经过毫秒数。`build/independent/static-08` 的 869 份资源全部通过散列核验。生成时没有保留中间图。两份留出场景为 `holdout-r9`、`convoy-test-r9`。场景和对照文件仅保存在本机。
+本节对照使用本机目录 `build/independent/standalone-11`。程序用 `--requests` 从目标局开局的两份请求和冻结战争数据推算七项输入，得到完整 F3FB。密度档 2，积分概率 30，背景槽位 0，天空和观察时刻使用日志经过毫秒数。`build/independent/static-08` 的 869 份资源全部通过散列核验。生成时没有保留中间图。两份留出场景为 `holdout-r9`、`convoy-test-r9`。场景和对照文件仅保存在本机。
 
 * [独立地图](../UE/Content/Captures/Mission_standalone_11_142623_354518/Scene.umap) 由独立 UE 进程回读。609 个网格资源、441,755 个实例、531 个贴花投影。未映射资源、资源错误和快照检查问题均为零。导入与回读日志均为 0 错误、0 警告。用 `.\OpenLatest.ps1 -Capture build/independent/standalone-11` 打开。
 * [原生早期 UE 作业对照](../build/independent/standalone-11/early-ue-comparison.json)中，高度、5 张 RGBA 权重图及材质槽、1,611 个有序地块、427,033 个散布实例全部相同。全部实例的精确交集为 441,570 / 441,794。
@@ -129,4 +230,4 @@ python -B compare_previews.py "$out/same-importer/verification.json" --close
 
 相同 F3FB 的原生早期对照与延迟对照出现不同位置的局部材质变化。历史变化的 214 个像素中有 203 个新增槽 7 的焦痕权重，延迟对照的 64 个变化像素中有 61 个新增该权重。两组变化区域没有交集。保留原始生成结果，不以历史相机、落点猜测或差异图回填地表。额外的物理接触、角色、动画和特效也需要各自的初始状态和事件。`all_compared_records_exact` 和 `inputs_exact` 仍为 false。
 
-这里只验证了该版本的沙地任务分支。尚未验证所有生态、任务类型、星球事件或其他密度档。场景运行后的局部变化、节点动画、全部可见性、物理碰撞与实时天气没有完整重建，整局严格比较仍有差异。
+本节的逐项统计只针对该版本的沙地任务。尚未验证所有生态、任务类型、星球事件或其他密度档。场景运行后的局部变化、节点动画、全部可见性、物理碰撞与实时天气没有完整重建，整局严格比较仍有差异。

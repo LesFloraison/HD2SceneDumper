@@ -27,6 +27,21 @@ def prefab():
 
 
 class TestStatic(unittest.TestCase):
+    def test_direct_multiple_layer_counts(self):
+        data = bytearray(0x12c+3*48)
+        struct.pack_into("<II", data, 0xbc, 0x100, len(data))
+        struct.pack_into("<IQ8I", data, 0x100, 1, 11, 2, 34, 0, 2, static.DEFAULT, 2, 1, 3)
+        for i in range(3):
+            struct.pack_into("<4f", data, 0x12c+48*i, i, 4, 5, 1)
+        self.assertEqual([tree.xyz[0] for tree in static._direct(data)], [2])
+        self.assertEqual([tree.xyz[0] for tree in static._direct(data, {34})], [0, 1])
+        self.assertEqual([tree.xyz[0] for tree in static._direct(data, {34, static.DEFAULT})], [0, 1, 2])
+        for off, value in ((0x10c, 12), (0x120, 1), (0x124, 0), (0x124, 2), (0x128, 4)):
+            corrupt = data.copy()
+            struct.pack_into("<I", corrupt, off, value)
+            with self.assertRaises(ValueError):
+                list(static._direct(corrupt))
+
     def test_direct_run(self):
         data = bytearray(0x150)
         struct.pack_into("<II", data, 0xbc, 0x100, len(data))

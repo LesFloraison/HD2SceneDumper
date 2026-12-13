@@ -1,4 +1,4 @@
-// Zone brushes (op 61) and the water-height correction (op 12).
+// Zone brushes (op 61), water correction (op 12), city surfaces (ops 169/170/168).
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -36,6 +36,20 @@ float4 paint(Vertex v) : SV_TARGET {
     float value = elevation.Sample(wrapNoise, v.uv);
     float z = (pow(abs(value), power) * (1.0-low) + low) * amplitude;
     return float4(z.xxx, v.weight);
+}
+// 0x671080f3766141af, VS +4384 / PS +6776. Smooth the vertex mask
+// before interpolation. Height and opacity vary independently.
+struct CityVertex {
+    float4 position : SV_POSITION;
+    float2 data : TEXCOORD0;
+};
+CityVertex cityProject(float4 samplePoint : POSITION) {
+    float w = saturate(samplePoint.w);
+    CityVertex result = {float4(samplePoint.xy, .5, 1), float2(samplePoint.z, w*w*(3-2*w))};
+    return result;
+}
+float4 cityPaint(CityVertex v) : SV_TARGET {
+    return float4(v.data.xxx, v.data.y);
 }
 struct Screen {
     float4 position : SV_POSITION;
@@ -182,25 +196,7 @@ Texture waterFix(ID3D11Device *dev, ID3D11DeviceContext *ctx, Texture ground, UI
     return input;
 }
 
-void paintNoise(ID3D11Device *dev, ID3D11DeviceContext *ctx, Texture out, UINT side, UINT layers) {
-    auto vs = compile("project", "vs_5_0");
-    auto ps = compile("paint", "ps_5_0");
-    ComPtr<ID3D11VertexShader> vertex;
-    ComPtr<ID3D11PixelShader> pixel;
-    check(dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex));
-    check(dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel));
-    D3D11_INPUT_ELEMENT_DESC layout = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
-                                       D3D11_INPUT_PER_VERTEX_DATA, 0};
-    ComPtr<ID3D11InputLayout> input;
-    check(dev->CreateInputLayout(&layout, 1, vs->GetBufferPointer(), vs->GetBufferSize(), &input));
-    ctx->IASetInputLayout(input.Get());
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->VSSetShader(vertex.Get(), nullptr, 0);
-    ctx->PSSetShader(pixel.Get(), nullptr, 0);
-
-    ComPtr<ID3D11RenderTargetView> rtv;
-    check(dev->CreateRenderTargetView(out.Get(), nullptr, &rtv));
-    ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+void bindNoise(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     Texture noise;
     D3D11_TEXTURE2D_DESC tex{};
     tex.ArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
@@ -224,6 +220,29 @@ void paintNoise(ID3D11Device *dev, ID3D11DeviceContext *ctx, Texture out, UINT s
     ComPtr<ID3D11SamplerState> state;
     check(dev->CreateSamplerState(&sampler, &state));
     ctx->PSSetSamplers(0, 1, state.GetAddressOf());
+}
+
+void paintLayers(ID3D11Device *dev, ID3D11DeviceContext *ctx, Texture out,
+                 UINT side, UINT layers, bool city) {
+    auto vs = compile(city ? "cityProject" : "project", "vs_5_0");
+    auto ps = compile(city ? "cityPaint" : "paint", "ps_5_0");
+    ComPtr<ID3D11VertexShader> vertex;
+    ComPtr<ID3D11PixelShader> pixel;
+    check(dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex));
+    check(dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel));
+    auto format = city ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT;
+    D3D11_INPUT_ELEMENT_DESC layout = {"POSITION", 0, format, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    ComPtr<ID3D11InputLayout> input;
+    check(dev->CreateInputLayout(&layout, 1, vs->GetBufferPointer(), vs->GetBufferSize(), &input));
+    ctx->IASetInputLayout(input.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vertex.Get(), nullptr, 0);
+    ctx->PSSetShader(pixel.Get(), nullptr, 0);
+
+    ComPtr<ID3D11RenderTargetView> rtv;
+    check(dev->CreateRenderTargetView(out.Get(), nullptr, &rtv));
+    ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    if (!city) bindNoise(dev, ctx);
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
     raster.CullMode = D3D11_CULL_NONE;
@@ -237,41 +256,45 @@ void paintNoise(ID3D11Device *dev, ID3D11DeviceContext *ctx, Texture out, UINT s
     auto& rt = blend.RenderTarget[0];
     rt.BlendEnable = TRUE;
     rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_SRC_ALPHA;
-    rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_ONE;
+    rt.DestBlend = rt.DestBlendAlpha = city ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_ONE;
     rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     ComPtr<ID3D11BlendState> add;
     check(dev->CreateBlendState(&blend, &add));
     ctx->OMSetBlendState(add.Get(), nullptr, 0xffffffff);
-    D3D11_BUFFER_DESC constant{};
-    constant.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    constant.ByteWidth = 16;
     ComPtr<ID3D11Buffer> cb;
-    check(dev->CreateBuffer(&constant, nullptr, &cb));
-    ctx->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
-    ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    if (!city) {
+        D3D11_BUFFER_DESC constant{};
+        constant.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        constant.ByteWidth = 16;
+        check(dev->CreateBuffer(&constant, nullptr, &cb));
+        ctx->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    }
+    UINT stride = city ? 16 : 12, offset = 0;
     for (UINT i = 0; i < layers; ++i) {
         UINT count;
-        float params[4];
         read_exact(&count, sizeof(count));
-        read_exact(params, sizeof(params));
         if (!count || count % 3 || count > 4'000'000) throw std::runtime_error("Bad triangle count");
-        ctx->UpdateSubresource(cb.Get(), 0, nullptr, params, 0, 0);
-        std::vector<float> points(count*3);
+        if (!city) {
+            float params[4];
+            read_exact(params, sizeof(params));
+            ctx->UpdateSubresource(cb.Get(), 0, nullptr, params, 0, 0);
+        }
+        std::vector<float> points(count * stride / sizeof(float));
         read_exact(points.data(), points.size()*sizeof(float));
         D3D11_BUFFER_DESC desc{};
         desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        desc.ByteWidth = count*12;
+        desc.ByteWidth = count*stride;
         D3D11_SUBRESOURCE_DATA vertices{points.data(), 0, 0};
         ComPtr<ID3D11Buffer> vb;
         check(dev->CreateBuffer(&desc, &vertices, &vb));
-        UINT stride = 12, offset = 0;
         ctx->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
         ctx->Draw(count, 0);
     }
 }
 
-void render(UINT side, UINT layers, bool fixWater) {
+void render(UINT side, UINT layers, bool fixWater, bool city) {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
@@ -289,7 +312,7 @@ void render(UINT side, UINT layers, bool fixWater) {
     if (fixWater)
         out = waterFix(dev.Get(), ctx.Get(), out, side);
     else
-        paintNoise(dev.Get(), ctx.Get(), out, side, layers);
+        paintLayers(dev.Get(), ctx.Get(), out, side, layers, city);
     target.Usage = D3D11_USAGE_STAGING;
     target.BindFlags = 0;
     target.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -314,8 +337,9 @@ int main(int argc, char** argv) {
         if (header[0] == 0 || header[0] > 4096 || header[1] > 256)
             throw std::runtime_error("Unexpected dimensions");
         const bool water = argc == 2 && !std::strcmp(argv[1], "water");
-        if (argc > 1 && !water) throw std::runtime_error("Unknown mode");
-        render(header[0], header[1], water);
+        const bool city = argc == 2 && !std::strcmp(argv[1], "city");
+        if (argc > 1 && !water && !city) throw std::runtime_error("Unknown mode");
+        render(header[0], header[1], water, city);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

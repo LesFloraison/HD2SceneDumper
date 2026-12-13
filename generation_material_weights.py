@@ -1,4 +1,4 @@
-"""Durgen's op 65 material weights, before terrain patch projection."""
+"""Op 65 material weights from the active zones, before terrain patch projection."""
 from pathlib import Path
 import struct
 import subprocess
@@ -16,9 +16,13 @@ _MODES = {
     0xd45834942a4a5581: (1, ()),
     0xb6e115979b70d004: (2, ("angle_start", "angle_end", "terrain_normal_mip")),
     0x8448abc93ddacf85: (3, ("path_distance_start", "path_distance_end")),
-    0x77e5a378165df76b: (4, (0xf4e7dfb0, 0xf6a90ebe)),
+    0x77e5a378165df76b: (4, ("height_limit_start", "height_limit_end")),
     0x11b26119177842e2: (5, ("minimum", "maximum", "terrain_properties_1_mip")),
+    0xa844132fbd92fe17: (6, ("height_limit_start", "height_limit_end", "height_gradient_scale")),
+    0xb01bc7148e58524c: (7, ("water_material_sharpness",)),
 }
+# Defaults from each material's own parameter table, used for omitted overrides.
+_DEFAULTS = {(6, "noise_id"): 0., (7, "water_material_sharpness"): 8.}
 
 
 def route_mask(row):
@@ -37,7 +41,11 @@ def route_mask(row):
             if length == 0:
                 continue
             delta = (v[::-1]/length) * np.array([width, -width], np.float32)
-            for tri in ((a-delta, a+delta, b-delta), (b-delta, a+delta, b+delta)):
+            # Preserve the float32 clip-space translation before viewport
+            # rounding to 1/256 pixel. The world scale is a power of two.
+            corners = np.asarray((a-delta, a+delta, b-delta, b+delta))
+            p, q, r, s = (corners - np.float32(1024)) + np.float32(1024)
+            for tri in ((p, q, r), (r, q, s)):
                 hit = _pixels(tri, 4096, 2048)
                 if hit is not None:
                     window, coverage, _ = hit
@@ -92,7 +100,9 @@ def brushes(zone):
         entries = {p.u32(0): p.f32(4) for p in brush.array(8, 28) if p.u32(24) == 0}
 
         def read(name):
-            i = id_string64(name) >> 32 if isinstance(name, str) else name
+            i = id_string64(name) >> 32
+            if i not in entries and (mode, name) in _DEFAULTS:
+                return _DEFAULTS[mode, name]
             if i not in entries:
                 raise ValueError(f"Missing brush parameter {name}")
             return entries[i]
@@ -100,6 +110,10 @@ def brushes(zone):
         noise = ((1, 0, 0, 0) if mode == 5 else
                  tuple(map(read, ("noise_scale", "noise_id", "noise_bias", "noise_sharpness"))))
         limits = tuple(map(read, names)) + (0,)*(3-len(names))
+        if mode == 2 and limits[2] not in (0, 1, 2, 3):
+            raise ValueError("Unsupported terrain normal mip")
+        if mode == 6 and limits[2] <= 0:
+            raise ValueError("Invalid height gradient scale")
         yield mode, read("material"), *noise, *limits
 
 
@@ -133,7 +147,10 @@ def material_weights(config, settings, grid, labels, height, distance, gpu):
     groups = [(points, [(0, material, 1, 0, 0, 0, 0, 1, 0)])
               for material, points in zone_triangles(grid, ids, centered=True).items()]
     for i, points in zone_triangles(grid, labels, centered=True).items():
-        layers = tuple(brushes(zones[i-1]))
+        # _terrain_region only admits the clear_water_material_replace pass.
+        # Mode 7 multiplies both draws by saturate(lookup.r * sharpness * 8),
+        # which is identically zero for this cleared lookup.
+        layers = tuple(layer for layer in brushes(zones[i-1]) if layer[0] != 7)
         if layers:
             groups.append((points, layers))
     return render_weights(height, distance, noise_mips(settings), groups, gpu)

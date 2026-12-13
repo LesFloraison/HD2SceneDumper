@@ -65,6 +65,38 @@ def outer_radius(stamp):
                                         for x, y, r in parts))
 
 
+@dataclass(frozen=True)
+class PlacementZone:
+    grid: int
+    spacing: F
+    margin: F
+    square: bool
+    allowed: frozenset
+
+
+def placement_zones(config, fields):
+    region = config.region(fields)
+    zones = config.records("zone_data")
+    result = {}
+    for i in range(16):
+        rule = region.inline(0x238 + 68*i, 68)
+        if not rule.u32(0):
+            break
+        if rule.u32(4):
+            z = zones[rule.u32(4)-1]
+            result[rule.u32(0)] = PlacementZone(int(z.f32(0x194)), F(z.f32(0x200)), F(z.f32(0x18c)),
+                                                bool(z.u8(0x170) & 1),
+                                                frozenset(z.u8(0x210+j) for j in range(4)))
+    return result
+
+
+def placement_zone(rec, zones):
+    # +F2C790 checks the main zone first, then the optional replacements.
+    if rec.u32(0x138) in zones:
+        return zones[rec.u32(0x138)]
+    return next((zones[r.u32(0)] for r in rec.array(0x1a8, 16) if r.u32(0) in zones), None)
+
+
 @dataclass
 class Shape:
     stamp: object
@@ -74,16 +106,32 @@ class Shape:
     weight: F
     margin: F
     subregion: int
+    zone: PlacementZone | None = None
+    extra: F = F(0)
+    forced_spacing: F | None = None
 
     @classmethod
-    def read(cls, config, loc):
+    def read(cls, config, loc, zones=None):
         rec = variant(config, loc)
         stamp = config.stamps[loc.stamp_id]
         return cls(stamp, stamp_radius(stamp), outer_radius(stamp), rec.u16(0x160),
-                   F(rec.f32(0x58)), F(rec.f32(0x16c)), subregions(rec)[-1])
+                   F(rec.f32(0x58)), F(rec.f32(0x16c)), subregions(rec)[-1],
+                   placement_zone(rec, zones) if zones else None, F(rec.f32(0x148)))
 
     def order(self):
         return (-int(bool(self.flags & 0x100)), -self.subregion, -self.radius)
+
+    def clearance(self):
+        if self.forced_spacing is not None:
+            return self.forced_spacing
+        return self.zone.spacing if self.zone else np.finfo(F).max
+
+    def snap(self, x, y):
+        # +F7C92F. Quantize after clamping, before the rotation draw.
+        if self.zone and self.zone.grid:
+            step = self.zone.grid
+            return F(int(x)//step*step + step//2), F(int(y)//step*step + step//2)
+        return x, y
 
 
 def spacing(settings, a, b):
@@ -96,13 +144,47 @@ def spacing(settings, a, b):
     return F(.5)*max(ra, rb) + F(.25)*(ra+rb) + base
 
 
+def _zone_margin(zone, x, y):
+    """+F2B910. Interpolate axial and diagonal distances for square zones."""
+    width = zone.margin
+    diagonal = np.sqrt((width*width) * F(2))
+    if not zone.square:
+        return diagonal + diagonal
+    u, v = _unit(x, y)
+    k = F(.70710677)
+    axis = max(abs(u), abs(v))**8
+    corner = max(abs(u*k-v*k), abs(u*k+v*k))**2
+    if not axis + corner:
+        return F(0)
+    return (width*axis + diagonal*corner) / (axis+corner)
+
+
+def zone_conflict(a, b, dx, dy, distance):
+    # +F2BB55..+F2BC06. Both templates can require extra clearance
+    # from stamps of an incompatible location flag.
+    for source, target in ((a, b), (b, a)):
+        if (source.zone and target.subregion not in source.zone.allowed and
+                distance-source.extra < _zone_margin(source.zone, dx, dy)):
+            return True
+    return False
+
+
 def collides(settings, a, x, y, yaw, others):
+    distance = a.clearance()
     for b, loc in reversed(others):
-        limit = spacing(settings, a, b)
-        if (x-loc.x)**2 + (y-loc.y)**2 > (a.radius+b.radius+limit+1)**2:
+        if distance != np.finfo(F).max and distance == b.clearance():
+            limit = distance
+        else:
+            limit = spacing(settings, a, b)
+        dx, dy = F(loc.x)-x, F(loc.y)-y
+        bound = limit
+        for source, target in ((a, b), (b, a)):
+            if source.zone and target.subregion not in source.zone.allowed:
+                bound = max(bound, source.extra + F(3)*source.zone.margin)
+        if dx*dx + dy*dy > (a.radius+b.radius+bound+1)**2:
             continue
         dist = stamp_distance(a.stamp, x, y, yaw, b.stamp, loc.x, loc.y, loc.angle)
-        if dist < limit:
+        if dist < limit or zone_conflict(a, b, dx, dy, dist):
             return True
     return False
 
@@ -156,7 +238,15 @@ def _spread(config, fields, seed, locations, groups, secondary):
     grid = sites(params, rng)
     center = F(params["world"]*.5)
     radius = center * F(params["mission_fraction"])
-    shapes = [Shape.read(config, loc) for loc in locations]
+    zones = placement_zones(config, fields)
+    shapes = [Shape.read(config, loc, zones) for loc in locations]
+    if params["map_type"] == 2 and config.region(fields).u8(0x684) & 1:
+        # +F7C560 and +F7B504. The shared spacing check uses the preferred
+        # structured zone. Snapping and incompatible-zone checks still use
+        # the ordinary lookup at +F2C790.
+        for shape, loc in zip(shapes, locations, strict=True):
+            zone = zones.get(variant(config, loc).u32(0x134))
+            shape.forced_spacing = zone.spacing if zone else np.finfo(F).max
     anchors = {j: (F(g.x), F(g.y)) for g in groups for j in g.members}
     previous = None
     placed = []
@@ -176,7 +266,7 @@ def _spread(config, fields, seed, locations, groups, secondary):
                 xy = _edge(center, radius, previous, rng)
             else:
                 xy = anchor if attempt == 0 else grid[indices[attempt-1]]
-            x, y = clamp(settings, shape, xy, center, radius)
+            x, y = shape.snap(*clamp(settings, shape, xy, center, radius))
             yaw = rotation(shape.stamp, rng)
             if not collides(settings, shape, x, y, yaw, placed):
                 if shape.flags & 2:
@@ -185,41 +275,53 @@ def _spread(config, fields, seed, locations, groups, secondary):
                 placed.append((shape, result[j]))
                 break
         else:
+            if params["map_type"] == 2:
+                # +F7CBE4. Leave the rest at their initial locations. Op 140
+                # will choose route cells before the locations are frozen.
+                break
             raise ValueError(f"Could not spread location {j}")
     if secondary is not None:
-        _queue(config, secondary, result, groups, rng, grid, settings, center, radius)
+        _queue(config, secondary, result, groups, rng, grid, settings, center, radius, zones)
     return result, rng.state
 
 
-def _queue(config, secondary, result, groups, rng, grid, settings, center, radius):
+def _queue(config, secondary, result, groups, rng, grid, settings, center, radius, zones):
     from generation_exploration import _border_distance2
 
     queue, forbidden = secondary
-    placed = [(Shape.read(config, loc), loc) for loc in result]
-    sums = [F(g.radius) for g in groups]
+    placed = [(Shape.read(config, loc, zones), loc) for loc in result]
     for loc in queue:
-        shape = Shape.read(config, loc)
-        eligible = [j for j, g in enumerate(groups) if g.subregion == loc.subregion]
-        parent = min(eligible, key=lambda j: sums[j])
-        anchor = F(groups[parent].x), F(groups[parent].y)
+        shape = Shape.read(config, loc, zones)
+        # +F7CE38..+F7CEBD. Only one extraction or exclusive template is
+        # permitted per cluster. Count a queued template only after it fits.
+        exclusive = loc.kind == 6 or bool(shape.flags & 0x80)
+        eligible = [g for g in groups if g.subregion == loc.subregion
+                    and len(g.members) < 24 and not (exclusive and any(
+                        result[i].kind == 6 or placed[i][0].flags & 0x80 for i in g.members))]
+        if not eligible:
+            raise ValueError("No matching cluster for a queued outpost")
+        parent = min(eligible, key=lambda g: g.radius)
+        anchor = F(parent.x), F(parent.y)
         indices = np.argsort(np.sum((grid-anchor)**2, axis=1))
         for attempt in range(len(indices)):
             xy = anchor if attempt == 0 else grid[indices[attempt-1]]
-            x, y = clamp(settings, shape, xy, center, radius)
+            x, y = shape.snap(*clamp(settings, shape, xy, center, radius))
             yaw = rotation(shape.stamp, rng)
             if collides(settings, shape, x, y, yaw, placed):
                 continue
             if _border_distance2(x, y, forbidden) < shape.radius*shape.radius:
                 continue
             added = replace(loc, x=float(x), y=float(y), angle=yaw)
+            parent.members.append(len(result))
             result.append(added)
             placed.append((shape, added))
-            sums[parent] += shape.radius
+            # +F7D3FC..+F7D40E. Op 160 reads the extended radius.
+            parent.radius = float(F(parent.radius) + shape.radius)
             break
 
 
 def spread_secondary(config, fields, seed, locations, groups, routes, areas):
-    """Reposition movable edge locations and attempt each queued outpost once."""
+    """Reposition movable locations and update clusters for accepted queued outposts."""
     from generation_exploration import _forbidden
     from generation_outposts import secondary_outposts
 

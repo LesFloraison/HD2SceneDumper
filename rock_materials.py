@@ -21,6 +21,16 @@ def binding(layers, catalogue, source=None, game=None):
     terrain = {}
     if source and (source / "terrain.json").is_file():
         terrain = json.loads((source / "terrain.json").read_text(encoding="utf-8-sig"))
+    # Independent snapshots carry the actual planet redirects. Several
+    # environments share the same projector but use different rock arrays.
+    textures = terrain.get("resource_overrides", {}).get("texture", {})
+    if textures:
+        pair = (textures.get("0x97d390d15d499b0c"), textures.get("0xcdf23c25ccab7a90"))
+        catalogue = {key: row for key, row in catalogue.items()
+                     if (row["albedo"], row["normal"]) == pair}
+        if not catalogue:
+            logging.warning("No supported rock array binding for planet textures %s", pair)
+            return None, None
     confirmed = {v["projector"] for v in layers.values() if v.get("verified") and v.get("projector")}
     loaded = set(terrain.get("projectors", []))
     selected = set(terrain.get("projector_overrides", []))
@@ -39,7 +49,7 @@ def binding(layers, catalogue, source=None, game=None):
         # The deciduous projector is shared by three distinct rock arrays.
         # A campaign planetIndex alone does not identify a mission biome.
         pairs = {(row["albedo"], row["normal"]) for row in options.values()}
-        if len(names) > 1 or len(pairs) > 1:
+        if len(names) > 1 or len(pairs) > 1 or textures and len(options) > 1:
             biome = terrain.get("biome")
             if not biome and game and terrain.get("species"):
                 from terrain_materials import _biome

@@ -6,7 +6,8 @@ from unittest.mock import patch
 import numpy as np
 
 from generation_config import DLRecord, GenerationConfig
-from generation_sky import _geometry, _select, orbital_positions, sky_context, sky_units
+from generation_sky import (_bodies, _evaluate, _geometry, _select, orbital_positions,
+                            sky_context, sky_scene, sky_units)
 
 
 DATA = Path(__file__).resolve().parents[1] / "build" / "independent-config" / "data"
@@ -68,6 +69,101 @@ class SkyTests(unittest.TestCase):
                 orbital_positions(context, invalid)
         with self.assertRaisesRegex(ValueError, "hierarchy"):
             orbital_positions(dict(objects=[satellite, satellite, planet]), 0)
+
+    def test_equal_spacing_uses_siblings_in_template_order(self):
+        rows = []
+        for slot, parent, degrees in ((8, 0, 30.), (0, 9, -1.), (2, 0, -1.), (1, 0, -1.)):
+            data = bytearray(0xc8)
+            struct.pack_into("<BB", data, 0x78, slot, parent)
+            struct.pack_into("<ff", data, 0xbc, degrees, degrees)
+            rows.append(DLRecord(data, 0, 0, len(data)))
+        bodies = list(_bodies(rows, 123))
+        for field in ("phase_rad", "spin_phase_rad"):
+            np.testing.assert_allclose([q[field] for q in bodies],
+                                       [np.pi/6, 0., 2*np.pi/3, 4*np.pi/3], atol=1e-6)
+
+    def test_nested_orbits_inherit_tilt_and_orbit_but_not_parent_spin(self):
+        planet = dict(index=0, parent=1, orbit_radius=10., inclination_deg=0., node_deg=0.,
+                      axial_tilt_deg=0., axial_node_deg=0., period_s=-1., phase_rad=0.,
+                      spin_period_s=-1., spin_phase_rad=np.pi/2)
+        parent = dict(planet, index=1, parent=9, orbit_radius=100., phase_rad=np.pi/2,
+                      spin_phase_rad=np.pi)
+        other = dict(planet, index=2, orbit_radius=3., phase_rad=np.pi/2)
+        moon = dict(planet, index=3, parent=0, orbit_radius=4., axial_tilt_deg=90.,
+                    spin_phase_rad=np.pi)
+        satellite = dict(planet, index=4, parent=3, orbit_radius=2., phase_rad=np.pi/2)
+        positions = orbital_positions(dict(objects=[satellite, planet, other, parent, moon]), 0)
+        for slot, expected in {0: [0, 0, 0], 1: [-10, 0, 0], 2: [-10, 3, 0],
+                               3: [4, 0, 0], 4: [4, 0, 2], 9: [-110, 0, 0]}.items():
+            np.testing.assert_allclose(positions[slot], expected, atol=1e-7)
+        for bad in ([], [dict(parent, parent=0)], [dict(parent, parent=10)]):
+            with self.assertRaisesRegex(ValueError, "hierarchy"):
+                orbital_positions(dict(objects=[planet]+bad), 0)
+
+    @unittest.skipUnless(DATA.is_dir(), "Local unpacked 25480438 configuration unavailable")
+    def test_all_planet_sky_templates_and_orbit_trees(self):
+        cfg = GenerationConfig(DATA)
+        templates = set()
+        for key, planet in cfg.planets.items():
+            with self.subTest(planet=hex(key)):
+                fields = dict(planet_settings=key, planet_name_id=planet.u32(8))
+                context = sky_context(cfg, fields)
+                self.assertFalse(context["time_of_day_resolved"])
+                templates.add(context["template"])
+                positions = orbital_positions(context, 84024325.776)
+                self.assertEqual(len(positions), len(context["objects"])+1)
+                self.assertTrue(np.isfinite(list(positions.values())).all())
+                np.testing.assert_array_equal(positions[0], [0., 0., 0.])
+        self.assertEqual((len(cfg.planets), len(templates)), (438, 47))
+
+    @unittest.skipUnless(DATA.is_dir(), "Local unpacked 25480438 configuration unavailable")
+    def test_primary_scale_uses_first_endpoint(self):
+        cfg = GenerationConfig(DATA)
+        for key, territory, radius in ((0x919298aa, 5, 8.), (0x6056d38e, 4, 30.)):
+            fields = dict(planet_settings=key, planet_name_id=cfg.planet(key).u32(8))
+            ctx, geometry = _evaluate(cfg, fields, territory, 84024325.776, 84024281.197)
+            self.assertNotEqual(*ctx["primary_radius_range"])
+            unit, pose = geometry[-3]
+            self.assertEqual(unit, int(ctx["primary"]["unit"], 16))
+            np.testing.assert_allclose(np.linalg.norm(pose[:3, :3], axis=1), radius, atol=1e-5)
+
+    @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
+                         "Local unpacked 25480438 weather colors unavailable")
+    def test_crucible_reflected_night_light_and_weather(self):
+        cfg = GenerationConfig(DATA)
+        fields = dict(planet_settings=0x1878af86, planet_name_id=0x7c348c6c, flag_c5=0)
+        with patch("generation_sky._models", side_effect=lambda keys, _: {k: (3, 1) for k in keys}):
+            context, units = sky_scene(cfg, fields, {}, 0xa4edc078, territory_index=136,
+                                       war_seconds=84024080+156.107, sky_start_seconds=84024080+125.078)
+        self.assertEqual(context["night_amount"], 1.)
+        self.assertEqual(context["light_source_slot"], 6)
+        self.assertEqual(context["sun_light_color"], [0., 0., 0., 1.])
+        self.assertEqual(context["atmosphere"]["atmosphere_intensity"], 3.)
+        np.testing.assert_allclose(context["space_sun_light_color"],
+                                   [103.757767, 95.523056, 83.994408, 1], atol=.00002)
+        np.testing.assert_allclose(context["atmosphere_light_direction"],
+                                   [.474939, .586743, -.655870], atol=.0005)
+        np.testing.assert_allclose(context["atmosphere_light_color"],
+                                   [17.289499, 20.987785, 24.100887, 1], atol=.006)
+        self.assertAlmostEqual(context["lightsource_angular_size"], 288.615051, delta=.06)
+        self.assertEqual(len(units), 18)
+        self.assertEqual(context["weather"]["fog"]["fog_sun_intensity"], 4.)
+        np.testing.assert_allclose(context["weather"]["fog"]["fog_color"],
+                                   [.101998642, .266699165, .188316554, 1], atol=1e-6)
+
+    @unittest.skipUnless(DATA.is_dir(), "Local unpacked 25480438 configuration unavailable")
+    def test_template_fallback_and_untimed_scene(self):
+        cfg = GenerationConfig(DATA)
+        fields = dict(planet_settings=0x357d099e, planet_name_id=cfg.planet(0x357d099e).u32(8))
+        ctx = sky_context(cfg, fields, war_seconds=84024325.776, sky_start_seconds=84024281.197)
+        self.assertIsNone(ctx["light_source_slot"])
+        self.assertEqual(ctx["lightsource_angular_size"], .5)
+        self.assertEqual(ctx["atmosphere_light_color"], ctx["fallback_light_color"]+[1.])
+        with patch("generation_sky._models", side_effect=lambda keys, _: {k: (3, 1) for k in keys}):
+            sky, units = sky_scene(cfg, fields, {}, 123, first_id=10)
+        self.assertFalse(sky["time_of_day_resolved"])
+        self.assertFalse(sky["weather"]["time_resolved"])
+        self.assertEqual([q["id"] for q in units], list(range(10, 16)))
 
     @unittest.skipUnless(DATA.is_dir(), "Local unpacked 25480438 configuration unavailable")
     def test_durgen(self):

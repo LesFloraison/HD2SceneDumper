@@ -26,6 +26,21 @@ class RockTest(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             self.assertEqual(binding({9:layer},CATALOGUE["planets"]), (None,None))
 
+    def test_independent_texture_pair_selects_shared_projector(self):
+        table = CATALOGUE["planets"]
+        row = table["coniferous"]
+        keys = CATALOGUE["source"]["placeholders"]
+        textures = {v: row[k] for k, v in keys.items()}
+        terrain = dict(projectors=[row["specific"]], resource_overrides=dict(texture=textures))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "terrain.json"
+            path.write_text(json.dumps(terrain), encoding="utf-8")
+            self.assertEqual(binding({}, table, Path(tmp)), ("coniferous", row))
+            textures[keys["normal"]] = "0x0000000000000001"
+            path.write_text(json.dumps(terrain), encoding="utf-8")
+            with self.assertLogs(level="WARNING"):
+                self.assertEqual(binding({}, table, Path(tmp)), (None, None))
+
     def test_split_does_not_mix_texture_layers(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

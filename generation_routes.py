@@ -1,10 +1,10 @@
-"""Predict type-0 route-cell sites before Voronoi triangulation, build 25480438."""
+"""Predict ordinary and city route-cell sites before Voronoi triangulation, build 25480438."""
 from pathlib import Path
 
 import numpy as np
 from numpy import float32 as f32
 
-from generation_grid import _float, compare_sites, grid_bounds, verify_site_trace
+from generation_grid import _float, compare_sites, grid_bounds, predict_grid, verify_site_trace
 from generation_passes import pass_seed
 
 
@@ -106,7 +106,8 @@ def poisson_rectangle(rng, spacing, bounds, *, grid_limit=64):
     return points
 
 
-def predict_routes(seed, *, mission_fraction, margin, world=2048, spacing=40, fraction=680 / 1024):
+def predict_routes(seed, *, mission_fraction, margin, world=2048, spacing=40, fraction=680 / 1024,
+                   map_type=0):
     """Compute route-cell sites from the attempt seed and generation settings.
 
     mission_fraction is SetupMissionDistance's normalized mission radius.
@@ -115,16 +116,31 @@ def predict_routes(seed, *, mission_fraction, margin, world=2048, spacing=40, fr
     """
     rng = _Stream(seed)
     bounds = grid_bounds(world, fraction)
-    lo, hi, cutoff = map(f32, bounds)
+    lo, hi, _ = map(f32, bounds)
     center = f32(world) * f32(.5)
     spacing, mission_fraction, margin = (f32(_float(x)) for x in (spacing, mission_fraction, margin))
     if not (1 <= spacing <= world and 0 < mission_fraction <= 1 and 0 <= margin <= world):
         raise ValueError("Invalid route generation settings")
     inner_fraction = (center * mission_fraction + margin) / center  # +F41EC5
-    points = poisson_rectangle(rng, spacing, (lo, lo, hi, hi))
+    if map_type == 1:
+        # +F36152 calls the same square generator as the fine grid.
+        # predict_grid already performed the first, deterministic sweep.
+        _, sites = predict_grid(world, float(spacing), fraction)
+        points = [(f32(x), f32(y)) for x, y in sites]
+    elif map_type in (0, 3):
+        # +F36099..+F36152. Hive worlds take the ordinary Poisson branch.
+        points = poisson_rectangle(rng, spacing, (lo, lo, hi, hi))
+    else:
+        raise ValueError("Unsupported route map type")
     if not points:
         raise ValueError("Unsupported route cell grid size")
-    original_count = len(points)
+    original_count = int(np.ceil((hi-lo)/spacing))**2 if map_type == 1 else len(points)
+    return filter_route_sites(rng, points, bounds, center, inner_fraction, original_count)
+
+
+def filter_route_sites(rng, points, bounds, center, inner_fraction, original_count):
+    """Filter an op 7 site array in place, preserving tail swaps and RNG order."""
+    cutoff = f32(bounds[2])
     # +F36230..F3630F. Separate sweeps are important: tail swaps affect
     # which point gets which draw. Keep all inner points and ~20% outside.
     for outer, threshold in ((True, cutoff), (False, inner_fraction * center)):
@@ -147,10 +163,10 @@ def predict_routes(seed, *, mission_fraction, margin, world=2048, spacing=40, fr
 
 def verify_routes(sample):
     if (not isinstance(sample, dict) or type(sample.get("map_type")) is not int
-            or sample["map_type"] != 0 or sample.get("finalized") is not False):
-        raise ValueError("Only pre-finalization type-0 route sites are supported")
+            or sample["map_type"] not in (0, 1, 3) or sample.get("finalized") is not False):
+        raise ValueError("Expected pre-finalization ordinary, colony or hive route sites")
     prediction = predict_routes(sample.get("seed"), **{k: sample.get(k) for k in
-                                ("mission_fraction", "margin", "world", "spacing", "fraction")})
+                                ("mission_fraction", "margin", "world", "spacing", "fraction", "map_type")})
     result = compare_sites(sample, prediction["bounds"], prediction["sites"], 1024)
     result.update(mission_fraction=sample["mission_fraction"], margin=sample["margin"],
                   inner_fraction=prediction["inner_fraction"], square_sites=prediction["square_sites"],

@@ -1,4 +1,4 @@
-"""Independent Durgen zone lookup raster and material calculations."""
+"""Independent zone lookup raster and material calculations."""
 import math
 from pathlib import Path
 import struct
@@ -10,14 +10,26 @@ import numpy as np
 F = np.float32
 
 
-def zone_triangles(grid, labels, palette=(51, 53, 54)):
+def zone_palette(labels):
+    """Active one-based ZoneSettings IDs in the order used by the packed raster."""
+    ids = tuple(sorted(set(labels)))
+    if not 1 <= len(ids) <= 32 or any(i <= 0 for i in ids):
+        raise ValueError("Expected 1 to 32 distinct positive zone IDs")
+    return ids
+
+
+def zone_triangles(grid, labels, palette=None):
     """Op 76 emits a fan anchored at the first endpoint of the first edge."""
+    if palette is None:
+        palette = zone_palette(labels)
     if len(labels) != len(grid.vertices) or not 1 <= len(palette) <= 32:
         raise ValueError("Invalid zone vertices or palette")
     lookup = {label: i for i, label in enumerate(palette)}
     if len(lookup) != len(palette):
         raise ValueError("Duplicate zone ID")
-    ids = [lookup.get(zone) for zone in labels]
+    if not set(labels).issubset(lookup):
+        raise ValueError("Zone missing from the active palette")
+    ids = [lookup[zone] for zone in labels]
     for links in grid.cells:
         if not links:
             continue
@@ -27,8 +39,7 @@ def zone_triangles(grid, labels, palette=(51, 53, 54)):
             if a in (b, c):
                 continue
             indices = ids[a], ids[b], ids[c]
-            if None not in indices:
-                yield (grid.vertices[a], grid.vertices[b], grid.vertices[c]), indices
+            yield (grid.vertices[a], grid.vertices[b], grid.vertices[c]), indices
 
 
 def pack_zone(ids, u, v):
@@ -106,7 +117,7 @@ def _zone_gpu(triangles, size, world, gpu):
     return np.frombuffer(result.stdout, dtype="<u4").reshape(size, size)
 
 
-def zone_lookup(grid, labels, *, palette=(51, 53, 54), size=4096, world=2048, gpu=None):
+def zone_lookup(grid, labels, *, palette=None, size=4096, world=2048, gpu=None):
     """Render zone IDs and weights, before later density changes."""
     if not 0 < size <= 8192 or not 0 < world <= 65536:
         raise ValueError("Unexpected zone raster dimensions")

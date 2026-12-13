@@ -1,5 +1,6 @@
-"""Sample marker allocation for normal Automaton missions, build 25480438."""
+"""Sample marker allocation for ordinary missions, build 25480438."""
 from pathlib import Path
+import math
 import struct
 
 from mission_objectives import _advance
@@ -19,24 +20,40 @@ _QUOTAS = (
 
 _SAMPLES = "content/env_shared/assets/samples/"
 _CYBORG = "content/env_cyborg/samples/automaton_sample_"
+_BUG = "content/env_bugs/assets/samples/bug_sample_"
+_MINERAL = "content/env_shared_desert/assets/samples/mineral_sample_"
 _RESEARCH = "content/env_super_earth/samples/research_"
-_RESEARCH_MARKER = id_string64(_RESEARCH+"sample_marker_common_01")
+_RARITIES = ("common", "rare")
+_RESEARCH_MARKERS = frozenset(id_string64(_RESEARCH+"sample_marker_"+r+"_01") for r in _RARITIES)
 _CYCLE = tuple((kind, id_string64(_RESEARCH+name+"_sample_01"))
                for kind, name in ((1, "bio"), (4, "tech"), (5, "artifact")))
+# +AD2AEB..+AD2B1F uses entity templates distinct from their visual models.
+_RESEARCH_ENTITIES = {model: key for (_, model), key in zip(
+    _CYCLE, (0x4932cbf33cd47ef9, 0x92bcc263e751bd45, 0x4c63119f69165321))}
 _MARKERS = {
     id_string64(_SAMPLES+"markers/sample_"+name+"_marker"): (kind, id_string64(_SAMPLES+path))
     for name, kind, path in (
         ("bio", 1, "bio_sample_01/bio_sample_01"),
         ("legendarium", 2, "legendarium_sample_01/legendarium_sample_01"),
         ("uranium", 3, "super_uranium/super_uranium_sample_01"),
+        ("tech", 4, "tech_sample_01/tech_sample_01"),
+        ("artifact", 5, "artifact_sample_01/artifact_sample_01"),
         ("oil", 6, "crystalized_e710_sample_01/crystalized_e710_sample_01"),
         ("spice", 7, "blacksaffron_sample_01/blacksaffron_sample_01"),
     )
 }
-# Both marker .units declare type "tech", including the rare-named resource.
-for _rarity in ("common", "rare"):
-    _MARKERS[id_string64(_CYBORG+"marker_"+_rarity+"_01")] = (4, id_string64(_CYBORG+"01"))
-SAMPLE_MARKERS = frozenset(_MARKERS) | {_RESEARCH_MARKER}
+# The marker's type and faction come from the .unit metadata. Both
+# rarities within each faction have the same type and visual reference.
+_FACTIONS = {}
+for _prefix, _race, _kind in ((_CYBORG, 3, 4), (_BUG, 2, 1)):
+    for _rarity in _RARITIES:
+        _marker = id_string64(_prefix+"marker_"+_rarity+"_01")
+        _MARKERS[_marker] = (_kind, id_string64(_prefix+"01"))
+        _FACTIONS[_marker] = _race
+_MARKERS[id_string64(_MINERAL+"marker_common_01")] = (1, id_string64(_MINERAL+"01"))
+_MARKERS[id_string64("content/env_cyborg/samples/automaton_intel_sample_01_pickup")] = (
+    4, id_string64("content/env_super_earth/samples/se_intel_sample_01"))
+SAMPLE_MARKERS = frozenset(_MARKERS) | _RESEARCH_MARKERS
 
 
 def _entity_table(path, type_id):
@@ -93,19 +110,48 @@ def _level(unit):
     return unit["level"]-1 if unit["level"] else unit["stamp_index"]
 
 
-def allocate_samples(candidates, difficulty, seed, entities=None):
+def sample_visuals(entities, resources):
+    """Map selected samples to the visual model and independent world scale."""
+    if not resources or not entities or not Path(entities).is_file():
+        return {key: (key, 1.) for key in resources}
+    data = _entity_table(entities, 0x4437574d)
+    if len(data) != 0x45640:
+        raise ValueError("Unexpected sample visual table size")
+    indices = {key: i for key, i in struct.iter_unpack("<QQ", data[:0xd360]) if key}
+    visuals = {}
+    for key in resources:
+        i = indices.get(_RESEARCH_ENTITIES.get(key, key))
+        if i is None or i >= 1692:
+            raise ValueError(f"Missing sample visual for {key:#x}")
+        model, scale = struct.unpack_from("<Qf", data, 0xd360+0x88*i)
+        if not model or not math.isfinite(scale) or scale <= 0:
+            raise ValueError("Invalid sample visual or scale")
+        visuals[key] = model, scale
+    return visuals
+
+
+def allocate_samples(candidates, difficulty, seed, entities=None, *, race=None, sample_kinds=(9,)):
     """Yield (item resource, source marker) from the accepted level seed.
 
     Input is direct units followed by prefab units, restricted to SAMPLE_MARKERS.
-    The supported planet has both type filters set to 9 (unrestricted).
+    Planet settings +0x328 supply the type filters. Type 9 is unrestricted.
     """
     if not 1 <= difficulty <= 10:
         raise ValueError("Expected a difficulty from 1 to 10")
     pools = {}
     # Stable sort keeps the direct markers before prefabs for each level.
-    for index, unit in enumerate(sorted(candidates, key=_level)):
+    index = 0
+    for unit in sorted(candidates, key=_level):
         key = int(unit["hash"], 16)
-        kind, resource = _CYCLE[index % 3] if key == _RESEARCH_MARKER else _MARKERS[key]
+        # +AD28C4 rejects a mismatched faction before +AD2ACB assigns
+        # cyclic research types. +79CE63 filters the assembled list later.
+        if key in _FACTIONS and race is not None and race != _FACTIONS[key]:
+            continue
+        kind, resource = _CYCLE[index % 3] if key in _RESEARCH_MARKERS else _MARKERS[key]
+        index += 1
+        if (9 not in sample_kinds and kind not in sample_kinds and
+                key not in _RESEARCH_MARKERS and key not in _FACTIONS):
+            continue
         pools.setdefault(_level(unit), []).append((kind, resource, unit))
 
     def rand(count):

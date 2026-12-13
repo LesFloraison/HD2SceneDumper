@@ -48,11 +48,14 @@ def _dome_visibility(config, weather):
     result = {}
     for key, offset in zip(_DOMES, (0xec, 0x124), strict=True):
         if weather["time_resolved"]:
-            # generation_weather only resolves daylight at present.
-            a, b = (rows[int(steps[weather[field]]["day"], 16)]
-                    for field in ("step_index", "next_step_index"))
-            value = _lerp(a.f32(offset), b.f32(offset), weather["transition_amount"])
-            result[key] = value > 0
+            # +FE60A4, +FE634F. Both coverage amounts use linear weights
+            # for the timeline and the subsequent day/night pass.
+            def amount(phase):
+                a, b = (rows[int(steps[weather[field]][phase], 16)]
+                        for field in ("step_index", "next_step_index"))
+                return _lerp(a.f32(offset), b.f32(offset), weather["transition_amount"])
+
+            result[key] = _lerp(amount("day"), amount("night"), weather.get("night_amount", 0.)) > 0
         else:
             # Without a clock, only decide when day and night agree across
             # every possible step of this ordinary weather cycle.

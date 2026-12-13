@@ -22,12 +22,22 @@ class Terrain:
     height: np.ndarray
     material: np.ndarray
     mip_chain: bytes = b""
+    scale: float = 1.
+    density: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
 class Patch:
     terrain: Terrain
     world: np.ndarray
+
+    def projection(self):
+        """Apply the authored XY span to the renderer's half-metre mesh."""
+        matrix = np.asarray(self.world, dtype=F)
+        if self.terrain.scale != 1.:
+            matrix = matrix.copy()
+            matrix[:2, :2] *= F(self.terrain.scale)
+        return matrix
 
 
 @dataclass(frozen=True)
@@ -71,7 +81,11 @@ def terrain_units(raw, selection=None):
 
 
 def terrain_descriptor(raw):
-    """Build 25480438 terrain component, square 0.5 m grids."""
+    """Return texture resolution and both IDs for a square terrain unit."""
+    return _descriptor(raw)[:3]
+
+
+def _descriptor(raw):
     if len(raw) < 0x80:
         raise ValueError("Truncated unit")
     table, = struct.unpack_from("<I", raw, 0x68)
@@ -82,16 +96,40 @@ def terrain_descriptor(raw):
     bounds = struct.unpack_from("<6f", raw, base)
     height, n, kind = struct.unpack_from("<QII", raw, base+0x44)
     material, m, other = struct.unpack_from("<QII", raw, base+0x22c)
-    h = (n-1)*.25
+    channels, = struct.unpack_from("<I", raw, base+0x40)
+    density = None
+    if channels == 3:
+        if base+0x5fc > len(raw) or struct.unpack_from("<I", raw, base+0x2c)[0] != 0x5fc:
+            raise ValueError("Invalid terrain density texture descriptor")
+        density, side, channel = struct.unpack_from("<QII", raw, base+0x414)
+        if not density or side != n or channel != 4:
+            raise ValueError("Invalid terrain density texture channel")
+    elif channels not in (0, 2):
+        raise ValueError("Unsupported terrain texture count")
+    h = bounds[3]
     if (not 2 <= n <= 4096 or m != n or (kind, other) != (1, 3)
-            or bounds != (-h, -h, 0, h, h, 1000)):
+            or not 0 < h <= 1024 or bounds != (-h, -h, 0, h, h, 1000)):
         raise ValueError("Unsupported terrain patch dimensions or channels")
-    return n, height, material
+    cells, leaves = n, 1
+    while cells > 32 and not cells & 1:
+        cells //= 2
+        leaves *= 4
+    if h != (n-1)*.25 or cells > 64:
+        # In some colony assets the geometry spans a different width than
+        # a half-metre grid. Validate the resolution against the embedded
+        # R16 grid following the quadtree before scaling that mesh.
+        tree, nodes, start, size = struct.unpack_from("<4I", raw, base+0x2c)
+        if (cells > 255 or nodes != (4*leaves-1)//3 or tree not in (0x414, 0x5fc)
+                or start != tree+24*nodes or size != 2*n*n
+                or base+start+size > len(raw)):
+            raise ValueError("Inconsistent terrain patch dimensions and embedded grid")
+    return n, height, material, 4*h/(n-1), density
 
 
-def _extract(ids, kind, cfg):
+def _extract(ids, kind, cfg, *, allow_missing_units=False):
     """Use hash IDs from the resource graph, including levels with no known path."""
-    fmt = {"unit": "model", "texture": "texture"}[kind]
+    fmt = {"unit": "model", "texture": "texture", "entity": "shading-environment"}[kind]
+    encoding = "json" if kind == "entity" else "raw"
     tool, game = (Path(cfg[k]).resolve() for k in ("filediver", "game"))
     keys = sorted(ids)
     result = {}
@@ -101,7 +139,7 @@ def _extract(ids, kind, cfg):
         with TemporaryDirectory() as td:
             mode = "main" if kind == "unit" else "separate"
             run = subprocess.run([str(tool), "-g", str(game), "-o", td, "-i", pattern, "-T", kind,
-                                  f"--{fmt}-format", "raw", "--raw-format", mode], cwd=td,
+                                  f"--{fmt}-format", encoding, "--raw-format", mode], cwd=td,
                                  capture_output=True, timeout=300,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if run.returncode:
@@ -112,8 +150,9 @@ def _extract(ids, kind, cfg):
                 if key not in ids:
                     raise ValueError(f"Unexpected {kind} resource {key:016x}")
                 result.setdefault(key, {})[path.suffix] = path.read_bytes()
-    if result.keys() != set(ids):
-        raise ValueError(f"Missing {kind} resources")
+    if result.keys() != set(ids) and not (kind == "unit" and allow_missing_units and result):
+        missing = ", ".join(f"0x{k:016x}" for k in sorted(set(ids)-result.keys()))
+        raise ValueError(f"Missing {kind} resources: {missing}")
     return result
 
 
@@ -130,17 +169,21 @@ def load_patches(stamps, cfg, level_dir=None, *, selection=None):
             raise ValueError(f"Missing or mismatched terrain level {key}")
         tables[key] = list(terrain_units(levels[key], selection))
     units = _extract({uid for rows in tables.values() for uid, _ in rows}, "unit", cfg)
-    descriptors = {uid: terrain_descriptor(u[".main"]) for uid, u in units.items()}
-    textures = _extract({tex for _, h, m in descriptors.values() for tex in (h, m)}, "texture", cfg)
+    descriptors = {uid: _descriptor(u[".main"]) for uid, u in units.items()}
+    textures = _extract({tex for _, h, m, _, d in descriptors.values()
+                         for tex in (h, m, d) if tex is not None}, "texture", cfg)
     library = {}
-    for uid, (size, h, m) in descriptors.items():
+    for uid, (size, h, m, scale, d) in descriptors.items():
         if struct.unpack_from("<Q", units[uid][".main"], 0x18)[0] != uid:
             raise ValueError("Wrong terrain unit resource")
         raw = textures[h]
         image = raw.get(".stream") or raw[".gpu"]
         height = np.frombuffer(image, "<u2", count=size*size).reshape(size, size)
         material = np.frombuffer(textures[m][".gpu"], "<u4").reshape(size, size)
-        library[uid] = Terrain(uid, height, material, image)
+        density = None
+        if d is not None:
+            density = np.frombuffer(textures[d][".gpu"], np.uint8).reshape(size, size)
+        library[uid] = Terrain(uid, height, material, image, scale, density)
     return [Patch(library[uid], pose @ _pose(stamp["pose"]))
             for stamp in stamps for uid, pose in tables[_hash(stamp["hash"])]]
 
@@ -155,31 +198,66 @@ def patch_uv(patch, size, world):
         raise ValueError("Expected yaw-only terrain patch")
     x, y = pose[3, :2]
     cx, cy = int(size*.5+x*scale), int(size*.5-y*scale)
-    radius = int(n*scale*.36)+2
+    radius = int(n*scale*.36*patch.terrain.scale)+2
     x0, x1 = max(cx-radius, 0), min(size, cx+radius)
     y0, y1 = max(cy-radius, 0), min(size, cy+radius)
     if x1 <= x0 or y1 <= y0:
         return
     dx = (np.arange(x0, x1)[None, :]+.5-size*.5)/scale-x
     dy = (size*.5-np.arange(y0, y1)[:, None]-.5)/scale-y
-    u = n*.5 + 2*(dx*pose[0, 0]+dy*pose[0, 1])
-    v = n*.5 - 2*(dx*pose[1, 0]+dy*pose[1, 1])
+    density = 2 / patch.terrain.scale
+    u = n*.5 + density*(dx*pose[0, 0]+dy*pose[0, 1])
+    v = n*.5 - density*(dx*pose[1, 0]+dy*pose[1, 1])
     inside = (u >= 0) & (v >= 0) & (u < n) & (v < n)
     return (slice(y0, y1), slice(x0, x1)), inside, u, v
 
 
-def apply_density(zone, patches, *, world=2048):
+def _density_texture(patches, size, world, gpu):
+    """Project optional type-4 textures into a full-sized R8_UNORM target."""
+    resources = {p.terrain.resource: p.terrain for p in patches}
+    for terrain in resources.values():
+        if terrain.density.dtype != np.uint8 or terrain.density.shape != terrain.material.shape:
+            raise ValueError("Expected a matching R8 density texture")
+    if gpu is not None:
+        if size != 4096 or world != 2048:
+            raise ValueError("GPU density projection requires a 4096-square raster of a 2048 m world")
+        slots = {key: i for i, key in enumerate(resources)}
+        chunks = [struct.pack("<3I", size, len(slots), len(patches))]
+        for terrain in resources.values():
+            chunks.extend((struct.pack("<I", len(terrain.density)), terrain.density.tobytes()))
+        for patch in patches:
+            matrix = patch.projection()
+            chunks.append(struct.pack("<I8f", slots[patch.terrain.resource], *matrix[:, 0], *matrix[:, 1]))
+        result = subprocess.run([str(Path(gpu).resolve(strict=True)), "--density"], input=b"".join(chunks),
+                                stdout=subprocess.PIPE, check=True)
+        return np.frombuffer(result.stdout, np.uint8).reshape(size, size)
+    # Software diagnostic path. Hardware tessellation and R8 rounding differ
+    # at sub-tile boundaries and some half-integer filter results.
+    image = np.full((size, size), 255, np.uint8)
+    for patch in patches:
+        projected = patch_uv(patch, size, world)
+        if projected is not None:
+            window, inside, u, v = projected
+            values = np.rint(_bilinear(patch.terrain.density, u, v)).astype(np.uint8)
+            np.minimum(image[window], values, out=image[window], where=inside)
+    return image
+
+
+def apply_density(zone, patches, *, world=2048, gpu=None):
     """Apply the terrain_parent_material scatter mask to a fresh op 76 grid.
 
-    Only the default (fully opaque) scatter density texture is supported.
-    The material pixel is sampled at a half-texel offset on opposite axes.
+    The optional R8 texture uses material geometry with linear filtering.
+    The material flag is sampled at a half-texel offset on opposite axes.
     """
     if zone.ndim != 2 or zone.shape[0] != zone.shape[1] or zone.dtype != np.dtype("<u4"):
         raise ValueError("Expected a square uint32 zone raster")
     result = zone.copy()
     masked = {}
+    textured = []
     for patch in patches:
         terrain = patch.terrain
+        if terrain.density is not None:
+            textured.append(patch)
         if terrain.resource not in masked:
             masked[terrain.resource] = terrain.material >> 31 != 0
         mask = masked[terrain.resource]
@@ -192,6 +270,15 @@ def apply_density(zone, patches, *, world=2048):
         x = np.clip((u-.5).astype(int), 0, len(mask)-1)
         y = np.clip((v+.5).astype(int), 0, len(mask)-1)
         result[window][inside & mask[y, x]] &= np.uint32(0xffffff80)
+    if textured:
+        density = _density_texture(textured, len(zone), world, gpu)
+        changed = density != 255
+        # First encode the R8 mask, then unpack and repack the 7-bit value.
+        # Multiplication by the rounded reciprocal is not exact division.
+        value = (density[changed].astype(F)*F(1/255)*F(127)).astype(np.uint32)
+        value = (value.astype(F)*F(1/127)*F(127)).astype(np.uint32)
+        current = result[changed]
+        result[changed] = (current & np.uint32(0xffffff80)) | np.minimum(current & 127, value)
     return result
 
 
@@ -249,7 +336,7 @@ def encode_height(metres):
 
 
 def render_patches(base, patches, gpu, *, encode=False, vista=None):
-    """Render relative terrain and optional flat-centred vista. Return R32 metres or R16_UNORM."""
+    """Render relative terrain and optional projected vista. Return R32 metres or R16_UNORM."""
     if base.shape != (4096, 4096) or base.dtype != np.dtype("<f4") or not np.isfinite(base).all():
         raise ValueError("Expected a 4096 squared float32 height field")
     resources = {p.terrain.resource: p.terrain for p in patches}
@@ -262,7 +349,7 @@ def render_patches(base, patches, gpu, *, encode=False, vista=None):
             raise ValueError("Expected complete R16 terrain mip chain")
         chunks.extend((struct.pack("<I", side), terrain.mip_chain))
     for patch in patches:
-        matrix = np.asarray(patch.world, dtype=F)
+        matrix = patch.projection()
         if matrix.shape != (4, 4) or not np.isfinite(matrix).all() or not np.array_equal(
                 matrix[:3, 2], [0, 0, 1]):
             raise ValueError("Only unscaled, flat relative terrain is supported")
@@ -273,6 +360,14 @@ def render_patches(base, patches, gpu, *, encode=False, vista=None):
         args.append("--encode")
     if vista is not None:
         args.append("--vista")
-        chunks.append(struct.pack("<ffH", *vista))
+        chunks.append(struct.pack("<ffH", *vista[:3]))
+        if len(vista) > 3:
+            mesh, = vista[3:]
+            triangles = np.asarray(mesh, dtype="<f4")
+            if (triangles.shape[1:] != (3, 3) or not 1 <= len(triangles) <= 2_000_000
+                    or not np.isfinite(triangles).all()):
+                raise ValueError("Invalid vista triangles")
+            args.append("--vista-mesh")
+            chunks.extend((struct.pack("<I", len(triangles)), triangles.tobytes()))
     result = subprocess.run(args, input=b"".join(chunks), stdout=subprocess.PIPE, check=True)
     return np.frombuffer(result.stdout, "<u2" if encode else "<f4").reshape(base.shape)

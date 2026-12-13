@@ -30,6 +30,12 @@ class ScatterFloatTest(unittest.TestCase):
                 self.assertEqual(issues, ["procedural bounds or height mismatch"] if expected else [])
 
             check(0)
+            meta["species"][0]["rotation_mode"] = 1
+            original = values[:, 4:7].copy()
+            values[:, 4:7] = (0, 0, 1)
+            check(0)
+            values[:, 4:7] = original
+            del meta["species"][0]["rotation_mode"]
             values[1, 2] += .1
             check(1)
             values[0, 4] = -values[0, 4]

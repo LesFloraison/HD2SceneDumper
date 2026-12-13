@@ -1,4 +1,6 @@
-"""Route boundary subdivision and association, normal-map ops 14 and 2."""
+"""Route boundary subdivision, association and fine height samples."""
+from dataclasses import dataclass
+
 import numpy as np
 from numpy import float32 as f32
 
@@ -12,7 +14,7 @@ def _norm(vectors):
     return np.sqrt(vectors[:, 0] * vectors[:, 0] + vectors[:, 1] * vectors[:, 1])
 
 
-def route_segments(routes: Diagram, active):
+def route_segments(routes: Diagram, active, *, subregions=None, map_type=0):
     """Sample noise-displaced chains for the ordinary terrain edges selected by op 19.
 
     active contains the edge IDs still visible after merging. Cubic curves
@@ -23,6 +25,13 @@ def route_segments(routes: Diagram, active):
         raise ValueError("Invalid route edge ID")
     if not indices:
         return {}
+    if subregions is not None and len(subregions) != len(routes.cells):
+        raise ValueError("Expected one subregion per route cell")
+    # +F38B00. Special subregions 1..6 damp the displacement on either
+    # side of an edge. Cities retain the same sample count on straight edges.
+    special = [subregions is not None and any(c >= 0 and 1 <= subregions[c] <= 6
+                                             for c in routes.edges[i].cells) for i in indices]
+    amplitude = np.where(special, f32(1), f32(2.8))
     a = np.asarray([routes.edges[i].points[0] for i in indices], f32)
     b = np.asarray([routes.edges[i].points[1] for i in indices], f32)
     length = _norm(b - a)
@@ -42,7 +51,9 @@ def route_segments(routes: Diagram, active):
         last = previous[which]
         delta = b[which] - last
         noise = _simplex(permutation, last, f32(.013) * f32(.5))
-        shift = (abs(noise) * f32(2) - f32(1)) * f32(2.8)
+        shift = (abs(noise) * f32(2) - f32(1)) * amplitude[which]
+        if map_type in (1, 2):
+            shift.fill(0)
         remaining = (steps[which] - k).astype(f32)
         shift *= np.where(remaining < 3, f32(1) - f32(1) / remaining, f32(1))
         length = _norm(delta)
@@ -110,31 +121,58 @@ def height_polygon(routes: Diagram, cell, paths):
     return points
 
 
+@dataclass(frozen=True)
+class FixedGrid:
+    step: float
+
+
 def height_spacing(config, areas):
-    """One Poisson interval per route, in metres. Zone IDs are one-based."""
+    """Select the op 3 sampler and interval from each route's ZoneSettings."""
     zones = config.records("zone_data")
     result = []
     for kind in areas["cells"]:
         if not 1 <= kind <= len(zones):
             raise ValueError("Unknown subregion zone type")
         zone = zones[kind - 1]
-        if zone.u8(0x170) & 1:
-            raise ValueError("Fixed-grid subregion sampling is unsupported")
-        result.append(zone.f32(0x18c) * .25)
+        # +F941CE..+F9421B. The divisor is 2 for fixed grids, 4 for Poisson.
+        size = zone.f32(0x18c)
+        if not np.isfinite(size) or size <= 0:
+            raise ValueError("Expected a positive zone height sampling interval")
+        result.append(FixedGrid(size * .5) if zone.u8(0x170) & 1 else size * .25)
     return result
+
+
+def _fixed_grid(step, bounds):
+    """+C126F2..+C12936. X varies fastest, with a half step even for odd counts."""
+    x0, y0, x1, y1 = map(f32, bounds)
+    step = f32(step)
+    if not np.isfinite(step) or step <= 0 or x1 <= x0 or y1 <= y0:
+        raise ValueError("Invalid height grid bounds or spacing")
+
+    def axis(lo, hi):
+        count = int(np.ceil((hi-lo) / step))
+        center = lo + (hi-lo)*f32(.5)
+        return (np.arange(count, dtype=f32) - f32(count // 2))*step + step*f32(.5) + center
+
+    xs, ys = axis(x0, x1), axis(y0, y1)
+    return [(x, y) for y in ys for x in xs]
 
 
 def height_sites(seed, routes: Diagram, paths, spacing, *, stats=None):
     """Yield the op 3 site lists in order. Input is the post-merge route geometry.
 
-    spacing is the zone's route interval at +0x18c divided by four in the
-    ordinary Poisson variant. A single stream is shared by all polygons.
+    Poisson polygons share one stream. Fixed grids consume no random draws
+    and use the same polygon clipping and removal order.
     """
     rng = _Stream(pass_seed(seed, "generate_subregion_voronoi"))
     for i, step in enumerate(spacing):
         polygon = height_polygon(routes, i, paths)
         x, y = zip(*polygon)
-        points = poisson_rectangle(rng, f32(step), (min(x), min(y), max(x), max(y)))
+        bounds = min(x), min(y), max(x), max(y)
+        # The 10 m fine-site spacing may span more than 64 bins in a
+        # large outer cell. A 1,362 m world clip fits within 193 bins.
+        points = (_fixed_grid(step.step, bounds) if isinstance(step, FixedGrid)
+                  else poisson_rectangle(rng, f32(step), bounds, grid_limit=256))
         if points:
             x, y = np.asarray(points, dtype=f32).T
             valid = _contains(polygon, x, y).tolist()

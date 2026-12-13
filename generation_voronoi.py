@@ -108,6 +108,11 @@ def clipped_rings(points, rectangle):
                 break
             polygon = _clip(polygon, site, points[j], j)
             radius2 = max((x-site[0])**2 + (y-site[1])**2 for x, y, _ in polygon)
+        # On a regular city lattice, four or more sites may share one
+        # corner. Clipping against a diagonal can add a zero-length edge
+        # on just one of the cells. Remove it before assigning neighbours.
+        polygon = [point for k, point in enumerate(polygon)
+                   if math.dist(point[:2], polygon[k-1][:2]) >= 1e-7]
         polygons.append(polygon)
         for _, _, j in polygon:
             if j > i:

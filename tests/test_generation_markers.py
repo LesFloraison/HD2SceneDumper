@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 from generation_markers import marker_units
-from generation_samples import allocate_samples, read_sample_quotas
+from generation_samples import allocate_samples, read_sample_quotas, sample_visuals
 
 
 def item(uid, resource):
@@ -131,6 +131,62 @@ class MarkerTests(unittest.TestCase):
                                          (0x294eda665270ac42, 3),
                                          (0x4efcb7e844be9e93, 5)])
         self.assertEqual(picks[3:], [(0xbd30758426ed2566, 4), (0xdefe062c2567c23d, 2)])
+
+    def test_shared_artifact_and_tech_count_toward_research_cycle(self):
+        sites = [dict(item(1, "0x1507028cc435d14f"), level=1),
+                 dict(item(2, "0x5717032a6535f939"), level=2),
+                 dict(item(3, "0x311a293b8d572d8b"), level=3)]
+        picks = [(r, u["id"]) for r, u in allocate_samples(sites, 6, 0)]
+        self.assertCountEqual(picks, [(0xb39fcf5c73d5c383, 1), (0x4efcb7e844be9e93, 2),
+                                     (0x700e9500e95541bf, 3)])
+
+    def test_sample_faction_precedes_cycle_and_planet_filter_follows_it(self):
+        sites = [dict(item(1, "0xda7f143451c5f0ff"), level=1),
+                 dict(item(2, "0x1507028cc435d14f"), level=2),
+                 dict(item(3, "0x5717032a6535f939"), level=3),
+                 dict(item(4, "0xfff5d52c62e8c100"), level=4)]
+        def picks(race):
+            return {u["id"]: r for r, u in allocate_samples(sites, 8, 0, race=race, sample_kinds=(7, 6))}
+        # Ignoring another faction leaves one shared marker before the
+        # research site. The shared marker still counts despite the filter.
+        self.assertEqual(picks(4), {3: 0x4efcb7e844be9e93, 4: 0xbd30758426ed2566})
+        self.assertEqual(picks(3), {1: 0xbeb2a0f09e36bf72, 3: 0xcf1ad44dedd1f257, 4: 0xbd30758426ed2566})
+
+    def test_bug_and_mineral_markers_and_rare_research(self):
+        sites = [dict(item(i, key), level=1) for i, key in enumerate((
+            "0x168efe8a00ad0562", "0xd1935a51e1ccab36", "0xb69082743f99cd96",
+            "0xfc6ae83f66b75c28", "0xe5b6a001b8918fd8"))]
+        def picks(race):
+            return {u["id"]: r for r, u in allocate_samples(sites, 8, 0, race=race)}
+        self.assertEqual(picks(2), {0: 0x5016ee397fdcfb6c, 1: 0x5016ee397fdcfb6c,
+                                    2: 0x8208ea6cb095be54, 3: 0x294eda665270ac42,
+                                    4: 0x8379b174fa1fe9f0})
+        self.assertEqual(picks(4), {2: 0x8208ea6cb095be54, 3: 0x4efcb7e844be9e93,
+                                    4: 0x8379b174fa1fe9f0})
+
+    @patch("generation_samples._entity_table")
+    def test_sample_visual_entity_references_and_uniform_scale(self, table):
+        data = bytearray(0x45640)
+        table.return_value = data
+        struct.pack_into("<4Q", data, 0, 0x4932cbf33cd47ef9, 0, 123, 1)
+        struct.pack_into("<Qf", data, 0xd360, 456, .75)
+        struct.pack_into("<Qf", data, 0xd360+0x88, 789, 1.)
+        research = 0x294eda665270ac42
+        self.assertEqual(sample_visuals(__file__, {research, 123}), {research: (456, .75), 123: (789, 1.)})
+        with self.assertRaisesRegex(ValueError, "Missing sample visual"):
+            sample_visuals(__file__, {555})
+        struct.pack_into("<f", data, 0xd368, np.nan)
+        with self.assertRaisesRegex(ValueError, "Invalid sample visual"):
+            sample_visuals(__file__, {research})
+
+    @patch("generation_markers._models", return_value={456: (1, 1)})
+    @patch("generation_markers.sample_visuals", return_value={0x64b49b9d8a445266: (456, .75)})
+    def test_visual_scale_applies_only_to_basis(self, visuals, models):
+        site = dict(item(1, "0x261342f9e12cd4de"), level=1)
+        row, = marker_units({}, [site], fields={"difficulty": 6}, seed=0)
+        self.assertEqual(int(row["hash"], 16), 456)
+        np.testing.assert_array_equal(np.reshape(row["pose"], (4, 4))[:3, :3], .75*np.eye(3))
+        self.assertEqual(row["pose"][12:15], site["pose"][12:15])
 
     def test_local_entity_table_overrides_fixed_quotas(self):
         def record(tag, data):

@@ -36,6 +36,8 @@ class WeatherTests(unittest.TestCase):
         struct.pack_into("<f", data, 0x248+0x1c, -1.)
         struct.pack_into("<fff", data, 0x1c, .25, .5, .75)
         self.assertIsNone(_color(row, 0x9c, 0x1c, None, (2, row)))
+        with self.assertRaisesRegex(ValueError, "color set"):
+            _color(row, 0x9c, 0x1c, {}, (2, row))
         self.assertEqual(_color(row, 0x9c, 0x1c, {2: row}, (2, row)), [.25, .5, .75])
         struct.pack_into("<fff", data, 0x248+0x1c, .5, 0., .25)
         self.assertEqual(_color(row, 0x9c, 0x1c, {2: row}, (2, row)), [.5, 0., .25])
@@ -53,10 +55,73 @@ class WeatherTests(unittest.TestCase):
         self.assertAlmostEqual(other["phase_offset_seconds"], 352.73371953517)
         self.assertFalse(static["time_resolved"])
         self.assertFalse(static["fog"])
+        with self.assertRaisesRegex(ValueError, "flag_c5"):
+            weather_context(config, dict(FIELDS, flag_c5=2), 0xa587eaa0, {})
         with self.assertRaisesRegex(ValueError, "clock"):
             weather_context(config, FIELDS, 0xa587eaa0, dict(war_seconds=float("nan")))
-        with self.assertRaisesRegex(ValueError, "Night"):
-            weather_context(config, FIELDS, 0xa587eaa0, dict(war_seconds=1., night_amount=.2))
+        for night in (-.1, 1.1, float("nan")):
+            with self.assertRaisesRegex(ValueError, "Night"):
+                weather_context(config, FIELDS, 0xa587eaa0, dict(war_seconds=1., night_amount=night))
+
+    @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
+                         "Local unpacked 25480438 weather colors unavailable")
+    def test_day_night_pass_follows_timeline_and_precedes_shader(self):
+        config = GenerationConfig(DATA)
+        def resolve(night, seconds=84024119.358):
+            return weather_context(config, FIELDS, 0xa587eaa0,
+                                   dict(war_seconds=seconds, night_amount=night))
+        # Step 2, t=0. Density interpolates linearly, dust uses the cube
+        # root of 1/8, and optical colors use the weighted density.
+        mixed = resolve(.125)
+        self.assertEqual(mixed["night_amount"], .125)
+        self.assertAlmostEqual(mixed["fog"]["fog_parameters"][2], .875*.22 + .125*.40)
+        self.assertEqual(mixed["weather_settings"]["weather_effect_billboard_size"], 4.)
+        q = .125*.40 / (.875*.22 + .125*.40 + .0001)
+        self.assertAlmostEqual(mixed["fog"]["fog_light_pollution"][3], (1-q)*.02 + q*.05)
+        # Both the night timeline and final pass use the original optical
+        # weight (including its .0001 term), even at full night.
+        night = resolve(1.)
+        self.assertAlmostEqual(night["fog"]["fog_parameters"][2], .40)
+        self.assertAlmostEqual(night["fog"]["fog_light_pollution"][3], .02 + .03*.40/.4001)
+        self.assertEqual(night["weather_settings"]["weather_effect_billboard_size"], 2.)
+        transition = resolve(.125, 84024325.776)
+        self.assertAlmostEqual(transition["transition_amount"], .40511781)
+        self.assertAlmostEqual(transition["fog"]["fog_parameters"][2],
+                               .875*(.22-.07*.40511781)+.125*.40)
+        self.assertEqual(transition["weather_settings"]["weather_effect_amount"], 236)
+
+    @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
+                         "Local unpacked 25480438 weather colors unavailable")
+    def test_all_planet_weather_cycles_and_daylight_transitions(self):
+        config = GenerationConfig(DATA)
+        ids = {q.u64(0) for q in config.records("weather_settings")}
+        scenarios = set()
+        for key, planet in config.planets.items():
+            for branch in (0, 1):
+                with self.subTest(planet=hex(key), flag_c5=branch):
+                    fields = dict(planet_settings=key, planet_name_id=planet.u32(8), flag_c5=branch)
+                    cycle = weather_context(config, fields, 123, {})
+                    self.assertFalse(cycle["time_resolved"])
+                    self.assertEqual(int(cycle["scenario_id"], 16), planet.u64(0x2b0+8*branch))
+                    for step in cycle["steps"]:
+                        for phase in ("day", "night"):
+                            self.assertIn(int(step[phase], 16), ids)
+                    if cycle["scenario_id"] in scenarios:
+                        continue
+                    scenarios.add(cycle["scenario_id"])
+                    start = 0.
+                    for step in cycle["steps"]:
+                        start += step["hold_seconds"]
+                        mid = start + .5 * step["transition_seconds"]
+                        clock = (mid-cycle["phase_offset_seconds"]) % cycle["cycle_seconds"]
+                        sky = dict(war_seconds=clock, night_amount=0.)
+                        weather = weather_context(config, fields, 123, sky)
+                        self.assertEqual(weather["step_index"], step["index"])
+                        self.assertAlmostEqual(weather["transition_amount"], .5, delta=1e-5)
+                        self.assertEqual(len(weather["fog"]), 17)
+                        self.assertEqual(len(weather["weather_settings"]), 5)
+                        start += step["transition_seconds"]
+        self.assertEqual(len(scenarios), 33)
 
     @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
                          "Local unpacked 25480438 weather colors unavailable")

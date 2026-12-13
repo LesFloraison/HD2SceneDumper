@@ -1,4 +1,4 @@
-"""Ordinary daylight weather on build 25480438, evaluated without a running game."""
+"""Ordinary day and night weather on build 25480438, evaluated offline."""
 import math
 
 from generation_sky import _select
@@ -45,75 +45,103 @@ def _lerp(a, b, t):
     return _f32(_f32(a * _f32(1. - t)) + _f32(b * t))
 
 
-def _color(row, field, slot, palette, planet_set):
+def _color(row, field, slot, palette, planet_set, width=3):
     # +FE4FF0. A nonnegative first component is an authored RGB triple.
     # Otherwise consult the planet and then the weather-specific color set.
     if row.f32(field) >= 0:
-        return [row.f32(field + k) for k in (0, 4, 8)]
+        return [row.f32(field + 4*k) for k in range(width)]
     color = None
     for key, inline in (planet_set, (row.u32(0xdc), row.inline(0x248, 0xd4))):
         if key and palette is None:
             return None
+        if key and key not in palette:
+            raise ValueError(f"Unknown weather color set 0x{key:08x}")
         source = palette[key] if key else inline
         if source.f32(slot) >= 0:
-            color = [source.f32(slot + k) for k in (0, 4, 8)]
+            color = [source.f32(slot + 4*k) for k in range(width)]
     return color
 
 
-def _blend(a, b, t, template, atmosphere, palette, planet_set):
-    # +FE5280. Density, optical color and airborne particles use three
-    # different interpolation weights.
-    def blend(offset, weight=t):
-        return _lerp(a.f32(offset), b.f32(offset), weight)
+_LINEAR = (0x98, 0xac, 0xb0, 0xb4, 0xb8, 0x13c, 0x140, 0x144, 0x148)
+_OPTICAL = (0xc8, 0xcc, 0xd0, 0xd4, 0xd8)
+_PARTICLES = (0xa8, 0x150, 0x154, 0x158)
+_COLORS = ((0x9c, 0x1c), (0x130, 0x40), (0x230, 0x4c), (0x15c, 0x28),
+           (0x168, 0x58), (0x174, 0x64))
 
-    next_density = _f32(b.f32(0x98) * t)
-    density = _f32(_f32(a.f32(0x98) * (1. - t)) + next_density)
+
+def _controls(row, palette, planet_set):
+    values = {k: row.f32(k) for k in _LINEAR + _OPTICAL + _PARTICLES}
+    values[0x14c] = row.u16(0x14c)
+    for field, slot in _COLORS:
+        values[field] = _color(row, field, slot, palette, planet_set, 1 if field == 0x174 else 3)
+    return values
+
+
+def _blend(a, b, t):
+    # +FE5280 interpolates the original weather controls. The engine does
+    # this for both timeline pairs and again for the day/night transition.
+    next_density = _f32(b[0x98] * t)
+    density = _f32(_f32(a[0x98] * (1. - t)) + next_density)
     optical = _f32(next_density / (density + .0001))
     dust = _f32(t ** _f32(1. / 3.))
+    values = {}
+    for keys, weight in ((_LINEAR, t), (_OPTICAL, optical), (_PARTICLES, dust)):
+        values.update({k: _lerp(a[k], b[k], weight) for k in keys})
+    values[0x14c] = int(_lerp(a[0x14c], b[0x14c], dust))
+    minimum = _f32(.001)
+    brightness = _f32(b[0x14c] / max(minimum, a[0x14c])) * _f32(b[0x154] / max(minimum, a[0x154]))
+    particle_color = min(1., max(0., _f32(_f32(brightness) * t)))
+    for k, weight in ((0x9c, optical), (0x130, t), (0x230, t), (0x15c, particle_color),
+                      (0x168, optical), (0x174, optical)):
+        x, y = a[k], b[k]
+        values[k] = None if x is None or y is None else [_lerp(u, v, weight) for u, v in zip(x, y)]
+    return values
+
+
+def _shader(values, fog_multiplier, atmosphere):
     # +78F24C..+78F396 converts weather controls into shader parameters.
-    steepness = min(1., max(0., _f32(blend(0xb4) / 2.5)))
+    steepness = min(1., max(0., _f32(values[0xb4] / 2.5)))
     falloff = _lerp(300., 50., steepness)
     # The shader uploader uses the six-place constant 0x3f317215.
-    offset = _f32(_f32(falloff * _f32(.693147)) - blend(0xb0))
-    fog = dict(fog_enabled=True, fog_parameters=[falloff, offset, blend(0x98)],
-               fog_dustiness=blend(0xa8, dust), fog_noise_amount=blend(0xac),
-               fog_sun_intensity=_f32(template.f32(0x104) * blend(0xd8, optical)),
-               fog_shadow_intensity=blend(0xb8),
-               fog_light_pollution=[blend(k, optical) for k in range(0xc8, 0xd8, 4)],
+    offset = _f32(_f32(falloff * _f32(.693147)) - values[0xb0])
+    fog = dict(fog_enabled=True, fog_parameters=[falloff, offset, values[0x98]],
+               fog_dustiness=values[0xa8], fog_noise_amount=values[0xac],
+               fog_sun_intensity=_f32(fog_multiplier * values[0xd8]),
+               fog_shadow_intensity=values[0xb8],
+               fog_light_pollution=[values[k] for k in range(0xc8, 0xd8, 4)],
                fog_forwardscatter_phase=atmosphere.f32(0x70),
                fog_backscatter_phase=atmosphere.f32(0x74),
                fog_backscatter_lerp=atmosphere.f32(0x78),
-               near_ground_fog_height=blend(0x13c), near_ground_fog_curve=blend(0x140),
-               near_ground_fog_density=_f32(blend(0x144) * _f32(.1)),
-               near_ground_fog_noise_amount=blend(0x148))
-    count_a, count_b = a.u16(0x14c), b.u16(0x14c)
-    effects = dict(weather_effect_amount=int(_lerp(count_a, count_b, dust)),
-                   weather_effect_billboard_size=blend(0x150, dust),
-                   weather_effect_billboard_opacity=blend(0x154, dust),
-                   weather_effect_dustiness=blend(0x158, dust))
-    brightness = _f32(count_b / max(.001, count_a)) * _f32(b.f32(0x154) / max(.001, a.f32(0x154)))
-    particle_color = min(1., max(0., _f32(_f32(brightness) * t)))
-    for target, name, field, slot, weight in (
-            (fog, "fog_color", 0x9c, 0x1c, optical),
-            (fog, "near_ground_fog_color", 0x130, 0x40, t),
-            (fog, "zone_fog_tint", 0x230, 0x4c, t),
-            (effects, "weather_effect_color", 0x15c, 0x28, particle_color)):
-        x, y = (_color(row, field, slot, palette, planet_set) for row in (a, b))
-        if x is not None and y is not None:
-            target[name] = [_lerp(u, v, weight) for u, v in zip(x, y)] + [1.]
+               near_ground_fog_height=values[0x13c], near_ground_fog_curve=values[0x140],
+               near_ground_fog_density=_f32(values[0x144] * _f32(.1)),
+               near_ground_fog_noise_amount=values[0x148])
+    effects = dict(weather_effect_amount=values[0x14c],
+                   weather_effect_billboard_size=values[0x150],
+                   weather_effect_billboard_opacity=values[0x154],
+                   weather_effect_dustiness=values[0x158])
+    for target, name, field in ((fog, "fog_color", 0x9c),
+                                (fog, "near_ground_fog_color", 0x130),
+                                (fog, "zone_fog_tint", 0x230),
+                                (effects, "weather_effect_color", 0x15c)):
+        if values[field] is not None:
+            target[name] = values[field]+[1.]
     return fog, effects
 
 
 def weather_context(config, fields, accepted_seed, sky):
-    """Resolve a static cycle, then evaluate its daylight state if the clock is supplied."""
+    """Resolve a static cycle and evaluate both sky phases when timed."""
     planet = config.planet(fields["planet_settings"])
     name = fields["planet_name_id"]
     if name != planet.u32(8):
         raise ValueError("Weather seed disagrees with planet name key")
-    variant = int(bool(fields.get("flag_c5")))
+    variant = fields.get("flag_c5", 0)
+    if type(variant) is not int or variant not in (0, 1):
+        raise ValueError("Expected flag_c5 to be 0 or 1 for weather")
     key = planet.u64(0x2b0 + variant * 8)
-    scenario, = (q for q in config.records("scenario_settings") if q.u64(0) == key)
-    steps = _schedule(scenario)
+    scenarios = [q for q in config.records("scenario_settings") if q.u64(0) == key]
+    if len(scenarios) != 1:
+        raise ValueError(f"Missing or duplicate weather scenario 0x{key:016x}")
+    steps = _schedule(scenarios[0])
     cycle = sum(q["hold_seconds"] + q["transition_seconds"] for q in steps)
     # +FE3D83 uses the accepted attempt seed. This MMIX draw keeps all
     # 32 high bits in double until the clock has been wrapped to one cycle.
@@ -127,23 +155,41 @@ def weather_context(config, fields, accepted_seed, sky):
     clock = sky["war_seconds"]
     if not math.isfinite(clock) or clock < 0:
         raise ValueError("Invalid weather clock")
-    if sky.get("night_amount", 0.) != 0:
-        raise ValueError("Night weather blending is unsupported")
+    night = sky.get("night_amount", 0.)
+    if not 0. <= night <= 1.:
+        raise ValueError("Night weather weight outside [0, 1]")
+    night = _f32(night)
     elapsed = _f32(_f32(math.fmod(clock / cycle + offset, 1.)) * cycle)
     i, t = _phase(steps, elapsed)
     current, following = steps[i], steps[(i + 1) % len(steps)]
     rows = {q.u64(0): q for q in config.records("weather_settings")}
-    a, b = (rows[int(q["day"], 16)] for q in (current, following))
     try:
         table, = config.records("weather_color_set_settings")
     except FileNotFoundError:
         palette = None
     else:
         palette = {q.u32(0): q for q in table.array(0, 0xd4)}
+
+    def timeline(phase):
+        try:
+            a, b = (rows[int(q[phase], 16)] for q in (current, following))
+        except KeyError as exc:
+            raise ValueError(f"Unknown {phase} weather 0x{exc.args[0]:016x}") from exc
+        return _blend(_controls(a, palette, planet_set), _controls(b, palette, planet_set), t)
+
+    # +FE490D, +FE4A0D, +FE4A47. The night pass still uses the nonlinear
+    # optical and dust weights at a night amount of 1.
+    values = timeline("day")
+    if night:
+        values = _blend(values, timeline("night"), night)
     _, _, template, _, _, atmosphere = _select(config, fields)
-    fog, effects = _blend(a, b, t, template, atmosphere, palette, planet_set)
+    # +10272AE and +FE1A0A. Fog follows the selected sky light. With no
+    # projected source the primary's own multiplier is the default.
+    fog, effects = _shader(values, sky.get("fog_sun_multiplier", template.f32(0xc0)), atmosphere)
+    if values[0x168] is not None and values[0x174] is not None:
+        context["celestial_light_multiplier"] = [_f32(x*values[0x174][0]) for x in values[0x168]]
     context.update(phase_seconds=elapsed, step_index=current["index"],
-                   next_step_index=following["index"], transition_amount=t,
+                   next_step_index=following["index"], transition_amount=t, night_amount=night,
                    time_resolved=True, color_table_available=palette is not None,
                    fog=fog, weather_settings=effects)
     return context
