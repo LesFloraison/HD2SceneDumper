@@ -1,6 +1,7 @@
 """Check already written independent predictions against optional SDK diagnostics."""
 import argparse
 import json
+import math
 from pathlib import Path
 import struct
 
@@ -35,6 +36,22 @@ def _compare(expected, actual, key, observed_key=None):
 
 def _stamp(record):
     return struct.pack("<Q8f", int(record[0], 16), *record[1:])
+
+
+def compare_levels(prediction, reference):
+    """Compare by world index, resource ID and every float of each matrix, in order."""
+    def level(record):
+        pose = record["pose"]
+        if len(pose) != 16 or not all(math.isfinite(v) for v in pose):
+            raise ValueError("Expected a finite 4x4 level pose")
+        # JSON integer -0 becomes 0. Both describe the same transform.
+        return struct.pack("<IQ16f", record["world_index"], int(record["hash"], 16),
+                           *(value or 0.0 for value in pose))
+
+    for scene in prediction, reference:
+        if not scene["levels"] or scene["level_count"] != len(scene["levels"]):
+            raise ValueError("Missing levels or inconsistent count")
+    return _compare(prediction["levels"], reference["levels"], level)
 
 
 def _predicted_stamp(t):
@@ -146,9 +163,25 @@ def verify(layout, folder, stamp_folder=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prediction", type=Path)
-    parser.add_argument("diagnostics", type=Path)
+    parser.add_argument("diagnostics", type=Path, nargs="?")
     parser.add_argument("--stamps", type=Path, help="Optional run with stamp and orientation samples")
+    parser.add_argument("--levels", type=Path, nargs=2, metavar=("PREDICTED", "REFERENCE"),
+                        help="Compare two stamps.json files in world order")
     args = parser.parse_args()
-    result = verify(json.loads(args.prediction.read_text(encoding="utf-8")), args.diagnostics, args.stamps)
+    if not args.diagnostics and (args.stamps or not args.levels):
+        parser.error("Supply a diagnostics directory or --levels PREDICTED REFERENCE")
+    layout = json.loads(args.prediction.read_text(encoding="utf-8"))
+    result = verify(layout, args.diagnostics, args.stamps) if args.diagnostics else {"verified": True}
+    if args.levels:
+        generated, observed = (json.loads(p.read_text(encoding="utf-8")) for p in args.levels)
+        row = layout["attempts"][-1]
+        origins = row["location_stamps"] + row["terrain_stamps"]
+        if (not row["terrain_stamps"] or row["seed"] != layout["effective_seed"] or row["convoy"]["retry"]
+                or len(generated["levels"]) not in (len(origins), len(origins)+1)
+                or any((g["hash"], g["pose"]) != ("0x"+s["stamp_id"], s["pose"])
+                       for g, s in zip(generated["levels"], origins))):
+            parser.error("Predicted levels do not correspond to the accepted layout")
+        result["levels"] = compare_levels(generated, observed)
+        result["verified"] &= result["levels"]["verified"]
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["verified"] else 1)

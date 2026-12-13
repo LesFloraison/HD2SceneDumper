@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from compare_layout import _compare, _predicted_stamp, _stamp
+from compare_layout import _compare, _predicted_stamp, _stamp, compare_levels
 from generate_layout import attempts
 from generation_config import DLRecord, GenerationConfig
 from generation_convoy import _intersections
@@ -23,6 +23,21 @@ DATA = ROOT / "build/independent-config"
 
 
 class SelectionTests(unittest.TestCase):
+    def test_level_comparison(self):
+        pose = np.eye(4).ravel().tolist()
+        record = dict(world_index=1, hash="0xabcd", pose=pose)
+        levels = dict(level_count=1, levels=[record])
+        def check(**kwargs):
+            return compare_levels(levels, dict(level_count=1, levels=[dict(record, **kwargs)]))["verified"]
+        self.assertTrue(check(pose=[1., -0., *pose[2:]]))
+        self.assertFalse(check(world_index=0))
+        self.assertFalse(check(hash="0x4321"))
+        self.assertFalse(check(pose=[1.0000001, *pose[1:]]))
+        with self.assertRaises(ValueError):
+            check(pose=pose[:12])
+        with self.assertRaises(ValueError):
+            compare_levels(levels, dict(level_count=2, levels=[record]))
+
     def test_marker_layer_ranges(self):
         data = bytearray(0x200)
         struct.pack_into("<2I", data, 0, 0x014a1a7f, 2)
