@@ -48,6 +48,23 @@ class PreviewTests(unittest.TestCase):
         self.assertIn("仍有差异", page)
         self.assertNotIn(str(self.root), page)
 
+    def test_optional_close_pair_has_separate_camera_and_images(self):
+        self.assertNotIn("CompareClose.html", self.page())
+        with self.assertRaises(FileNotFoundError):
+            render(self.path, close=True)
+        for side in ("reference", "generated"):
+            folder = Path(self.ue[side]["job"]).parent
+            for mode in ("Lit", "Unlit"):
+                old = folder/("Independent"+mode+"-editor.log")
+                (folder/("Close"+mode+"-editor.log")).write_text(old.read_text().replace("ViewZ=5000", "ViewZ=3456"))
+                (folder/("Close"+mode+".png")).write_bytes((folder/("Independent"+mode+".png")).read_bytes())
+        self.assertIn('href="CompareClose.html"', render(self.path, paired=True))
+        page = render(self.path, close=True)
+        self.assertIn('href="Compare.html"', page)
+        self.assertIn("CloseUnlit.png", page)
+        self.assertIn("34.56", page)
+        self.assertNotIn("IndependentLit.png", page)
+
     def test_require_same_pose_and_mode(self):
         flags = self.log.read_text()
         for bad in (flags.replace("ViewZ=5000", "ViewZ=5100"), flags.replace("-ScenePreviewUnlit", ""),

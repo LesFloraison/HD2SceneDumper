@@ -11,8 +11,8 @@ import numpy as np
 from PIL import Image
 
 
-def _load(folder, mode):
-    name = "Independent" + mode
+def _load(folder, mode, prefix):
+    name = prefix + mode
     log = (folder / (name + "-editor.log")).read_text(encoding="utf-8", errors="replace")
     prefix = "LogInit: Command Line: "
     commands = [line[len(prefix):].split() for line in log.splitlines() if line.startswith(prefix)]
@@ -39,14 +39,14 @@ def _link(path, directory):
     return escape(quote(Path(os.path.relpath(path, directory)).as_posix()), quote=True)
 
 
-def _views(ue, directory):
+def _views(ue, directory, prefix="Independent"):
     folders = [Path(ue[side]["job"]).resolve().parent for side in ("reference", "generated")]
     if folders[0] == folders[1] or ue["same_job"]:
         raise ValueError("Expected two different UE jobs")
     pose = shape = None
     data = {}
     for mode in ("Lit", "Unlit"):
-        pair = [_load(folder, mode) for folder in folders]
+        pair = [_load(folder, mode, prefix) for folder in folders]
         for side, (path, camera, pixels) in zip(("reference", "generated"), pair):
             if pose is None:
                 pose, shape = camera, pixels.shape
@@ -83,27 +83,40 @@ def _metrics(report):
                 verdict="全部一致" if report["all_compared_records_exact"] else "仍有差异")
 
 
-def render(path):
+def render(path, *, close=False, paired=False):
     report = json.loads(path.read_bytes())
     for side in ("reference", "generated"):
         raw = Path(report["history"]["raw"][side]["path"]).resolve()
         if Path(report["ue"][side]["job"]).resolve().parent.parent != raw:
             raise ValueError("UE jobs and raw comparison use different scene directories")
     template = Template(Path(__file__).with_name("compare_previews.html").read_text(encoding="utf-8"))
-    return template.substitute(**_metrics(report), **_views(report["ue"], path.parent),
+    switch = ""
+    if close:
+        switch = '<a href="Compare.html">查看俯瞰图</a>'
+    elif paired:
+        switch = '<a href="CompareClose.html">查看近景</a>'
+    view = _views(report["ue"], path.parent, "Close" if close else "Independent")
+    return template.substitute(**_metrics(report), **view, switch=switch,
                                report=_link(path, path.parent))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("verification", type=Path, help="verify_independent.py --history ... --ue output")
+    parser.add_argument("--close", action="store_true", help="Also validate CloseLit and CloseUnlit and link both views")
     args = parser.parse_args()
     path = args.verification.resolve()
     dest = path.with_name("Compare.html")
-    if dest == path:
+    detail = path.with_name("CompareClose.html")
+    if path in (dest, detail):
         parser.error("Expected a JSON report")
     try:
-        dest.write_text(render(path), encoding="utf-8")
+        overview = render(path, paired=args.close)
+        if args.close:
+            close = render(path, close=True)
+            detail.write_text(close, encoding="utf-8")
+            print(detail)
+        dest.write_text(overview, encoding="utf-8")
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(dest)
