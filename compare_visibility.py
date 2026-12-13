@@ -1,7 +1,8 @@
 """Compare independently predicted CPU mesh hides with a historical F9 capture.
 
 Only mesh-bearing roots with the same resource, level and near-equal pose are
-paired. A nonzero CPU mask does not prove that the renderer drew the mesh.
+paired. Also compare the level inventory without poses. A nonzero CPU mask
+does not prove that the renderer drew the mesh.
 """
 
 import argparse
@@ -61,8 +62,27 @@ def _observed(rows):
     return values if len(rows) == len(values) else None
 
 
+def _inventory(units, masks):
+    # Preserve each unit's entire mesh grouping and the multiplicity of copies.
+    entries = Counter()
+    for u in units:
+        values = masks.get(u["id"])
+        if u["level"] and values and len(values) == u["meshes"]:
+            entries[u["level"], u["hash"], tuple(sorted(values.items()))] += 1
+    return entries
+
+
 def _measure(targets, units, predicted, nodes):
     left, _ = _pair(list(map(_key, targets)), list(map(_key, units)))
+    observed = {u["id"]: _observed(nodes.unit_meshes(u["id"])) for u in targets}
+    source, model = _inventory(targets, observed), _inventory(units, predicted)
+    common = source & model
+    inventory = dict(reference_resolved=sum(source.values()), generated_resolved=sum(model.values()),
+                     matching_units=sum(common.values()),
+                     matching_meshes=sum(n*len(m) for (_, _, m), n in common.items()),
+                     matching_hides=sum(n*sum(hidden for key, hidden in m)
+                                        for (_, _, m), n in common.items()))
+
     def empty():
         return Counter(reference_roots=0, generated_roots=0, paired_roots=0,
                        unresolved_roots=0, matching_roots=0, both_zero=0, both_nonzero=0,
@@ -77,7 +97,7 @@ def _measure(targets, units, predicted, nodes):
         if i not in left:
             continue
         stats["paired_roots"] += 1
-        expected = _observed(nodes.unit_meshes(u["id"]))
+        expected = observed[u["id"]]
         actual = predicted.get(units[left[i]]["id"])
         if (not expected or len(expected) != u["meshes"] or actual is None
                 or expected.keys() != actual.keys()):
@@ -96,7 +116,7 @@ def _measure(targets, units, predicted, nodes):
     direct = empty()
     for stats in levels.values():
         direct.update(stats)
-    return dict(level_units=direct, unassociated_units=unassociated,
+    return dict(level_units=direct, level_masks_ignoring_poses=inventory, unassociated_units=unassociated,
                 mismatches_by_resource=dict(sorted(mismatches.items())),
                 levels=dict(sorted(levels.items())))
 

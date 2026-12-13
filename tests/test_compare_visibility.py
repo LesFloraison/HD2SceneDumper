@@ -31,6 +31,19 @@ class CompareVisibilityTests(unittest.TestCase):
         self.assertEqual(result["unassociated_units"]["matching_roots"], 0)
         self.assertEqual(result["mismatches_by_resource"]["0x1234"], dict(missed_hides=1, extra_hides=1))
 
+    def test_pose_free_inventory_keeps_unit_grouping_and_duplicate_counts(self):
+        reference = [unit(i, 1, 2) for i in range(1, 5)]
+        generated = [unit(i, 1, 2) for i in range(1, 5)]
+        for u in generated:
+            u["pose"][12] += 1
+        nodes = SimpleNamespace(unit_meshes=lambda uid: [
+            mesh(1, 2, 0), mesh(2, 3, 0 if uid == 3 else 255)])
+        predictions = {i: {(1, 2): i != 4, (2, 3): i == 4} for i in range(1, 5)}
+        result = _measure(reference, generated, predictions, nodes)
+        self.assertEqual(result["level_units"]["paired_roots"], 0)
+        self.assertEqual(result["level_masks_ignoring_poses"], dict(
+            reference_resolved=4, generated_resolved=4, matching_units=3, matching_meshes=6, matching_hides=3))
+
     def test_ambiguous_incomplete_or_unreadable_rows_do_not_count(self):
         visible = mesh(1, 2, 255)
         obs = {1: [visible, visible], 2: [visible, mesh(9, 2, 0, flags=3)],
