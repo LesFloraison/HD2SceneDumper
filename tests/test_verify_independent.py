@@ -4,12 +4,37 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from generation_seed import load_seed, decode_seed, encode_seed
-from verify_independent import _counts, _stable, _validate_manifest
+from verify_independent import _counts, _stable, _validate_manifest, verify
 
 
 class StandaloneVerificationTests(unittest.TestCase):
+    def test_repeat_must_be_a_separate_run_with_matching_controls(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            control, repeat = path/"run1"/"a", path/"run2"/"b"
+            request = dict(seed="test", drop=[0, 0], delay_ms=2500)
+            for folder in (control, repeat):
+                folder.mkdir(parents=True)
+                (folder.parent/"input.json").write_text(json.dumps(request))
+            good = (dict(summary=dict(all_compared_raw_records_exact=True)), Counter())
+            bad = (dict(summary=dict(all_compared_raw_records_exact=False)), Counter())
+            with (patch("verify_independent._validate_manifest", return_value={}),
+                  patch("verify_independent._units", return_value=Counter()),
+                  patch("verify_independent._compare", return_value=good) as compare):
+                with self.assertRaisesRegex(ValueError, "separate"):
+                    verify(path, "test", control, repeat=control)
+                compare.side_effect = [good, bad]
+                report = verify(path, "test", control, repeat=repeat)
+                self.assertFalse(report["all_compared_records_exact"])
+                compare.side_effect = None
+                for key, value in (("seed", "other"), ("drop", [1, 0]), ("delay_ms", 2501)):
+                    (repeat.parent/"input.json").write_text(json.dumps({**request, key: value}))
+                    with self.subTest(key=key), self.assertRaisesRegex(ValueError, "different"):
+                        verify(path, "test", control, repeat=repeat)
+
     def test_unit_keys_keep_duplicates_and_level_membership(self):
         one = (1, "asset", (1.,))
         two = (2, "asset", (1.,))

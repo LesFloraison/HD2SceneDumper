@@ -7,6 +7,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+from subprocess import SubprocessError
 
 from compare_generation import Capture, compare, _pose
 from generation_seed import decode_seed, load_seed
@@ -85,13 +86,26 @@ def _compare(folder, reference, generated):
     return dict(summary=summary, raw=raw), units
 
 
-def verify(folder, seed, control, history=None, *, ue=False):
+def verify(folder, seed, control, history=None, *, ue=False, physics_settings=None, repeat=None):
     manifest = _validate_manifest(folder, seed)
-    if _read(control.parent/"input.json")["seed"] != seed:
-        raise ValueError("Native control has a different F3FB input")
     generated = _units(folder)
+    if physics_settings is not None:
+        from compare_physics import audit, resource_classes
+        units = _read(folder/"scene.json")["units"]
+        classes, physics = resource_classes({k[1] for k in generated}, _read(physics_settings))
+    request = _read(control.parent/"input.json")
+    if request["seed"] != seed:
+        raise ValueError("Native control has a different F3FB input")
+    if repeat is not None:
+        if (repeat.resolve() in {p.resolve() for p in (control, history) if p is not None}
+                or repeat.parent.resolve() == control.parent.resolve()):
+            raise ValueError("Use a separate run for the repeated native control")
+        other = _read(repeat.parent/"input.json")
+        if any(request[k] != other[k] for k in ("seed", "delay_ms", "drop")):
+            raise ValueError("Repeated native control has a different F3FB, delay or drop")
     test, early = _compare(folder, control, generated)
     report = dict(manifest=manifest, control=test)
+    references = dict(control=early)
     ok = test["summary"]["all_compared_raw_records_exact"]
     if history is not None:
         if history.resolve() == control.resolve():
@@ -99,13 +113,20 @@ def verify(folder, seed, control, history=None, *, ue=False):
         historic, recorded = _compare(folder, history, generated)
         ok = ok and historic["summary"]["all_compared_raw_records_exact"]
         report.update(history=historic, shared_roots=_stable(recorded, early, generated))
+        references["history"] = recorded
+    if repeat is not None:
+        report["repeat"], references["repeat"] = _compare(folder, repeat, generated)
+        report["repeat"]["matched_inputs"] = {k: request[k] for k in ("seed", "delay_ms", "drop")}
+        ok = ok and report["repeat"]["summary"]["all_compared_raw_records_exact"]
+    if physics_settings is not None:
+        report["physics"] = dict(resources=physics, comparisons=audit(units, classes, references))
     if ue:
         from compare_imports import compare as compare_imports
         report["ue"] = compare_imports(history if history is not None else control, folder)
         ok = ok and report["ue"]["inputs_exact"]
     report.update(all_compared_records_exact=ok,
                   scope="Raw terrain, ordered level poses, scatter bytes and placed unit roots. "
-                        "Shared roots are a multiset intersection, not a classification of physical objects. "
+                  "Shared roots are a multiset intersection. Actor classifications do not waive mismatches. "
                         "Lighting, animations and visual appearance are outside this verdict.")
     return report
 
@@ -116,19 +137,24 @@ def main():
     parser.add_argument("--seed", required=True)
     parser.add_argument("--control", type=Path, required=True, help="Native scene under its input.json run")
     parser.add_argument("--history", type=Path, help="Optional F9 snapshot")
+    parser.add_argument("--repeat", type=Path, help="Another native control with the same input, delay and drop")
+    parser.add_argument("--physics-settings", type=Path, help="Classify root actor bindings using settings.json")
     parser.add_argument("--ue", action="store_true", help="Compare both verified UE jobs as well")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = verify(args.folder, load_seed(args.seed), args.control, args.history, ue=args.ue)
+        report = verify(args.folder, load_seed(args.seed), args.control, args.history, ue=args.ue,
+                        physics_settings=args.physics_settings, repeat=args.repeat)
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf-8")
-    except (KeyError, IndexError, TypeError, ValueError, OSError) as exc:
+    except (KeyError, IndexError, TypeError, ValueError, OSError, SubprocessError) as exc:
         parser.error(str(exc))
-    for key in ("control", "history"):
+    for key in ("control", "history", "repeat"):
         if key in report:
             print(key, json.dumps(report[key]["summary"]))
     if "shared_roots" in report:
         print("shared", json.dumps(report["shared_roots"]))
+    if "physics" in report:
+        print("physics", json.dumps(report["physics"]["resources"]["by_class"]))
     return 0 if report["all_compared_records_exact"] else 1
 
 
