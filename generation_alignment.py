@@ -1,26 +1,26 @@
 """Single-precision level attachment and SpeedTree orientation math."""
-import ctypes
-import sys
-
 import numpy as np
 
 from generation_transforms import matrix
 
 
-def _trig(name, fallback):
-    # The Windows build calls single-precision UCRT functions. Rounding a
-    # double result instead changes a few rotations by one float32 ULP.
-    if sys.platform == "win32":
-        function = getattr(ctypes.CDLL("ucrtbase.dll"), name)
-        function.argtypes = [ctypes.c_float]
-        function.restype = ctypes.c_float
-        return np.vectorize(function, otypes=[np.float32])
-    return fallback
-
-
-_acos = _trig("acosf", np.arccos)
-_sin = _trig("sinf", np.sin)
-_cos = _trig("cosf", np.cos)
+def _half_angle(dot):
+    """Half the angle between normals, retaining the float32 acos reduction."""
+    dot = np.clip(dot, -1, 1).astype(np.float32)
+    result = np.arccos(dot.astype(np.float64)).astype(np.float32)*.5
+    # For small rotations use acos(d)/2 = asin(sqrt((1-d)/2)).
+    # The single-precision runtime approximates asin(x)-x by x*P(x²)/Q(x²).
+    # Splitting the square root compensates cancellation in the final sum.
+    small = (dot >= .5) & (dot < 1)
+    t = (1-dot[small])*.5
+    p = (((-.013381929136812687 - t*.003961374517530203)*t
+          - .05652986839413643)*t + .18416160345077515)*t
+    q = 1.1049696207046509 - t*.8364112973213196
+    x = np.sqrt(t)
+    hi = (x.view(np.uint32) & 0xffff0000).view(np.float32)
+    lo = (t-hi*hi)/(x+hi)
+    result[small] = (x*(p/q)+lo)+hi
+    return result
 
 
 def _length(v):
@@ -80,9 +80,9 @@ def _adjust(q, normal, slope):
     dot = np.sum(normal*adjusted, axis=1)
     turn = dot < 1
     axis = _unit(np.cross(normal[turn], adjusted[turn]))
-    half = _acos(np.maximum(dot[turn], -1))*.5
-    a, b, c = (axis * _sin(half)[:, None]).T
-    d = _cos(half)
+    half = _half_angle(dot[turn]).astype(np.float64)
+    a, b, c = (axis * np.sin(half).astype(np.float32)[:, None]).T
+    d = np.cos(half).astype(np.float32)
     x, y, z, w = q[turn].T
     q[turn] = np.stack((x*d + w*a + z*b - y*c,
                         w*b + y*d + x*c - z*a,
