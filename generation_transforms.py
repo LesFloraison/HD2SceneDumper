@@ -1,0 +1,52 @@
+"""Single-precision row-vector transforms from static Stingray level resources."""
+
+import numpy as np
+
+
+def matrix(quaternion):
+    """Build one or more unscaled bases from XYZW, preserving operation order."""
+    q = np.asarray(quaternion, dtype=np.float32)
+    if q.ndim == 0 or q.shape[-1] != 4:
+        raise ValueError("Expected XYZW quaternion")
+    x, y, z, w = np.moveaxis(q, -1, 0)
+    length2 = ((x*x + y*y) + z*z) + w*w
+    if not np.all(np.isfinite(length2)) or np.any(length2 < 1e-12):
+        raise ValueError("Invalid quaternion")
+    # Build 25480438, +D6846. Exported rotations need not have length 1.
+    k = np.float32(2.) / length2
+    xx, yy, zz = x*k, y*k, z*k
+    xy, xz, yz = x*yy, x*zz, y*zz
+    wx, wy, wz = w*xx, w*yy, w*zz
+    return np.stack([1-y*yy-z*zz, xy+wz, xz-wy,
+                     xy-wz, 1-x*xx-z*zz, yz+wx,
+                     xz+wy, yz-wx, 1-x*xx-y*yy], axis=-1).reshape(q.shape[:-1]+(3, 3))
+
+
+def local_pose(values):
+    """Convert the position, XYZW and axis scales of authored records to matrices."""
+    v = np.asarray(values, dtype=np.float32)
+    if v.ndim == 0 or v.shape[-1] != 10 or not np.all(np.isfinite(v)):
+        raise ValueError("Invalid authored transform")
+    result = np.zeros(v.shape[:-1]+(4, 4), dtype=np.float32)
+    basis = matrix(v[..., 3:7])
+    # Scale each row in one product. Normalizing before multiplying by
+    # the authored scale rounds twice and shifts attached objects.
+    squared = basis*basis
+    length = np.sqrt(squared[..., 0]+squared[..., 1]+squared[..., 2])
+    result[..., :3, :3] = basis*(v[..., 7:10]/length)[..., None]
+    result[..., 3, :3] = v[..., :3]
+    result[..., 3, 3] = 1
+    return result
+
+
+def compose(local, parent):
+    """Affine product, with no fused multiply-add or implicit BLAS reordering."""
+    a = np.asarray(local, dtype=np.float32)
+    b = np.asarray(parent, dtype=np.float32)
+    if a.shape[-2:] != (4, 4) or b.shape[-2:] != (4, 4):
+        raise ValueError("Expected row-vector transforms")
+    result = (a[..., :, 0, None]*b[..., None, 0, :] +
+              a[..., :, 1, None]*b[..., None, 1, :] +
+              a[..., :, 2, None]*b[..., None, 2, :])
+    result[..., 3, :] += b[..., 3, :]
+    return result

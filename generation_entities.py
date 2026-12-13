@@ -9,12 +9,14 @@ import struct
 
 import numpy as np
 
-from decal_bindings import _entries, _hash, _id, _levels, _local, _pose, _prefab, _roots, _u32
+from decal_bindings import _entries, _hash, _id, _levels, _pose, _prefab, _roots, _u32
+from generation_alignment import place as _place, tree_axes
 from generation_height import _extract
 from generation_passes import pass_seed
 from generation_scatter import RECORD
 from generation_scatter_static import _direct, _table
 from generation_stamps import bounds
+from generation_transforms import compose, local_pose
 from mission_objectives import _advance, _fraction, _f32
 from stingray_hash import id_string64
 
@@ -131,45 +133,11 @@ def _rows(stamps, cfg, level_dir, fields, locations):
             for j in range(layer.first, layer.last):
                 pos = 256+96*j
                 record, resource = struct.unpack_from("<Q8xQ", data, pos)
-                local = _local(struct.unpack_from("<10f", data, pos+32))
+                local = local_pose(struct.unpack_from("<10f", data, pos+32))
                 align, *normal = struct.unpack_from("<I3f", data, pos+80)
                 if align not in (0, 1) or not np.isfinite(normal).all():
                     raise ValueError("Unsupported level alignment data")
-                yield i, j, record ^ int(key, 16), resource, local @ world, align, normal
-
-
-def _unit(v):
-    length = np.linalg.norm(v, axis=1, keepdims=True)
-    if not np.all(np.isfinite(length)) or np.any(length < 1e-8):
-        raise ValueError("Invalid level surface normal")
-    return v/length
-
-
-def _place(poses, align, normals, height):
-    """Sample the 4096-square op94 raster before terrain patch merging."""
-    if height.shape != (4096, 4096) or height.dtype not in (np.dtype("<u2"), np.dtype("<f4")):
-        raise ValueError("Expected the op94 R32 height field or a quantized u16 approximation")
-    if height.dtype == np.dtype("<u2"):
-        height = height.astype(np.float32)*(1000/65535)-500
-    xy = poses[:, 3, :2].astype(np.float32)
-    x, y = ((xy*np.array([1, -1], np.float32)+1024)*2).astype(np.int32).T
-    if np.any((x < 1) | (x >= 4095) | (y < 1) | (y >= 4095)):
-        raise ValueError("Level unit outside supported elevation field")
-    poses[:, 3, 2] += height[y, x]
-    if not align.any():
-        return
-    x, y = x[align], y[align]
-    left, right, top = height[y+1, x-1], height[y+1, x+1], height[y-1, x]
-    slope = _unit(np.stack((left-right, (left+right)*.5-top, np.ones(len(x))), axis=1))
-    old = _unit(normals[align])
-    new = _unit(old+slope-[0., 0., 1.])
-    # Shortest rotation from the authored normal to its adjusted direction.
-    axis = np.cross(old, new)
-    dot = (old*new).sum(axis=1)
-    basis = poses[align, :3, :3]
-    a = axis[:, None, :]
-    turn = np.cross(a, basis)
-    poses[align, :3, :3] = basis + turn + np.cross(a, turn)/(1+dot[:, None, None])
+                yield i, j, record ^ int(key, 16), resource, compose(local, world), align, normal
 
 
 def level_units(stamps, cfg, level_dir=None, height=None, *, fields=None, locations=(), first_id=1):
@@ -259,7 +227,8 @@ def _vista(data, stream):
     """The vista's embedded prefabs consume the very first draws."""
     if _u32(data, 0x6c):
         raise ValueError("External vista references are unsupported")
-    for root, (_, parent, obj) in enumerate(_roots(_id(data, 0xf0), data)):
+    for root, (at, _, obj) in enumerate(_roots(_id(data, 0xf0), data)):
+        parent = local_pose(struct.unpack_from("<10f", data, at+8))
         prefab = memoryview(data)[obj.base:]
         units = _entries(prefab, 0x10, 112)
         for kind, index in stream.select(prefab):
@@ -268,9 +237,9 @@ def _vista(data, stream):
             if kind or index >= len(units):
                 raise ValueError("Unexpected vista prefab record")
             pos = units[index]
-            local = _local(struct.unpack_from("<10f", prefab, pos+32))
+            local = local_pose(struct.unpack_from("<10f", prefab, pos+32))
             yield dict(hash=_id(prefab, pos+8), root_index=root, source_index=index,
-                       pose=(local @ parent).astype(np.float32).ravel().tolist())
+                       pose=compose(local, parent).ravel().tolist())
 
 
 def vista_units(data: bytes, seed: int):
@@ -330,12 +299,12 @@ class _Instance:
 
 def _tree(resource, data, offset, parent, pivot=None, direct=False):
     x, y, z, scale, *rot = struct.unpack_from("<8f", data, offset)
-    local = _local((x, y, z, *rot, 1., 1., 1.))
+    local = local_pose((x, y, z, *rot, scale, scale, scale))
     if direct:
         align, *normal = struct.unpack_from("<I3f", data, offset+32)
     else:
         *normal, align = struct.unpack_from("<3fI", data, offset+32)
-    return _Instance(resource, local @ parent, align, tuple(normal), pivot, scale)
+    return _Instance(resource, compose(local, parent), align, tuple(normal), pivot, scale)
 
 
 def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
@@ -353,7 +322,7 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
                 values[6] = 1.
             normal = struct.unpack_from("<3f", data, pos+72)
             align = _u32(data, pos+92)
-            units.append(_Instance(resource, _local(values) @ parent, align, normal, pivot,
+            units.append(_Instance(resource, compose(local_pose(values), parent), align, normal, pivot,
                                    source=record ^ int(obj.key, 16), index=index))
         elif kind == 2:
             if index >= len(vegetation):
@@ -364,11 +333,12 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=()):
         elif kind == 3:
             if index >= len(obj.links):
                 raise ValueError("Invalid prefab link")
-            _, pose, key = obj.links[index]
+            pos, _, key = obj.links[index]
+            pose = local_pose(struct.unpack_from("<10f", data, pos-obj.base+16))
             if key in trail:
                 raise ValueError("Cyclic prefab reference")
             # Only a level root can rotate its whole subtree about a pivot.
-            _expand(stream, *external[key], external, pose @ parent, pivot, units, trees, trail+(key,))
+            _expand(stream, *external[key], external, compose(pose, parent), pivot, units, trees, trail+(key,))
         # Kind 1 is a mesh batch, neither a unit nor a tree.
 
 
@@ -376,24 +346,22 @@ def _attach(items, height):
     if not items:
         return np.empty((0, 4, 4), np.float32)
     poses = np.stack([item.pose for item in items])
+    pivot = np.array([item.pivot is not None for item in items])
+    if pivot.any():
+        parents = [item.pivot for item in items if item.pivot is not None]
+        basis = np.stack([matrix for matrix, _ in parents])
+        if height is not None:
+            _place(basis, np.ones(len(parents), bool), np.array([n for _, n in parents]), height)
+        poses[pivot] = compose(poses[pivot], basis)
     if height is not None:
         if any(item.align not in (0, 1) for item in items):
             raise ValueError("Invalid prefab alignment")
-        pivot = np.array([item.pivot is not None for item in items])
-        if pivot.any():
-            parents = [item.pivot for item in items if item.pivot is not None]
-            basis = np.stack([matrix for matrix, _ in parents])
-            local = poses[pivot] @ np.linalg.inv(basis)
-            _place(basis, np.ones(len(parents), bool), np.array([n for _, n in parents]), height)
-            poses[pivot] = local @ basis
         if not pivot.all():
             direct = poses[~pivot]
             align = np.array([item.align for item in items if item.pivot is None], bool)
             normal = np.array([item.normal for item in items if item.pivot is None])
             _place(direct, align, normal, height)
             poses[~pivot] = direct
-    # A full inverse used for the pivot transform can leave tiny nonzero
-    # coefficients in the affine column. Restore its exact homogeneous form.
     poses[:, :, 3] = (0., 0., 0., 1.)
     return poses.astype(np.float32)
 
@@ -418,7 +386,7 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
         data = levels[_hash(stamp["hash"])]
         for tree in _direct(data):
             trees.append(_tree(tree.resource, data, tree.source_offset, world, direct=True))
-        for pos, local, obj in group:
+        for pos, _, obj in group:
             if isinstance(obj, str):
                 prefab, obj = external[obj]
                 info = pos+56
@@ -428,17 +396,20 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
             *normal, align = struct.unpack_from("<3fI", data, info)
             if align not in (0, 1):
                 raise ValueError("Invalid level prefab alignment")
-            parent = local @ world
+            local = local_pose(struct.unpack_from("<10f", data, info-40))
+            parent = compose(local, world)
             pivot = (parent, normal) if align else None
-            _expand(stream, prefab, obj, external, parent, pivot, units, trees)
+            # Retain children in local space until the root tilt is known.
+            # A world-space round trip loses precision in small offsets.
+            local_parent = np.eye(4, dtype=np.float32) if align else parent
+            _expand(stream, prefab, obj, external, local_parent, pivot, units, trees)
         indices.extend([i]*(len(units)-len(indices)))
     scatter = np.zeros(len(trees), RECORD)
     matrices = _attach(trees, height)
     scatter["id"] = [tree.resource for tree in trees]
     scatter["v"][:, :3] = matrices[:, 3, :3]
     scatter["v"][:, 3] = [tree.scale for tree in trees]
-    scatter["v"][:, 4:7] = matrices[:, 2, :3]
-    scatter["v"][:, 8:11] = matrices[:, 0, :3]
+    scatter["v"][:, 4:7], scatter["v"][:, 8:11] = tree_axes(matrices[:, :3, :3])
     matrices = _attach(units, height)
     rows = [dict(hash=f"0x{unit.resource:016x}", pose=pose.ravel().tolist(),
                  unit_id=f"0x{unit.source:016x}", source_index=unit.index, stamp_index=index)
