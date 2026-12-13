@@ -54,8 +54,12 @@ def _views(ue, directory, prefix="Independent"):
                 raise ValueError("Viewport poses, projection settings or dimensions differ")
             data[mode+side] = _link(path, directory)
         diff = np.abs(pair[0][2]-pair[1][2])
-        data[mode+"error"] = f"{diff.mean():.3f}"
-        data[mode+"similar"] = f"{(diff.max(axis=2) <= 5).mean():.2%}"
+        mean = diff.mean()
+        worst = diff.max(axis=2)
+        similar = (worst <= 5).mean()
+        data[mode+"error"] = f"{mean:.3g}" if 0 < mean < .001 else f"{mean:.3f}"
+        data[mode+"similar"] = f"{similar:.6%}" if .99995 <= similar < 1 else f"{similar:.2%}"
+        data[mode+"changed"] = f"{np.count_nonzero(worst):,}"
     data.update(width=shape[1], height=shape[0],
                 camera=" / ".join(f"{v/100:g}" for v in pose[:3]),
                 angles=" / ".join(f"{v:g}" for v in pose[3:6]))

@@ -65,6 +65,19 @@ class PreviewTests(unittest.TestCase):
         self.assertIn("34.56", page)
         self.assertNotIn("IndependentLit.png", page)
 
+    def test_small_differences_are_not_reported_as_zero(self):
+        for side in ("reference", "generated"):
+            folder = Path(self.ue[side]["job"]).parent
+            for mode in ("Lit", "Unlit"):
+                img = Image.new("RGB", (200, 200))
+                if side == "generated":
+                    img.putpixel((0, 0), (12, 0, 0))
+                img.save(folder/("Independent"+mode+".png"))
+        page = self.page()
+        self.assertIn("0.0001 / 255", page)
+        self.assertIn("<b>1</b> 个像素不同", page)
+        self.assertNotIn("100.00%", page)
+
     def test_require_same_pose_and_mode(self):
         flags = self.log.read_text()
         for bad in (flags.replace("ViewZ=5000", "ViewZ=5100"), flags.replace("-ScenePreviewUnlit", ""),

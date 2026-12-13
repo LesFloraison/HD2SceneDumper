@@ -68,8 +68,8 @@ $switch
 <input type="range" id="position" aria-label="历史画面占比" min="0" max="100" value="50">
 <span>独立生成</span></div>
 <div aria-live="polite">
-<p id="Lit">RGB 平均绝对误差 <b>$Literror / 255</b>，<b>$Litsimilar</b> 的像素各通道差值均不超过 5。</p>
-<p id="Unlit" hidden>RGB 平均绝对误差 <b>$Unliterror / 255</b>，<b>$Unlitsimilar</b> 的像素各通道差值均不超过 5。</p>
+<p id="Lit">RGB 平均绝对误差 <b>$Literror / 255</b>，有 <b>$Litchanged</b> 个像素不同。<b>$Litsimilar</b> 的像素各通道差值均不超过 5。</p>
+<p id="Unlit" hidden>RGB 平均绝对误差 <b>$Unliterror / 255</b>，有 <b>$Unlitchanged</b> 个像素不同。<b>$Unlitsimilar</b> 的像素各通道差值均不超过 5。</p>
 </div>
 <p class="note">UE 相机位置（米） $camera。俯仰、偏航、翻滚（度） $angles。画面误差包含实时渲染产生的变化。</p>
 </section>
