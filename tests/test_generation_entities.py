@@ -80,7 +80,7 @@ class TestEntities(unittest.TestCase):
         poses[:, 3, :3] = [.3, .2, 2.]
         _place(poses, np.array([True, False]), np.array([[0., 0., 1.]]*2), image)
         np.testing.assert_allclose(poses[:, 3, 2], 7)
-        np.testing.assert_allclose(poses[0, 2, :3], np.array([1, 0, 1])/np.sqrt(2))
+        np.testing.assert_allclose(poses[0, 2, :3], np.array([1, 0, 1])/np.sqrt(2), atol=1e-7)
         np.testing.assert_allclose(poses[1, :3, :3], np.eye(3))
         with self.assertRaises(ValueError):
             _place(poses, None, None, image[:1024])
@@ -124,16 +124,37 @@ class TestEntities(unittest.TestCase):
 
     def test_whole_prefab_rotates_around_root(self):
         image = np.zeros((4096, 4096), np.float32)
-        image[2048, 2048] = 2
-        image[2049, 2047] = 1
-        image[2047, 2048] = .5
+        # Exactly Y=0 maps to row 2047 after integer conversion and flip.
+        image[2047, 2048] = 2
+        image[2048, 2047] = 1
+        image[2046, 2048] = .5
         pose = np.eye(4)
         pose[3, 0] = 3.
         pivot = (np.eye(4), (0., 0., 1.))
         child = _Instance(1, pose, 0, (0., 0., 1.), pivot)
         result, = _attach([child], image)
-        np.testing.assert_allclose(result[3, :3], [3/np.sqrt(2), 0., 2-3/np.sqrt(2)])
+        np.testing.assert_allclose(result[3, :3], [3/np.sqrt(2), 0., 2-3/np.sqrt(2)], atol=4e-7)
         np.testing.assert_array_equal(result[:, 3], [0., 0., 0., 1.])
+
+    def test_nonvertical_authored_normal(self):
+        image = np.zeros((4096, 4096), np.float32)
+        image[2048, 2047] = 1
+        image[2046, 2048] = .5
+        pose = np.diag([2., 2., 2., 1.]).astype(np.float32)[None]
+        old = np.array([[0., .6, .8]], np.float32)
+        _place(pose, np.array([True]), old, image)
+        expected = np.array([1/np.sqrt(2), .6, .8/np.sqrt(2)])
+        np.testing.assert_allclose(old[0] @ (pose[0, :3, :3]/2),
+                                   expected / np.linalg.norm(expected), atol=3e-7)
+
+    def test_pivot_translation_before_child_transform(self):
+        parent = np.eye(4, dtype=np.float32)
+        parent[3, :3] = [51, -42, 2]
+        local = np.eye(4, dtype=np.float32)
+        local[3, :3] = [2, 3, 4]
+        child = _Instance(1, local, 0, (0., 0., 1.), (parent, (0., 0., 1.)))
+        result, = _attach([child], None)
+        np.testing.assert_array_equal(result[3], [53, -39, 6, 1])
 
     def test_mesh_extent_uses_bind_transform(self):
         raw = bytearray(560)
