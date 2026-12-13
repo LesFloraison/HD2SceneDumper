@@ -56,9 +56,12 @@ class VisibilityTests(unittest.TestCase):
     def test_source_index_namespaces_and_spawned_resource_lookup(self):
         units = [entry(1, level=4), entry(2, 5, level=4), entry(3, 9, level=4),
                  entry(4, 15, level=4), entry(5, level=0, prefab_hash="0xdef", prefab_offset=0),
-                 entry(6, level=0), entry(7, sky_slot=2), entry(8, sky_slot=1, sky_active=True)]
+                 entry(6, level=0), entry(7, sky_slot=2), entry(8, sky_slot=1, sky_active=True),
+                 entry(9, 8, level=0, prefab_hash="0xabc", prefab_offset=320, prefab_namespace="0xdef"),
+                 entry(10, 3, level=0, prefab_hash="0xabc", prefab_offset=320,
+                       prefab_namespace="0xdef", prefab_authored_index=2)]
         rules = parse_geleta(geleta(), self.stamps, units)
-        self.assertEqual(rules.destructibles, {2, 3, 5, 6})
+        self.assertEqual(rules.destructibles, {2, 3, 5, 6, 10})
         self.assertEqual(rules.markers, {1, 7})
         for data in [geleta()[:-1], bytes(4), geleta()[:52]]:
             with self.assertRaises(ValueError):

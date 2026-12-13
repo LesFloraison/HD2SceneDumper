@@ -154,11 +154,12 @@ class TestEntities(unittest.TestCase):
         root[3, :2] = [50, 48]
         units = []
         def expand():
-            _expand(_Choices(1), prefab, SimpleNamespace(key=KEY, base=0), {}, parent,
+            _expand(_Choices(1), prefab, SimpleNamespace(key=KEY, base=72, namespace=0x45), {}, parent,
                     (root, (0., 0., 1.)), units, [])
         expand()
         item, = units
-        self.assertEqual(item.prefab_source, (KEY, 0))
+        self.assertEqual(item.prefab_source, (KEY, 72, 0x45, 1))
+        self.assertEqual(item.source, 0x19 ^ 0x45)
         self.assertEqual((item.resource, item.index, item.cull_xy), (0x72, 0, (750., 68.)))
         np.testing.assert_array_equal(_attach(units, None)[0, 3], [160, 68, 0, 1])
         struct.pack_into("<I", prefab, first+88, 2)

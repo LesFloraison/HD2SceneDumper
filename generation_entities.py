@@ -361,7 +361,8 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=(), 
             pose = local.copy() if ancestors else compose(local, parent)
             # The prefab pose getter at +F25ABE looks up the original unit
             # index in the grouped table. This can point at a different
-            # (even inactive) entry. Only the culling position is affected.
+            # (even inactive) entry. It affects culling, not the displayed
+            # pose. The same index identifies the authored metadata row.
             lookup = _u32(data, pos+88)
             if lookup >= len(sources):
                 raise ValueError("Invalid prefab unit position index")
@@ -373,8 +374,8 @@ def _expand(stream, data, obj, external, parent, pivot, units, trees, trail=(), 
                     position = compose(position, pivot[0])
                 cull_xy = tuple(position[3, :2].tolist())
             units.append(_Instance(resource, pose, align, normal, pivot,
-                                   source=record ^ int(obj.key, 16), index=index, cull_xy=cull_xy,
-                                   ancestors=ancestors, prefab_source=(obj.key, obj.base)))
+                                   source=record ^ obj.namespace, index=index, cull_xy=cull_xy,
+                                   ancestors=ancestors, prefab_source=(obj.key, obj.base, obj.namespace, lookup)))
         elif kind == 2:
             if index >= len(vegetation):
                 raise ValueError("Invalid prefab tree reference")
@@ -486,7 +487,11 @@ def prefab_scene(stamps, cfg, seed, level_dir=None, height=None, *, fields, loca
         if unit.cull_xy is not None:
             row["cull_xy"] = unit.cull_xy
         if unit.prefab_source is not None:
-            row["prefab_hash"], row["prefab_offset"] = unit.prefab_source
+            row["prefab_hash"], row["prefab_offset"], namespace, authored = unit.prefab_source
+            if row["prefab_offset"]:
+                row["prefab_namespace"] = f"0x{namespace:016x}"
+            if authored != unit.index:
+                row["prefab_authored_index"] = authored
     rows.extend(vista)
     metadata = _models({int(row["hash"], 16) for row in rows}, cfg)
     for i, row in enumerate(rows):

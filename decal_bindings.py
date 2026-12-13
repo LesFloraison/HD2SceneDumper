@@ -178,28 +178,23 @@ class _Prefab:
     base: int  # embedded prefab offset within the level, or 0 for a separate payload
     records: list
     links: list
+    namespace: int
 
 
-def _embedded_namespace(data, units, observed):
-    """Embedded prefabs have their own namespace, absent from the level header.
+def _embedded_namespace(level, reference):
+    """Engine +DDA12. Mix a single u64 block into the parent resource key.
 
-    Accept an XOR key only if at least three different source records agree
-    with live IDs of the same resource types, including a non-decal sibling.
-    Repeated instances of one record provide only one vote.
+    The embedded payload repeats the parent level key. Its registration ID
+    comes from the 72-byte link instead. No string length or finalizer.
     """
-    votes = defaultdict(dict)
-    for pos in units:
-        record, resource = struct.unpack_from("<Q", data, pos)[0], _id(data, pos + 8)
-        if not record:
-            continue
-        for uid in observed.get(resource, ()):
-            votes[record ^ uid][record] = resource
-    keys = [key for key, evidence in votes.items()
-            if key and len(evidence) >= 3 and DECAL_HASH in evidence.values() and len(set(evidence.values())) > 1]
-    return keys[0] if len(keys) == 1 else None
+    mask = 0xffffffffffffffff
+    m = 0xc6a4a7935bd1e995
+    word = reference * m & mask
+    word = (word ^ (word >> 47)) * m & mask
+    return ((level ^ word) * m & mask) or level  # +230A76 falls back to header key
 
 
-def _prefab(data, key, base=0, observed=None):
+def _prefab(data, key, base=0, namespace=None):
     if (len(data) < 56 or _u32(data, 0) != 0x401b or _u32(data, 4) not in (0, 1)
             or _id(data, 8) != key or (base and _u32(data, 4) != 1)):
         raise ValueError(f"Invalid prefab header for {key}")
@@ -222,9 +217,11 @@ def _prefab(data, key, base=0, observed=None):
             raise ValueError("Unsupported prefab decal override")
         if slot == SLOT and material:
             overrides[index] = (f"0x{material:016x}", base + entry + 16)
-    records, namespace = [], None
-    if overrides:
-        namespace = _embedded_namespace(data, units, observed or {}) if base else int(key, 16)
+    records = []
+    if namespace is None:
+        if base:
+            raise ValueError("Missing embedded prefab namespace")
+        namespace = int(key, 16)
     for i, index in authored.items():
         pos = units[i]
         record = struct.unpack_from("<Q", data, pos)[0]
@@ -236,10 +233,10 @@ def _prefab(data, key, base=0, observed=None):
         if refs < 56 or _u32(data, refs + 4) != 8:
             raise ValueError("Invalid nested prefab reference header")
         links = _references(data, refs + 8, _u32(data, refs), base)
-    return _Prefab(key, base, records, links)
+    return _Prefab(key, base, records, links, namespace)
 
 
-def _roots(key, data, observed=None):
+def _roots(key, data):
     if len(data) < 0x100 or _u32(data, 0) != 0x014a1a7f or _id(data, 0xf0) != key:
         raise ValueError(f"Invalid level header for {key}")
     count, start, embedded = struct.unpack_from("<III", data, 0x6c)
@@ -256,7 +253,9 @@ def _roots(key, data, observed=None):
         if pos != start + (count + i)*72 or offset < table + embedded*8 or offset + size > end:
             raise ValueError("Invalid embedded prefab offset")
         parent = _local(struct.unpack_from("<10f", data, pos + 8))
-        roots.append((pos, parent, _prefab(data[offset:offset + size], key, offset, observed)))
+        reference, = struct.unpack_from("<Q", data, pos)
+        namespace = _embedded_namespace(int(key, 16), reference)
+        roots.append((pos, parent, _prefab(data[offset:offset + size], key, offset, namespace)))
     return roots
 
 
@@ -297,16 +296,12 @@ def _aligned_match(authored, live, local):
     return None
 
 
-def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests, scene):
+def _bind_prefabs(units, levels, payloads, load, digests, prefab_digests):
     """Match level-zero boxes only if all possible stamp parents are available."""
     keys = {_hash(stamp["hash"]) for stamp in levels.values()}
     if not keys.issubset(payloads):
         return []
-    observed = defaultdict(set)
-    for unit in scene["units"]:
-        if not unit.get("level") and (uid := _unit_id(unit)):
-            observed[unit["hash"].lower()].add(uid)
-    roots = {key: _roots(key, payloads[key], observed) for key in keys}
+    roots = {key: _roots(key, payloads[key]) for key in keys}
     wanted = set()
     for links in roots.values():
         for _, _, target in links:
@@ -508,7 +503,7 @@ def bind_decals(scene, stamps, payloads, *, prefab_loader=None):
         if scene.get("source") == "independent_generation" and all("prefab_hash" in u for u in boxes[0]):
             extra = _generated_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests)
         else:
-            extra = _bind_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests, scene)
+            extra = _bind_prefabs(boxes[0], levels, payloads, prefab_loader, digests, prefab_digests)
         bindings.extend(extra)
     else:
         extra = []

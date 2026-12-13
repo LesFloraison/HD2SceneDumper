@@ -114,6 +114,8 @@ def parse_geleta(data, stamps, units):
         source = None
         if u.get("level"):
             source = levels.get(worlds[u["level"]])
+        elif u.get("prefab_namespace"):
+            source = prefabs.get(int(u["prefab_namespace"], 16))
         elif u.get("prefab_hash") and not u.get("prefab_offset"):
             source = prefabs.get(int(u["prefab_hash"], 16))
         if source is None:
@@ -128,7 +130,8 @@ def parse_geleta(data, stamps, units):
             if len(flags) != count:
                 raise ValueError("Duplicate geleta unit index")
             cache[source] = flags
-        flags = cache[source].get(u["source_index"], 0)
+        authored = u.get("prefab_authored_index", u["source_index"])
+        flags = cache[source].get(authored, 0)
         # +FDF4E3 and +FDF0C8. Bit 0 routes registration through the
         # entity path (+8832C1) and its additional resource lookup.
         if flags & 2 and (not flags & 1 or int(u["hash"], 16) in lookup):

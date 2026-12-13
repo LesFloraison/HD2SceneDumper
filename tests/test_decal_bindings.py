@@ -209,18 +209,24 @@ class DecalBindingsTests(unittest.TestCase):
         self.scene["units"].append(dict(unit, id=77))
         self.assertEqual(bind()["matched"], 0)
 
-    def test_embedded_namespace_needs_agreeing_siblings_and_rejects_ties(self):
-        box, other = decals.DECAL_HASH, "0x1111000000000001"
-        raw = b"".join(struct.pack("<QQ", record, int(resource, 16))
-                       for record, resource in [(1, box), (2, box), (3, other), (4, box)])
-        observed = {box: {1 ^ 101, 2 ^ 101, 4 ^ 101}, other: set()}
-        self.assertIsNone(decals._embedded_namespace(raw, [0, 16, 48], observed))
-        observed[other].add(3 ^ 101)
-        self.assertIsNone(decals._embedded_namespace(raw, [0, 0, 32], observed))
-        self.assertEqual(decals._embedded_namespace(raw, [0, 16, 32], observed), 101)
-        observed[box].update([1 ^ 201, 2 ^ 201])
-        observed[other].add(3 ^ 201)
-        self.assertIsNone(decals._embedded_namespace(raw, [0, 16, 32], observed))
+    def test_embedded_namespace_uses_link_id_and_parent_key(self):
+        self.assertEqual(decals._embedded_namespace(0x3bb989b7d4ec4bba, 0xba00fd068cec5146),
+                         0xd6e1129e4a1070e9)
+        payload = bytearray(decal_prefab(LEVEL, True))
+        struct.pack_into("<Q", payload, 64, 17)
+        raw = bytearray(prefab_level(bytes(payload)))
+        start, = struct.unpack_from("<I", raw, 0x70)
+        struct.pack_into("<Q", raw, start, 101)
+        namespace = decals._embedded_namespace(int(LEVEL, 16), 101)
+        (_, _, prefab), = decals._roots(LEVEL, bytes(raw))
+        self.assertEqual(prefab.namespace, namespace)
+        self.assertEqual(prefab.records[0][3], 17 ^ namespace)
+        unit = self.scene["units"][1]
+        self.scene["units"] = [unit]
+        unit["pose"] = [-2, 0, 0, 0, 0, 0, -3, 0, 0, -4, 0, 0, 15, 53, 19, 1]
+        self.assertEqual(self.bind(bytes(raw))["matched"], 0)
+        unit["unit_id"] = f"0x{17 ^ namespace:016x}"
+        self.assertEqual(self.bind(bytes(raw))["matched"], 1)
 
     def test_reused_resource_is_scoped_to_each_world_index(self):
         self.stamps["levels"].append(dict(self.stamps["levels"][0], world_index=6))
