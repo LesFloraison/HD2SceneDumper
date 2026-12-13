@@ -23,7 +23,7 @@ class CompareImportsTest(unittest.TestCase):
         self.write(self.reference)
 
     def write(self, root, *, positions=(10, 10, 20), masked=(2,), helper=False, part="a",
-              heights=(1, 2, 3, 4), alpha=0, channel=1, stamp_hash="0x1234", verified=True):
+              heights=(1, 2, 3, 4), alpha=0, channel=1, stamp_hash="0x1234", verified=True, decals=None):
         level = "Mission_" + root.name
         folder = root / level
         folder.mkdir(parents=True, exist_ok=True)
@@ -44,22 +44,28 @@ class CompareImportsTest(unittest.TestCase):
             assets.append(dict(key=key, parts=[part] if "unit" in key else ["b"], instances=str(path),
                                masked_rows=hidden, helper=helper and "unit" in key))
         stamps = [dict(hash=stamp_hash, pose=matrix(3), label="location_" + root.name)]
-        job.write_text(json.dumps(dict(folder="/Game/Captures/"+level, terrain=terrain, assets=assets,
-                                       stamps=stamps)), encoding="utf-8")
+        data = dict(folder="/Game/Captures/"+level, terrain=terrain, assets=assets, stamps=stamps)
+        if decals is not None:
+            data["decals"] = decals
+        job.write_text(json.dumps(data), encoding="utf-8")
         map_path = root / "Content" / "Captures" / level / "Scene.umap"
         map_path.parent.mkdir(parents=True, exist_ok=True)
         map_path.write_bytes(b"fixture")
         report = dict(verified=verified, status="verified_import", level=level, map=str(map_path),
                       imported_instances=4, mesh_assets=2, stamp_origins=1, terrain_grid=[2, 2],
                       masked_instances=1, unmapped=[], asset_errors=[], build="25480438")
+        if decals is not None:
+            report["decals"] = dict(projected_in_ue=len(decals))
         for path in (folder, root):
             (path / "report.json").write_text(json.dumps(report), encoding="utf-8")
         log = folder / "verify.log"
+        evidence = f"LogSceneDumper: Display: Verified {len(decals)} projected decals\n" if decals else ""
         log.write_text(f"LogInit: Command Line: -run=ImportScene -Job={job} -Verify\n"
                        "LogSceneDumper: Display: Verified 1 stamp origins\n"
                        "LogSceneDumper: Display: Verified 1 masked placements and their source indices\n"
                        "LogSceneDumper: Display: Verified 1 weight maps and 2 ground resources\n"
                        "LogSceneDumper: Display: Verified 4 placements and source heights\n"
+                       f"{evidence}"
                        "LogInit: Display: Success - 0 error(s), 1 warning(s)\n", encoding="utf-8")
         return folder
 
@@ -89,6 +95,28 @@ class CompareImportsTest(unittest.TestCase):
         self.assertEqual(result["landscape"]["height"]["different_samples"], 1)
         self.assertFalse(self.result(alpha=1)["landscape"]["weight_maps"]["exact"])
         self.assertFalse(self.result(channel=2)["landscape"]["weight_maps"]["exact"])
+
+    def test_decal_material_and_projector_multiplicity_ignore_actor_labels(self):
+        self.assertTrue(self.result(decals=[])["inputs_exact"])
+        row = dict(hash="0x0123456789abcdef", label="Decal_1", material=dict(key="M_1"), pose=matrix(5))
+        self.write(self.reference, decals=[row, dict(row, label="Decal_2")])
+        self.assertFalse(self.result()["inputs_exact"])
+        other = dict(row, label="Decal_23")
+        result = self.result(decals=[other, row])
+        self.assertTrue(result["inputs_exact"])
+        self.assertEqual(result["projected_decals"]["exact_matches"], 2)
+        for change in (dict(pose=matrix(5.01)), dict(material=dict(key="M_2")), dict(hash="0x0123456789abcde1")):
+            result = self.result(decals=[row, dict(other, **change)])
+            self.assertFalse(result["inputs_exact"])
+            self.assertEqual(result["projected_decals"]["exact_matches"], 1)
+        for bad in (row, dict(other, pose=matrix(5)[:-1]), dict(other, hash="bad")):
+            with self.assertRaisesRegex(ValueError, "Invalid projected decal"):
+                self.result(decals=[row, bad])
+        folder = self.write(self.generated, decals=[row])
+        log = folder / "verify.log"
+        log.write_text(log.read_text(encoding="utf-8").replace("1 projected", "2 projected"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "readback evidence"):
+            compare(self.reference, self.generated)
 
     def test_failed_stale_and_unrelated_ue_evidence(self):
         with self.assertRaises(ValueError):

@@ -68,6 +68,24 @@ class VerifiedImport:
                 raise ValueError(f"Invalid stamp in {job_path}")
             self.stamps[int(stamp["hash"], 16), pose] += 1
 
+        # The actor label is local to an import. Keep distinct copies with
+        # the same material and pose, including coincident projections.
+        self.decals = Counter()
+        labels = set()
+        for decal in job.get("decals", []):
+            label, resource = decal["label"], decal["hash"]
+            pose = tuple(decal["pose"])
+            material = decal["material"]["key"]
+            if (not label or label in labels or not re.fullmatch(r"0x[0-9a-fA-F]{16}", resource)
+                    or not isinstance(material, str) or not material or len(pose) != 16
+                    or not np.isfinite(pose).all() or pose[3::4] != (0, 0, 0, 1)):
+                raise ValueError(f"Invalid projected decal in {job_path}")
+            labels.add(label)
+            self.decals[resource, material, pose] += 1
+        for summary in (latest, report):
+            if summary.get("decals", {}).get("projected_in_ue", len(labels)) != len(labels):
+                raise ValueError(f"Projected decal counts do not match {job_path}")
+
         self.meshes = {}
         total = masked = 0
         for asset in job["assets"]:
@@ -97,11 +115,13 @@ class VerifiedImport:
                     f"{total} placements and source heights"]
         if masked:
             expected.append(f"{masked} masked placements and their source indices")
+        if self.decals:
+            expected.append(f"{self.decals.total()} projected decals")
         if (str(job_path) not in evidence or "-Verify" not in evidence or "Success - 0 error(s)" not in evidence
                 or any("LogSceneDumper: Display: Verified " + line not in evidence for line in expected)):
             raise ValueError(f"Missing or inconsistent UE readback evidence in {log}")
         self.info = dict(map=str(map_path), job=str(job_path), verify_log=str(log), meshes=len(self.meshes),
-                         placements=total, masked=masked, build=report["build"],
+                         placements=total, masked=masked, projected_decals=self.decals.total(), build=report["build"],
                          unmapped=len(report["unmapped"]), asset_errors=len(report["asset_errors"]),
                          missing_capture_data=report.get("missing_capture_data", []),
                          snapshot_check_issues=report.get("snapshot_check_issues", []))
@@ -197,16 +217,18 @@ def compare(reference, generated):
     a, b = VerifiedImport(reference), VerifiedImport(generated)
     landscape = _landscape(a, b)
     stamps = _counts(a.stamps.total(), b.stamps.total(), (a.stamps & b.stamps).total())
+    decals = _counts(a.decals.total(), b.decals.total(), (a.decals & b.decals).total())
     instances = _instances(a, b)
     return dict(reference=a.info, generated=b.info, same_job=a.info["job"] == b.info["job"],
-                inputs_exact=landscape["exact"] and stamps["exact"] and instances["exact"],
-                landscape=landscape, stamps=stamps, instances=instances,
+                inputs_exact=all(section["exact"] for section in (landscape, stamps, decals, instances)),
+                landscape=landscape, stamps=stamps, projected_decals=decals, instances=instances,
                 scope="Exact job inputs for unpadded heights, RGBA weights and slot bindings, "
-                      "stamp hashes and matrices, per-mesh instance matrices and mask/helper flags.",
+                      "stamp hashes and matrices, projected decal material IDs, keys and matrices, "
+                      "per-mesh instance matrices and mask/helper flags.",
                 readback="Existing UE Verify logs. The commandlet checks heights and weight pixels bytewise, "
-                         "stamp matrices within 1e-4 and instance matrices within 1e-5 in UE coordinates.",
+                         "stamp and decal matrices within 1e-4 and instance matrices within 1e-5 in UE coordinates.",
                 limitations="No fresh map load. File times only detect later edits. Includes dynamic placements. "
-                            "Does not compare mesh geometry, material graphs, decals, water, lighting or renders.")
+                            "Does not compare mesh geometry, material graphs, decal textures, water, lighting or renders.")
 
 
 def main():
