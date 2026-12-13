@@ -10,7 +10,11 @@ import struct
 from tempfile import TemporaryDirectory
 
 from generation_config import dl_hash, read_records
+from generation_samples import _entity_table
+from generation_sky import _DOMES
+from generation_weather import _lerp
 from mesh_visibility import _matches
+from stingray_hash import id_string64
 from terrain_materials import _run
 from unit_bindings import _u32
 
@@ -19,6 +23,56 @@ _GELETA = "0x8105986402e7f076"
 _DESTROYED = 0x42f29da2
 _DEBRIS = 0xe76094db
 _WHOLE = 0xebb58e75
+_LIGHT = f"0x{id_string64('core/units/light_source'):016x}"
+_GIZMO = id_string64("gizmo") >> 32
+
+
+def _trigger_keys(path):
+    """+4FE7C0 indexes eight TriggerAreaLogicComponent records via 16 slots."""
+    if not path or not Path(path).is_file():
+        return set()
+    data = _entity_table(path, dl_hash("TriggerAreaLogicComponentData"))
+    if len(data) != 0x100 + 8*0x40:
+        raise ValueError("Unexpected trigger area component table")
+    slots = [(key, index) for key, index in struct.iter_unpack("<QQ", data[:0x100]) if key]
+    keys = {key for key, _ in slots}
+    if len(keys) != 8 or sorted(index for _, index in slots) != list(range(8)):
+        raise ValueError("Invalid trigger area indices")
+    return keys
+
+
+def _dome_visibility(config, weather):
+    """+FE4AED and +FE4C33 pass blended weather fields to the two sky units."""
+    rows = {r.u64(0): r for r in config.records("weather_settings")}
+    steps = {s["index"]: s for s in weather["steps"]}
+    result = {}
+    for key, offset in zip(_DOMES, (0xec, 0x124), strict=True):
+        if weather["time_resolved"]:
+            # generation_weather only resolves daylight at present.
+            a, b = (rows[int(steps[weather[field]]["day"], 16)]
+                    for field in ("step_index", "next_step_index"))
+            value = _lerp(a.f32(offset), b.f32(offset), weather["transition_amount"])
+            result[key] = value > 0
+        else:
+            # Without a clock, only decide when day and night agree across
+            # every possible step of this ordinary weather cycle.
+            states = {rows[int(step[phase], 16)].f32(offset) > 0
+                      for step in steps.values() for phase in ("day", "night")}
+            if len(states) == 1:
+                result[key] = states.pop()
+    return result
+
+
+def annotate_visibility(config, weather, units, entities):
+    """Carry the selected static component and weather states into scene.json."""
+    triggers = _trigger_keys(entities)
+    domes = _dome_visibility(config, weather)
+    for unit in units:
+        key = int(unit["hash"], 16)
+        if key in triggers:
+            unit["trigger_area"] = True
+        if key in domes:
+            unit["sky_dome_active"] = domes[key]
 
 
 def destruction_settings(directory):
@@ -105,10 +159,10 @@ def parse_geleta(data, stamps, units):
     for u in units:
         if not u["meshes"]:
             continue
-        # +FFE352 initializes four hidden ships. +FFF561 enables the
-        # occupied squad slots once the corresponding timer has elapsed.
-        if "sky_slot" in u:
-            if not u.get("sky_active"):
+        # +FFE352 and +FFF561 switch the four ships. +FF7D7E and +FF8113
+        # independently enable dome meshes for positive weather parameters.
+        if "sky_slot" in u or "sky_dome_active" in u:
+            if not u.get("sky_dome_active", u.get("sky_active")):
                 rules.markers.add(u["id"])
             continue
         source = None
@@ -136,7 +190,8 @@ def parse_geleta(data, stamps, units):
         # entity path (+8832C1) and its additional resource lookup.
         if flags & 2 and (not flags & 1 or int(u["hash"], 16) in lookup):
             rules.destructibles.add(u["id"])
-        if flags & 4:
+        # +9EFFD3 hides the complete mesh at trigger area registration.
+        if flags & 4 or (flags & 1 and u.get("trigger_area")):
             rules.markers.add(u["id"])
     return rules
 
@@ -195,6 +250,9 @@ def hidden_rows(resource, entries, rules):
     groups = {}
     if _u32(resource.main, 0x28) == 2:
         groups = _visibility_groups(resource.main, len(resource.meshes))
+    # +4EEA0E and +AB2EDE select light_source and disable its gizmo group.
+    if resource.key == _LIGHT:
+        hidden.update(groups.get(_GIZMO, ()))
     registered = hidden.union(groups.get(_DESTROYED, ()), groups.get(_DEBRIS, ()))
     all_meshes = range(len(resource.meshes))
     rows = {}

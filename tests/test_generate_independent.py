@@ -75,6 +75,7 @@ class IndependentTests(unittest.TestCase):
               patch.object(independent, "generate", return_value=proc) as scatter,
               patch.object(independent, "sky_context", return_value={"source": "planet_settings"}),
               patch.object(independent, "weather_context", return_value={"cycle_seconds": 90}) as weather,
+              patch.object(independent, "annotate_visibility") as visibility,
               patch.object(independent, "sky_units", return_value=[dict(id=5, sky_slot=2)]) as sky,
               patch.object(independent, "_models", return_value={55: (32, 31)}),
               patch.object(independent, "level_units", return_value=[dict(id=1), dict(id=2)]),
@@ -107,6 +108,8 @@ class IndependentTests(unittest.TestCase):
             self.assertEqual(scene["source"], "independent_generation")
             self.assertNotIn("session", scene)
             self.assertEqual([r["id"] for r in scene["units"]], [1, 3, 4, 5, 6])
+            visibility.assert_called_once_with(cfg, {"cycle_seconds": 90}, scene["units"],
+                                               root/"visibility"/"generated_entities.dl_bin")
             self.assertIs(scene["units"][-2]["sky_active"], True)
             self.assertEqual(scene["units"][-1]["hash"], "0x0000000000000037")
             self.assertEqual(scene["units"][-1]["pose"], np.eye(4).ravel().tolist())

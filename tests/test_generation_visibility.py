@@ -9,9 +9,12 @@ import numpy as np
 
 from check_capture import compare_units
 from export_scene import positions
-from generation_config import dl_hash
-from generation_visibility import (Visibility, damage_visibility, destruction_settings,
-                                   initial_hidden, parse_geleta, partition)
+from generation_config import DLRecord, dl_hash
+from generation_sky import _DOMES
+from generation_visibility import (Visibility, annotate_visibility, damage_visibility,
+                                   destruction_settings, hidden_rows, initial_hidden, parse_geleta,
+                                   partition)
+from stingray_hash import id_string64
 
 
 RESOURCE = "0x0000000000000123"
@@ -75,6 +78,60 @@ class VisibilityTests(unittest.TestCase):
         struct.pack_into("<I", r.main, 0xc0, 36)
         with self.assertRaises(ValueError):
             initial_hidden(r)
+
+    def test_trigger_areas_require_component_and_entity_registration(self):
+        body = bytearray(0x300)
+        for i in range(8):
+            struct.pack_into("<QQ", body, 16*i, int(RESOURCE, 16)+i, i)
+        key = dl_hash("TriggerAreaLogicComponentData")
+        header = struct.pack("<I4s5I", key, b"LDLD", 1, key, len(body), 1, 0)
+        units = [entry(1, 9, level=4), entry(2, 5, level=4), entry(3, 9, level=4)]
+        units[-1]["hash"] = "0x0000000000000999"
+        config = SimpleNamespace(records=lambda _: ())
+        weather = dict(time_resolved=False, steps=[])
+        with TemporaryDirectory() as tmp:
+            file = Path(tmp)/"generated_entities.dl_bin"
+            file.write_bytes(header + body)
+            annotate_visibility(config, weather, units, file)
+            self.assertTrue(units[0]["trigger_area"])
+            self.assertTrue(units[1]["trigger_area"])
+            self.assertNotIn("trigger_area", units[2])
+            self.assertEqual(parse_geleta(geleta(), self.stamps, units).markers, {1})
+            struct.pack_into("<Q", body, 8, 9)
+            for data in (header + body, header + body[:-1]):
+                file.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    annotate_visibility(config, weather, units, file)
+
+    def test_dome_weather_thresholds_and_unresolved_time(self):
+        def row(key, low, high):
+            data = bytearray(0x128)
+            struct.pack_into("<Q", data, 0, key)
+            struct.pack_into("<f", data, 0xec, low)
+            struct.pack_into("<f", data, 0x124, high)
+            return DLRecord(data, 0, 0, len(data))
+        config = SimpleNamespace(records=lambda _: (row(1, .2, 0), row(2, .4, .1), row(3, .1, 0)))
+        weather = dict(steps=[dict(index=0, day="0x1", night="0x3"),
+                              dict(index=2, day="0x2", night="0x3")], time_resolved=False)
+        def evaluate():
+            units = [dict(entry(i+1), hash=hex(key)) for i, key in enumerate(_DOMES)]
+            annotate_visibility(config, weather, units, None)
+            return [u.get("sky_dome_active") for u in units], parse_geleta(geleta(), [], units).markers
+        self.assertEqual(evaluate(), ([True, None], set()))
+        weather["steps"][1]["day"] = "0x3"
+        self.assertEqual(evaluate(), ([True, False], {2}))
+        weather["steps"][1]["day"] = "0x2"
+        weather.update(time_resolved=True, step_index=0, next_step_index=2, transition_amount=0.)
+        self.assertEqual(evaluate(), ([True, False], {2}))
+        weather["transition_amount"] = .75
+        self.assertEqual(evaluate(), ([True, True], set()))
+
+    def test_light_hides_only_gizmo_group(self):
+        struct.pack_into("<I", self.resource.main, 0x84, id_string64("gizmo") >> 32)
+        rules = Visibility(set(), set())
+        self.assertEqual(hidden_rows(self.resource, self.entries[:1], rules), {2: [0]})
+        self.resource.key = f"0x{id_string64('core/units/light_source'):016x}"
+        self.assertEqual(hidden_rows(self.resource, self.entries[:1], rules), {1: [0], 2: [0]})
 
     def test_damage_settings_trailer_and_per_instance_swaps(self):
         def record(name, body):
