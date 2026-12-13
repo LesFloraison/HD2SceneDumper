@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from generation_height import Patch, Terrain, apply_density, terrain_descriptor, terrain_units
+from generation_height import Patch, Terrain, TerrainFilter, apply_density, terrain_descriptor, terrain_units
 from generation_material import pack_zone, zone_lookup
 from generation_voronoi import Diagram, Edge
 
@@ -46,12 +46,20 @@ class ZoneTests(unittest.TestCase):
         self.assertEqual(np.count_nonzero(result != zone), 1)
 
     def test_unit_layer_and_descriptor(self):
-        level = bytearray(0x200)
+        level = bytearray(0x220)
         struct.pack_into("<II", level, 0, 0x014a1a7f, 1)
         struct.pack_into("<I", level, 0x84, 0x160)
         struct.pack_into("<Q8x10f", level, 0x110, 42, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1)
         struct.pack_into("<4I", level, 0x160, 1, 0x5e6a420c, 0, 1)
-        (uid, pose), = terrain_units(level)
+        struct.pack_into("<I", level, 0xb8, 0x170)
+        struct.pack_into("<I", level, 0xcc, 0x204)
+        struct.pack_into("<7I", level, 0x170, 1, 0x5e6a420c, 1, 0, 0, 0xa0d00a12, 0x128f31a6)
+        tags = frozenset([0x128f31a6, 0x850b200c])
+        sandy = TerrainFilter(tags, 0x850b200c, 2)
+        self.assertEqual(list(terrain_units(level, sandy)), [])
+        self.assertTrue(sandy.accepts([0xa0d00a12, 0xcd1da942]))
+        self.assertFalse(sandy.accepts([0xa0d00a12, 0xa8f0a697]))
+        (uid, pose), = terrain_units(level, TerrainFilter(tags, 0x128f31a6, 2))
         self.assertEqual(uid, 42)
         np.testing.assert_array_equal(pose, np.eye(4))
         data = bytearray(0x420)

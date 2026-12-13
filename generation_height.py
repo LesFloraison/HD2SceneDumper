@@ -1,4 +1,4 @@
-"""Local terrain assets and their projection for sandy/default Durgen stamps."""
+"""Filter, decode and project terrain assets from authored level layers."""
 from dataclasses import dataclass
 from pathlib import Path
 import struct
@@ -12,7 +12,8 @@ from stingray_hash import id_string64
 
 
 F = np.float32
-TERRAIN_LAYERS = {id_string64(layer) >> 32 for layer in ("terrain", "terrain_desert")}
+_TERRAIN = id_string64("terrain") >> 32
+_RACE = {id_string64(name) >> 32: i for i, name in enumerate(("bugs", "cyborg", "illuminate"), 2)}
 
 
 @dataclass(frozen=True)
@@ -29,23 +30,42 @@ class Patch:
     world: np.ndarray
 
 
-def terrain_units(raw):
-    """Default terrain and the desert-specific variant in level layer order."""
-    if len(raw) < 256 or struct.unpack_from("<I", raw)[0] != 0x014a1a7f:
-        raise ValueError("Unsupported level version")
-    count, = struct.unpack_from("<I", raw, 4)
-    table, = struct.unpack_from("<I", raw, 0x84)
-    if 256 + count*96 > len(raw) or not 256 <= table <= len(raw)-4:
-        raise ValueError("Invalid unit or layer table")
-    n, = struct.unpack_from("<I", raw, table)
-    if table+4+n*12 > len(raw):
-        raise ValueError("Truncated terrain layer table")
-    for i in range(n):
-        layer, first, end = struct.unpack_from("<III", raw, table+4+i*12)
-        if not first <= end <= count:
-            raise ValueError("Invalid terrain layer range")
-        if layer in TERRAIN_LAYERS:
-            for j in range(first, end):
+@dataclass(frozen=True)
+class TerrainFilter:
+    environments: frozenset
+    selected: int
+    race: int
+
+    @classmethod
+    def from_config(cls, config, fields):
+        planet_type = config.planet(fields["planet_settings"]).u32(0x2d0)
+        tags = {rec.u32(0): rec.u32(0x64) for rec in config.records("environment_settings")}
+        if set(tags) != set(range(17)) or planet_type not in tags:
+            raise ValueError("Missing terrain environment tags")
+        return cls(frozenset(tags.values()), tags[planet_type], fields["race"])
+
+    def accepts(self, tags):
+        # +F44570..+F4463F. The final matching environment and race tags win.
+        active, race = True, 0
+        for tag in tags:
+            if tag in _RACE:
+                race = _RACE[tag]
+            if tag in self.environments:
+                active = tag == self.selected
+        return _TERRAIN in tags and active and race in (0, self.race)
+
+
+def terrain_units(raw, selection=None):
+    """Op 47 uses layer tags, not the level's display names."""
+    from generation_entities import layers
+    if len(raw) < 256:
+        raise ValueError("Truncated terrain level")
+    key = f"0x{struct.unpack_from('<Q', raw, 0xf0)[0]:016x}"
+    for layer in layers(key, raw):
+        # A bare diagnostic trace lacks the mission fields and can only
+        # resolve the default terrain layer.
+        if selection.accepts(layer.tags) if selection else layer.name == _TERRAIN:
+            for j in range(layer.first, layer.last):
                 resource, *pose = struct.unpack_from("<Q8x10f", raw, 0x110+96*j)
                 yield resource, _local(pose)
 
@@ -97,7 +117,7 @@ def _extract(ids, kind, cfg):
     return result
 
 
-def load_patches(stamps, cfg, level_dir=None):
+def load_patches(stamps, cfg, level_dir=None, *, selection=None):
     """Parse original units and textures before applying the input stamp poses."""
     keys = {_hash(s["hash"]) for s in stamps}
     levels = {}
@@ -108,7 +128,7 @@ def load_patches(stamps, cfg, level_dir=None):
     for key in keys:
         if key not in levels or struct.unpack_from("<Q", levels[key], 0xf0)[0] != int(key, 16):
             raise ValueError(f"Missing or mismatched terrain level {key}")
-        tables[key] = list(terrain_units(levels[key]))
+        tables[key] = list(terrain_units(levels[key], selection))
     units = _extract({uid for rows in tables.values() for uid, _ in rows}, "unit", cfg)
     descriptors = {uid: terrain_descriptor(u[".main"]) for uid, u in units.items()}
     textures = _extract({tex for _, h, m in descriptors.values() for tex in (h, m)}, "texture", cfg)

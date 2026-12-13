@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 
 from generation_grid import predict_grid
-from generation_height import apply_density, load_patches
+from generation_config import GenerationConfig
+from generation_height import TerrainFilter, apply_density, load_patches
 from generation_material import zone_lookup
 from generation_math import stamp_pose
 from generation_voronoi import build_diagram
@@ -68,6 +69,7 @@ def main():
     parser.add_argument("inputs", type=Path, help="Independent layout JSON or isolated region/stamp trace directory")
     parser.add_argument("--seed", type=lambda s: int(s, 0), help="Attempt seed for isolated traces or a specific layout")
     parser.add_argument("--levels", type=Path, help="Optional raw level cache with hash filenames")
+    parser.add_argument("--config", type=Path, default=Path("build/independent-config"))
     parser.add_argument("--settings", type=Path, default=Path("settings.json"))
     parser.add_argument("--gpu", type=Path, help="Compiled generation_material_gpu.exe (otherwise CPU)")
     parser.add_argument("--output", type=Path, help="New destination for zone.u32")
@@ -81,6 +83,7 @@ def main():
         parser.error("--scatter-rasters requires --reference")
 
     traces = args.inputs.is_dir()
+    selection = None
     if traces:
         if args.seed is None:
             parser.error("Trace mode requires --seed")
@@ -90,11 +93,12 @@ def main():
         layout = json.loads(args.inputs.read_text(encoding="utf-8"))
         seed = layout["effective_seed"] if args.seed is None else args.seed
         labels, stamps = layout_inputs(layout, seed)
+        selection = TerrainFilter.from_config(GenerationConfig(args.config / "data"), layout["fields"])
     bounds, sites = predict_grid()
     grid = build_diagram(sites, bounds)
     zone = zone_lookup(grid, labels, gpu=args.gpu)
     settings = json.loads(args.settings.read_text(encoding="utf-8-sig"))
-    patches = load_patches(stamps, settings, args.levels)
+    patches = load_patches(stamps, settings, args.levels or args.config / "levels", selection=selection)
     result = apply_density(zone, patches)
     if args.output:
         with args.output.open("xb") as stream:
