@@ -53,6 +53,9 @@
 #include "MeshDescription.h"
 #include "StaticMeshAttributes.h"
 #include "UObject/SavePackage.h"
+#include "MissionClouds.h"
+#include "MissionLights.h"
+#include "ReferenceGrade.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSceneDumper, Log, All);
 
@@ -99,6 +102,28 @@ static bool SunDirection(const FJson& Data, FVector& Ray)
     return Ray.IsNormalized();
 }
 
+// HD2 has already attenuated the captured surface RGB. UE expects incident
+// light outside its atmosphere. Use UE's own planet, elevation and scattering
+// model to undo its additional attenuation, limiting gain near the horizon.
+static FLinearColor IncidentLight(const FJson& Data, USkyAtmosphereComponent* Atmosphere,
+                                  UDirectionalLightComponent* Light, float& Intensity)
+{
+    auto Color = LinearRGB(Data,TEXT("sun_rgb"));
+    const FJson* Profile;
+    if (Data->TryGetObjectField(TEXT("sky_colors"),Profile) && (*Profile)->HasField(TEXT("model")))
+    {
+        const auto T = Atmosphere->GetAtmosphereTransmitanceOnGroundAtPlanetTop(Light);
+        Color.R /= FMath::Max(.15f,T.R);
+        Color.G /= FMath::Max(.15f,T.G);
+        Color.B /= FMath::Max(.15f,T.B);
+        const float Scale = FMath::Max3(Color.R,Color.G,Color.B);
+        Intensity = Scale * (*Profile)->GetNumberField(TEXT("sun_intensity"));
+        Color = Color / Scale;
+        Color.A = 1.f;
+    }
+    return Color;
+}
+
 // Game density profiles and UE atmosphere use kilometres for the following
 // API inputs. Place the component's ground below the mission origin.
 static void BuildEnvironment(UWorld* World, const FJson& Data)
@@ -130,7 +155,7 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
             C->SkyLuminanceFactor = LinearRGB(*Colors,TEXT("sky"));
             C->AerialPespectiveViewDistanceScale = (*Colors)->GetNumberField(TEXT("aerial_scale"));
             auto* Vol = World->SpawnActor<APostProcessVolume>();
-            Vol->SetActorLabel(TEXT("Arctic daylight (preview)"));
+            Vol->SetActorLabel(TEXT("Mission exposure and color (preview)"));
             Vol->bUnbound = true;
             auto& S = Vol->Settings;
             S.bOverride_BloomIntensity = true;
@@ -143,6 +168,27 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
             S.ColorGamma = FVector4(Gamma.R,Gamma.G,Gamma.B,1.);
             S.ColorSaturation = FVector4(1.,1.,1.,(*Colors)->GetNumberField(TEXT("saturation")));
             S.ColorContrast = FVector4(1.,1.,1.,(*Colors)->GetNumberField(TEXT("contrast")));
+            if ((*Colors)->HasField(TEXT("model")))
+            {
+                S.bOverride_AutoExposureMethod = S.bOverride_AutoExposureBias = true;
+                S.AutoExposureMethod = AEM_Manual;
+                S.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+                S.AutoExposureApplyPhysicalCameraExposure = false;
+                S.AutoExposureBias = (*Colors)->GetNumberField(TEXT("exposure_bias"));
+                S.bOverride_WhiteTemp = S.bOverride_WhiteTint = true;
+                S.WhiteTemp = (*Colors)->GetNumberField(TEXT("temperature"));
+                S.WhiteTint = (*Colors)->GetNumberField(TEXT("tint"));
+                if ((*Colors)->HasField(TEXT("highlight_gain")))
+                {
+                    const auto High = LinearRGB(*Colors,TEXT("highlight_gain"));
+                    SetReferenceGrade(S,S.ColorGain,FVector4(High.R,High.G,High.B,1.));
+                }
+                TActorIterator<ADirectionalLight> Sun(World);
+                auto* Light = CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent());
+                float Incident = 0.f;
+                Light->SetLightColor(IncidentLight(Data,C,Light,Incident),true);
+                Light->SetIntensity(Incident);
+            }
         }
         C->MarkRenderStateDirty();
     }
@@ -151,17 +197,32 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
     {
         const double Z = (*Fog)->GetNumberField(TEXT("actor_z_cm"));
         auto* H = World->SpawnActor<AExponentialHeightFog>(FVector(0.,0.,Z),FRotator::ZeroRotator);
-        H->SetActorLabel(Data->HasField(TEXT("sky_colors")) ? TEXT("Mission fog (daylight preview)")
+        H->SetActorLabel(Data->HasField(TEXT("sky_colors")) ? TEXT("Mission fog (preview)")
             : TEXT("Mission fog (unblended)"));
         auto* C = H->GetComponent();
         C->SetFogDensity((*Fog)->GetNumberField(TEXT("density")));
         C->SetFogHeightFalloff((*Fog)->GetNumberField(TEXT("height_falloff")));
         C->SetFogInscatteringColor(LinearRGB(*Fog,TEXT("color")));
+        const FJson* Mist;
+        if ((*Fog)->TryGetObjectField(TEXT("mist"),Mist))
+        {
+            C->SetSecondFogDensity((*Mist)->GetNumberField(TEXT("second_density")));
+            C->SetSecondFogHeightFalloff((*Mist)->GetNumberField(TEXT("second_falloff")));
+            C->SetSecondFogHeightOffset((*Mist)->GetNumberField(TEXT("second_offset_cm")));
+            C->SetDirectionalInscatteringColor(LinearRGB(*Mist,TEXT("directional")));
+            C->SetDirectionalInscatteringExponent((*Mist)->GetNumberField(TEXT("exponent")));
+            C->SetVolumetricFog(true);
+            C->SetVolumetricFogScatteringDistribution((*Mist)->GetNumberField(TEXT("scattering")));
+            C->SetVolumetricFogExtinctionScale((*Mist)->GetNumberField(TEXT("extinction")));
+            C->SetVolumetricFogAlbedo(LinearRGB(*Mist,TEXT("albedo")).ToFColor(true));
+            C->SetVolumetricFogEmissive(LinearRGB(*Mist,TEXT("emissive")));
+        }
     }
 }
 
 static bool VerifyEnvironment(UWorld* World, const FJson& Data)
 {
+    if (!VerifyClouds(World,Data) || !MissionLights(World,Data,true)) return false;
     const FJson* Colors;
     if (Data->TryGetObjectField(TEXT("sky_colors"),Colors))
     {
@@ -186,10 +247,29 @@ static bool VerifyEnvironment(UWorld* World, const FJson& Data)
             !Match(TEXT("bloom"),Volume->Settings.BloomIntensity) ||
             !Match(TEXT("aerial_scale"),Atmos->GetComponent()->AerialPespectiveViewDistanceScale) ||
             !Match(TEXT("sky_intensity"),Light->GetLightComponent()->Intensity) ||
-            !Match(TEXT("sun_intensity"),Sun->GetLightComponent()->Intensity) ||
+            (!(*Colors)->HasField(TEXT("model")) && !Match(TEXT("sun_intensity"),Sun->GetLightComponent()->Intensity)) ||
             !Atmos->GetComponent()->SkyLuminanceFactor.Equals(LinearRGB(*Colors,TEXT("sky")),1.e-5f) ||
             Light->GetLightComponent()->LightColor != LinearRGB(*Colors,TEXT("diffuse")).ToFColor(true))
             return false;
+        if ((*Colors)->HasField(TEXT("model")))
+        {
+            const auto& S = Volume->Settings;
+            if (!S.bOverride_AutoExposureMethod || S.AutoExposureMethod!=AEM_Manual ||
+                !S.bOverride_AutoExposureApplyPhysicalCameraExposure || S.AutoExposureApplyPhysicalCameraExposure ||
+                !S.bOverride_AutoExposureBias || !Match(TEXT("exposure_bias"),S.AutoExposureBias) ||
+                !S.bOverride_WhiteTemp || !S.bOverride_WhiteTint ||
+                !FMath::IsNearlyEqual(S.WhiteTemp,float((*Colors)->GetNumberField(TEXT("temperature"))),.001f) ||
+                !Match(TEXT("tint"),S.WhiteTint)) return false;
+            if ((*Colors)->HasField(TEXT("highlight_gain")))
+            {
+                const auto High = LinearRGB(*Colors,TEXT("highlight_gain"));
+                if (!S.bOverride_ColorGainHighlights ||
+                    !S.ColorGainHighlights.Equals(FVector4(High.R,High.G,High.B,1.),1.e-5) ||
+                    !S.bOverride_ColorCorrectionHighlightsMin || !S.bOverride_ColorCorrectionHighlightsMax ||
+                    S.ColorCorrectionHighlightsMin!=HighlightStart || S.ColorCorrectionHighlightsMax!=HighlightEnd)
+                    return false;
+            }
+        }
         UE_LOG(LogSceneDumper,Display,TEXT("Verified sky and ambient diffuse tints (preview mapping)"));
     }
     const FJson* Sky;
@@ -227,6 +307,25 @@ static bool VerifyEnvironment(UWorld* World, const FJson& Data)
             FMath::Abs(C->FogHeightFalloff-(*Fog)->GetNumberField(TEXT("height_falloff")))>1.e-6 ||
             !C->FogInscatteringLuminance.Equals(LinearRGB(*Fog,TEXT("color")),1.e-6f)) return false;
         UE_LOG(LogSceneDumper,Display,TEXT("Verified reference fog density, falloff, origin and color"));
+        const FJson* Mist;
+        if ((*Fog)->TryGetObjectField(TEXT("mist"),Mist))
+        {
+            auto Match = [&](const TCHAR* Key, float Value)
+            {
+                return FMath::IsNearlyEqual(float((*Mist)->GetNumberField(Key)),Value,1.e-6f);
+            };
+            if (!C->bEnableVolumetricFog ||
+                !Match(TEXT("second_density"),C->SecondFogData.FogDensity) ||
+                !Match(TEXT("second_falloff"),C->SecondFogData.FogHeightFalloff) ||
+                !Match(TEXT("second_offset_cm"),C->SecondFogData.FogHeightOffset) ||
+                !Match(TEXT("exponent"),C->DirectionalInscatteringExponent) ||
+                !Match(TEXT("scattering"),C->VolumetricFogScatteringDistribution) ||
+                !Match(TEXT("extinction"),C->VolumetricFogExtinctionScale) ||
+                !C->DirectionalInscatteringLuminance.Equals(LinearRGB(*Mist,TEXT("directional")),1.e-6f) ||
+                C->VolumetricFogAlbedo!=LinearRGB(*Mist,TEXT("albedo")).ToFColor(true) ||
+                !C->VolumetricFogEmissive.Equals(LinearRGB(*Mist,TEXT("emissive")),1.e-6f)) return false;
+            UE_LOG(LogSceneDumper,Display,TEXT("Verified near-ground layer and volumetric fog scattering"));
+        }
     }
     return true;
 }
@@ -589,6 +688,15 @@ struct FBuilder
         Expr->Code.ReplaceInline(TEXT("HD2_ROCK_COVER"),bCover ? TEXT("1") : TEXT("0"));
         Expr->Code.ReplaceInline(TEXT("HD2_ROCK_DIRT"),bDirt ? TEXT("1") : TEXT("0"));
         Expr->Code.ReplaceInline(TEXT("HD2_ROCK_ZONE"),bZone ? TEXT("1") : TEXT("0"));
+        const TArray<TSharedPtr<FJsonValue>>* Grades;
+        FString Grade;
+        if (Data->TryGetArrayField(TEXT("color_grade"),Grades))
+        {
+            FString Terms[2];
+            if (bVista || Grades->Num()!=2 || !GradeTerms(*Grades,TEXT("albedo"),Terms)) return false;
+            Grade = FString::Printf(TEXT("albedo=lerp(%s,%s,RockBase.a);"),*Terms[0],*Terms[1]);
+        }
+        Expr->Code.ReplaceInline(TEXT("HD2_ROCK_GRADE"),*Grade);
         Ed->BaseColor.Connect(0,Expr);
         Ed->Normal.Connect(1,Expr);
         Ed->AmbientOcclusion.Connect(2,Expr);
@@ -697,6 +805,28 @@ struct FBuilder
             Ed->Roughness.Connect(2,S);
             Ed->Metallic.Connect(3,S);
             if (Data->GetBoolField(TEXT("ao"))) Ed->AmbientOcclusion.Connect(1,S);
+            const TArray<TSharedPtr<FJsonValue>>* Grades;
+            if (Data->TryGetArrayField(TEXT("color_grade"),Grades))
+            {
+                FString Terms[2];
+                if (Grades->Num()<1 || Grades->Num()>2 || !GradeTerms(*Grades,TEXT("Tinted"),Terms))
+                    return nullptr;
+                auto* Grade = Node<UMaterialExpressionCustom>(M,-150,-130);
+                Grade->Description = TEXT("Mission asset color grading");
+                Grade->OutputType = CMOT_Float3;
+                Grade->Inputs.SetNum(Grades->Num());
+                Grade->Inputs[0].InputName = TEXT("Tinted");
+                Grade->Inputs[0].Input.Connect(0,Ed->BaseColor.Expression);
+                if (Grades->Num()==2)
+                {
+                    // Bush shaders use the decoded SRASM subsurface amount as a trunk mask.
+                    Grade->Inputs[1].InputName = TEXT("SubsurfaceMask");
+                    Grade->Inputs[1].Input.Connect(4,S);
+                    Grade->Code = FString::Printf(TEXT("return lerp(%s,%s,1-saturate(SubsurfaceMask*100));"),*Terms[0],*Terms[1]);
+                }
+                else Grade->Code = FString::Printf(TEXT("return %s;"),*Terms[0]);
+                Ed->BaseColor.Connect(0,Grade);
+            }
             bool bFoliage = false;
             if (Data->TryGetBoolField(TEXT("foliage_ss"),bFoliage) && bFoliage)
             {
@@ -1343,9 +1473,16 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
         auto* Light = CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent());
         if (Data->HasField(TEXT("sun_rgb")))
         {
-            if (Light->LightColor!=LinearRGB(Data,TEXT("sun_rgb")).ToFColor(true)) return false;
-            UE_LOG(LogSceneDumper,Display,TEXT("Verified directional light color %s"),*Light->LightColor.ToString());
+            TActorIterator<ASkyAtmosphere> Atmos(World);
+            float Incident = Light->Intensity;
+            if (!Atmos || Light->LightColor!=IncidentLight(Data,Atmos->GetComponent(),Light,Incident).ToFColor(true) ||
+                !FMath::IsNearlyEqual(Incident,Light->Intensity,1.e-4f)) return false;
+            UE_LOG(LogSceneDumper,Display,TEXT("Verified directional light color %s, intensity %.5f"),
+                *Light->LightColor.ToString(),Light->Intensity);
         }
+        bool bSuppress = false;
+        if (Data->TryGetBoolField(TEXT("suppress_sun_disc"),bSuppress) && bSuppress &&
+            !Light->GetAtmosphereSunDiskColorScale().Equals(FLinearColor::Black)) return false;
         double Angle;
         if (Data->TryGetNumberField(TEXT("sun_angle"),Angle))
         {
@@ -1596,6 +1733,29 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
         !FPackageName::IsValidLongPackageName(Folder)) return 2;
     const FString Map = Folder / TEXT("Scene");
     const FString Path = FPackageName::LongPackageNameToFilename(Map,FPackageName::GetMapPackageExtension());
+    if (FParse::Param(*Params,TEXT("ApplyReference")))
+    {
+        const FJson* Colors;
+        if (!Data->TryGetObjectField(TEXT("sky_colors"),Colors) ||
+            !(*Colors)->HasField(TEXT("baseline_gain")) || !(*Colors)->HasField(TEXT("highlight_gain")) ||
+            !FPaths::FileExists(Path)) return 15;
+        UWorld* Loaded = UEditorLoadingAndSavingUtils::LoadMap(Path);
+        if (!Loaded) return 15;
+        TActorIterator<APostProcessVolume> Vol(Loaded);
+        const auto Before = LinearRGB(*Colors,TEXT("baseline_gain"));
+        const auto After = LinearRGB(*Colors,TEXT("gain"));
+        const auto High = LinearRGB(*Colors,TEXT("highlight_gain"));
+        if (!Vol || !Vol->Settings.bOverride_ColorGain ||
+            !Vol->Settings.ColorGain.Equals(FVector4(Before.R,Before.G,Before.B,1.),1.e-5) ||
+            High.GetMin()<.5f || High.GetMax()>2.f || !FMath::IsFinite(High.R+High.G+High.B) ||
+            After.GetMin()<.25f || After.GetMax()>3.f || !FMath::IsFinite(After.R+After.G+After.B)) return 15;
+        SetReferenceGrade(Vol->Settings,FVector4(After.R,After.G,After.B,1.),FVector4(High.R,High.G,High.B,1.));
+        if (!VerifyEnvironment(Loaded,Data)) return 15;
+        Loaded->MarkPackageDirty();
+        if (!UEditorLoadingAndSavingUtils::SaveMap(Loaded,Map)) return 15;
+        UE_LOG(LogSceneDumper,Display,TEXT("Saved validated F9 reference gain"));
+        return 0;
+    }
     if (FParse::Param(*Params,TEXT("Verify")))
     {
         int32 Count=0;
@@ -1640,12 +1800,12 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
             Mark->SetIsTemporarilyHiddenInEditor(true);
         }
     }
-    // Absolute light intensity is still a preview setting.
+    // A moon or a fallback light can illuminate a scene with the star below the horizon.
     FVector Ray;
     const bool bSunPose = SunDirection(Data,Ray);
     auto* Sun = World->SpawnActor<ADirectionalLight>(FVector(0,0,20000),
         bSunPose ? Ray.Rotation() : FRotator(-47,-32,0));
-    Sun->SetActorLabel(bSunPose ? TEXT("Mission sun direction") : TEXT("Preview Sun"));
+    Sun->SetActorLabel(bSunPose ? TEXT("Mission key light") : TEXT("Preview Sun"));
     Sun->GetLightComponent()->SetMobility(EComponentMobility::Movable);
     Sun->SetActorRotation(bSunPose ? Ray.Rotation() : FRotator(-47,-32,0));
     Sun->GetLightComponent()->SetIntensity(4.f);
@@ -1654,8 +1814,9 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
     double Angle;
     if (Data->TryGetNumberField(TEXT("sun_angle"),Angle))
         CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent())->SetLightSourceAngle(Angle);
-    bool bMeshDisc = false;
-    if (Data->TryGetBoolField(TEXT("mesh_sun_disc"),bMeshDisc) && bMeshDisc)
+    bool bMeshDisc = false, bSuppress = false;
+    if ((Data->TryGetBoolField(TEXT("mesh_sun_disc"),bMeshDisc) && bMeshDisc) ||
+        (Data->TryGetBoolField(TEXT("suppress_sun_disc"),bSuppress) && bSuppress))
         CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent())->SetAtmosphereSunDiskColorScale(FLinearColor::Black);
     auto* Sky = World->SpawnActor<ASkyLight>();
     Sky->SetActorLabel(TEXT("Preview Sky"));
@@ -1670,6 +1831,7 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
         Sky->GetLightComponent()->SetRealTimeCapture(true);
     }
     BuildEnvironment(World,Data);
+    if (!BuildClouds(World,Data) || !MissionLights(World,Data,false)) return 14;
     const TArray<TSharedPtr<FJsonValue>>* Camera;
     if (Data->TryGetArrayField(TEXT("camera"),Camera) && Camera->Num()==6)
     {

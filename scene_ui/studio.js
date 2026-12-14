@@ -74,6 +74,7 @@ const statusLabels = {
   queued: '排队中',
   decoding: '解码中',
   importing: 'UE 导入中',
+  matching_reference: '同机位光照校准中',
   checking: '检查中',
   verifying: '回读中',
   failed: '失败',
@@ -364,6 +365,7 @@ function drawDetail() {
   scale();
 }
 function overview(c) {
+  const lighting = c.report_summary?.rendering;
   return `<div class="overview"><div class="stack">${mapFrame(c)}
  <div class="panel stats">${metric('关卡地块', c.levels)}${metric('UE 实例', c.imported_instances)}${metric('程序化植被', c.procedural)}</div>
  </div><div class="stack">
@@ -382,6 +384,15 @@ function overview(c) {
    ['任务种子', c.mission_seed, 1],
  ])}
  <div class="row between" style="margin-top:16px">${tag(c.source_available ? 'F3FB 已提取' : '无开局输入', c.source_available ? 'good' : 'warn', c.source_available ? 'check' : 'warn')}${act('tab', '查看源头数据', 'arrow', 'link', 'source')}</div></div>
+ ${lighting ? `<div class="card">${title('F9 环境还原', 'globe')}
+ ${kv([
+   ['夜间权重', Math.round(lighting.night * 100) + '%'],
+   ['云层图案', lighting.clouds === 'captured_weather_maps' ? '现场天气贴图' : lighting.clouds ? 'UE 内置' : '未使用'],
+   ['估算局部灯', lighting.point == null ? '—' : lighting.point + ' 点光 · ' + lighting.spot + ' 聚光'],
+   ['调色', lighting.grade === 'time_of_day' ? '按现场时段混合' : '基础调色'],
+   ['同机位校准', ({ applied: '已应用', already_close: '无需调整', no_improvement: '保留原参数',
+      disabled: '已关闭', restored: '已回退', no_reference: '无参考图' })[lighting.reference] || '未应用'],
+ ])}</div>` : ''}
  ${
    c.objective_names?.length
      ? `<div class="card"><div class="card-title">${icon('target')}任务目标 <span class="count">${c.objective_names.length}</span></div>

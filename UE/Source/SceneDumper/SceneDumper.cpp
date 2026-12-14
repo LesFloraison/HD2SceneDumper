@@ -3,16 +3,20 @@
 #include "Containers/Ticker.h"
 #include "Editor.h"
 #include "Engine/World.h"
+#include "Engine/PostProcessVolume.h"
+#include "EngineUtils.h"
 #include "ImageUtils.h"
 #include "LevelEditorViewport.h"
 #include "ShaderCompiler.h"
 #include "UnrealClient.h"
+#include "ReferenceGrade.h"
 
 // Opt-in validation only. Open the saved level in a separate offscreen editor,
 // wait for the actual perspective viewport, then capture it without saving edits.
 class FSceneDumperModule : public FDefaultGameModuleImpl
 {
     FTSTicker::FDelegateHandle Ticker;
+    FString Probe;
     int32 Ready = 0;
     bool Capture(float)
     {
@@ -63,7 +67,32 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
                 // mission sun positions. This never changes the saved map.
                 const bool bUnlit = FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewUnlit"));
                 View->SetViewMode(bUnlit ? VMI_Unlit : VMI_Lit);
-                if (bUnlit) UE_LOG(LogTemp,Display,TEXT("Diagnostic unlit view"));
+                if (bUnlit)
+                {
+                    View->EngineShowFlags.SetCloud(false);
+                    UE_LOG(LogTemp,Display,TEXT("Diagnostic unlit view"));
+                }
+                // A color trial is evaluated transiently in the saved camera.
+                // This offscreen process never writes the map.
+                if (!Probe.IsEmpty())
+                {
+                    TActorIterator<APostProcessVolume> V(World);
+                    if (!V || !V->Settings.bOverride_ColorGain || bUnlit)
+                    {
+                        FPlatformMisc::RequestExitWithStatus(false,14);
+                        return false;
+                    }
+                    auto Gain = V->Settings.ColorGain;
+                    FVector4 High(1.,1.,1.,1.);
+                    if (FParse::Value(FCommandLine::Get(),TEXT("ProbeGainR="),Gain.X) &&
+                        FParse::Value(FCommandLine::Get(),TEXT("ProbeGainG="),Gain.Y) &&
+                        FParse::Value(FCommandLine::Get(),TEXT("ProbeGainB="),Gain.Z) &&
+                        FParse::Value(FCommandLine::Get(),TEXT("ProbeHighR="),High.X) &&
+                        FParse::Value(FCommandLine::Get(),TEXT("ProbeHighG="),High.Y) &&
+                        FParse::Value(FCommandLine::Get(),TEXT("ProbeHighB="),High.Z))
+                        SceneDump::SetReferenceGrade(V->Settings,Gain,High);
+                    UE_LOG(LogTemp,Display,TEXT("Alignment probe gain %.6f %.6f %.6f"),Gain.X,Gain.Y,Gain.Z);
+                }
                 if (FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewNoFog")))
                 {
                     View->EngineShowFlags.SetFog(false);
@@ -89,7 +118,8 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
                 P.A=255;
                 NonBlack += P.R>4 || P.G>4 || P.B>4;
             }
-            const FString File = FPaths::ProjectSavedDir() / TEXT("ScenePreview.png");
+            const FString File = FPaths::ProjectSavedDir() / (Probe.IsEmpty() ? FString(TEXT("ScenePreview.png"))
+                : FString::Printf(TEXT("Alignment_%s.png"),*Probe));
             bOK = bOK && NonBlack>Pixels.Num()/100 &&
                 FImageUtils::SaveImageByExtension(*File,FImageView(Pixels.GetData(),Frame.X,Frame.Y));
             UE_LOG(LogTemp,Display,TEXT("Scene viewport %d x %d, frame %d x %d, nonblack %d, saved %d"),
@@ -105,7 +135,16 @@ public:
         if (GIsEditor && !IsRunningCommandlet() && FParse::Param(FCommandLine::Get(),TEXT("ScenePreview"))
             && FParse::Param(FCommandLine::Get(),TEXT("RenderOffscreen"))
             && FParse::Param(FCommandLine::Get(),TEXT("unattended")))
+        {
+            FGuid Token;
+            if (FParse::Value(FCommandLine::Get(),TEXT("AlignmentProbe="),Probe) &&
+                !FGuid::ParseExact(Probe,EGuidFormats::Digits,Token))
+            {
+                FPlatformMisc::RequestExitWithStatus(false,14);
+                return;
+            }
             Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this,&FSceneDumperModule::Capture),1.f);
+        }
     }
     virtual void ShutdownModule() override
     {

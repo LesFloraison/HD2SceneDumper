@@ -105,7 +105,8 @@ class GroundBlendTest(unittest.TestCase):
             return re.search(name + r' \+= FString::Printf\(TEXT\("([^"]+)"\)', content)[1].replace("\\n", "\n")
 
         arctic = [1,3,4,5,6,7,9,12,13,16,18,19,20]
-        for slots in [[1], [1,2,3,4,5,6,7,9,10,11,12,13,14,15,22,23,24], arctic, list(range(1,32))]:
+        layouts = [[1], [1,2,3,4,5,6,7,9,10,11,12,13,14,15,22,23,24], arctic, list(range(1,32))]
+        for slots, graded in [(s, False) for s in layouts] + [(s, True) for s in layouts]:
             inputs = "Texture2DArray GroundArray0, GroundArray1, GroundArray2, GroundArray3;\n"
             modes = {}
             if slots == arctic:
@@ -126,6 +127,17 @@ PixelData Parameters;
             cases = "".join(line("Cases") % (i,0,j,1,j,2 if j else 3,max(0,j-1),
                                              modes.get(i,int(i!=31)),10 if i==12 else 0) for j,i in enumerate(slots))
             body = template.replace("HD2_CANDIDATES", candidates).replace("HD2_CASES", cases)
+            grades = ""
+            if graded:
+                term = re.search(r'Terms\[g\] = FString::Printf\(TEXT\("([^"]+)"\)', content)[1]
+                grades = "switch(id){\n"
+                for i in slots:
+                    if i in modes:
+                        continue
+                    transform = term % ("ca.rgb", f"{i/32},.1,-.1,0,1,0,0,.5,.7,.02,.03,.04")
+                    grades += line("GradeCases") % (i, transform, "ca.rgb", transform)
+                grades += "default:break;}"
+            body = body.replace("HD2_GRADES", grades)
             shader = self.root / "ground.hlsl"
             shader.write_text(inputs + """
 SamplerState SharedWrap;
@@ -141,7 +153,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
 }
 """, encoding="utf-8")
             for name, args in (("fxc.exe", ["/T","ps_5_0"]), ("dxc.exe", ["-T","ps_6_6","-HV","2021"])):
-                with self.subTest(slots=len(slots), shader_compiler=name):
+                with self.subTest(slots=len(slots), graded=graded, shader_compiler=name):
                     cp = subprocess.run([str(sdk / name), *args, "-E", "main", "-Fo",
                                          str(shader.with_suffix(".bin")), str(shader)],
                                         capture_output=True, timeout=30)

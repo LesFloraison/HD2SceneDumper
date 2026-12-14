@@ -30,6 +30,38 @@ class LightingTest(unittest.TestCase):
                 self.assertNotIn("sun_direction", resolve_sun(dict(build="25480438", units=units)))
         self.assertNotIn("sun_direction", resolve_sun(dict(build="other", units=[self.light,self.sun])))
 
+    def test_non_solar_light_can_be_opposite_the_disc_in_twilight(self):
+        # An antipodal pair has no normalized midpoint. A dim but nonzero
+        # primary can still be outshone by another body.
+        values = dict(sun_light_direction=[0, .8, .6], flare_light_direction=[0, .8, .6],
+                      atmosphere_light_direction=[0, -.8, -.6], sun_light_color=[.2, .1, 0, 1],
+                      atmosphere_light_color=[1, 2, 4, 1], night_amount=.7)
+        scene = dict(build=25480438, units=[self.light, self.sun, self.other])
+        light = resolve_sun(scene, values)
+        self.assertEqual(light["direction_source"], "light_source_and_atmosphere")
+        self.assertFalse(light["solar"])
+        self.assertEqual(light["sun_unit"], 21)
+        self.assertEqual(light["disc_direction"], [0, -.8, .6])
+        self.assertEqual(light["sun_direction"], [0, .8, -.6])
+        self.assertAlmostEqual(light["separation_degrees"], 180)
+
+    def test_non_solar_light_needs_coherent_axes_radiance_and_unique_units(self):
+        scene = dict(build=25480438, units=[self.light, self.other])
+        values = dict(sun_light_direction=[0, .8, .6], flare_light_direction=[0, .8, .6],
+                      atmosphere_light_direction=[0, -.8, -.6], sun_light_color=[0, 0, 0, 1],
+                      atmosphere_light_color=[1, 2, 4, 1])
+        for change in (dict(sun_light_direction=[1, 0, 0]), dict(flare_light_direction=[0, 1, 0]),
+                       dict(atmosphere_light_direction=[.1, -.8, -.6]),
+                       dict(atmosphere_light_direction=[0, .8, -.6]),
+                       dict(sun_light_color=[1, 2, 4, 1]), dict(sun_light_color=None),
+                       dict(atmosphere_light_color=[0, 0, 0, 1]), dict(atmosphere_light_color=[1, -1, 1, 1]),
+                       dict(atmosphere_light_color=[1, math.nan, 1, 1])):
+            with self.subTest(change=change):
+                self.assertEqual(resolve_sun(scene, values | change)["direction_source"], "preview")
+        for extra in (self.light, self.other):
+            duplicate = scene | dict(units=[*scene["units"], dict(extra, id=99)])
+            self.assertEqual(resolve_sun(duplicate, values)["direction_source"], "preview")
+
     def test_sky_materials(self):
         rec = {}
         apply_sky(rec, dict(filediver_material_name="unknown"))

@@ -65,6 +65,12 @@ class SetupTests(unittest.TestCase):
     def install(self, *args):
         setup.run(self.root, setup.arguments([*self.args, *args]))
 
+    def test_skip_build_rejects_outdated_capture_mod(self):
+        self.stage()
+        write(self.root / "mod/hellforge-mod.json", dict(version="0.3.0"))
+        with self.assertRaisesRegex(ValueError, "SkipBuild"):
+            setup.verify_stage(self.root)
+
     def test_wizard_suggests_known_paths_and_can_abort_without_writing(self):
         with patch.dict(os.environ, {"UE_ROOT": str(self.engine)}), \
                 patch("builtins.input", side_effect=["2", "", "", "", "n"]):

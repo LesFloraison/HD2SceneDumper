@@ -3,32 +3,54 @@
 import math
 
 
-def _time_of_day_disc(direction, discs, values):
-    """Verify the two distinct axes used near the horizon in this build.
+def _vector(value, n):
+    return (isinstance(value, list) and len(value) == n
+            and all(type(v) in (float, int) and math.isfinite(v) for v in value))
 
-    The light unit follows atmosphere_light_direction. The visible sphere
-    follows flare_light_direction, which bisects the atmospheric and solar
-    directions. Require all three relations instead of widening the 2° gate.
+
+def _time_of_day_light(direction, discs, values):
+    """Verify the shadow ray independently of the star visible in the sky.
+
+    As in generation_sky._lighting, the solar flare bisects the bent and
+    geometric rays only while the central star is lighting the scene. When
+    another body or the planet's fallback is selected the flare stays on
+    the star. This can happen in twilight too, so don't key it on the hour.
     """
     atmosphere, solar, flare = (values.get(key + "_light_direction")
                                 for key in ("atmosphere", "sun", "flare"))
     for axis in (atmosphere, solar, flare):
-        if (not isinstance(axis, list) or len(axis) != 3
-                or not all(type(v) in (float, int) and math.isfinite(v) for v in axis)
-                or abs(math.hypot(*axis) - 1) > 1e-5):
+        if not _vector(axis, 3) or abs(math.hypot(*axis) - 1) > 1e-5:
             return None
+    if math.dist(atmosphere, direction) > 1e-5:
+        return None
     midpoint = [x + y for x, y in zip(atmosphere, solar)]
     length = math.hypot(*midpoint)
-    if length < 1e-5 or math.dist(atmosphere, direction) > 1e-5:
-        return None
-    midpoint_error = math.dist([v / length for v in midpoint], flare)
+    midpoint_error = math.dist([v / length for v in midpoint], flare) if length > 1e-5 else None
     matches = [(uid, axis) for uid, axis in discs if math.dist(axis, flare) <= 1e-5]
-    if midpoint_error > 1e-5 or len(matches) != 1:
+    if discs and len(matches) != 1:
         return None
-    uid, axis = matches[0]
-    return dict(sun_unit=uid, disc_direction=[axis[0], -axis[1], axis[2]],
-                midpoint_error=midpoint_error, disc_flare_error=math.dist(axis, flare),
-                separation_degrees=math.degrees(2*math.asin(min(1., math.dist(direction, axis)/2))))
+    is_sun = midpoint_error is not None and midpoint_error <= 1e-5
+    if is_sun and matches:
+        result = dict(direction_source="light_source_and_time_of_day", midpoint_error=midpoint_error)
+    else:
+        # Missing disc geometry cannot identify a source on its own. Require
+        # two independently captured axes plus coherent surface radiances.
+        sun, selected = (values.get(k + "_light_color") for k in ("sun", "atmosphere"))
+        if (not _vector(sun, 4) or not _vector(selected, 4) or min(sun[:3]) < 0
+                or min(selected[:3]) < 0 or max(selected[:3]) <= 0):
+            return None
+        if is_sun:
+            if sun[:3] != selected[:3]:
+                return None
+        elif math.dist(solar, flare) > 1e-5 or sun[:3] == selected[:3]:
+            return None
+        result = dict(direction_source="light_source_and_atmosphere", solar=is_sun)
+    if matches:
+        uid, axis = matches[0]
+        result.update(sun_unit=uid, disc_direction=[axis[0], -axis[1], axis[2]],
+                      disc_flare_error=math.dist(axis, flare),
+                      separation_degrees=math.degrees(2*math.asin(min(1., math.dist(direction, axis)/2))))
+    return result
 
 
 def resolve_sun(scene, time_of_day=None):
@@ -44,8 +66,8 @@ def resolve_sun(scene, time_of_day=None):
         resource = unit["hash"].lower()
         if resource not in ("0x6c86c7947576caf8", "0xe6beed40eb8deb78"):
             continue
-        pose = unit["pose"]
-        if len(pose) != 16 or not all(map(math.isfinite, pose)):
+        pose = unit.get("pose")
+        if not _vector(pose, 16):
             continue
         centre = pose[12:15]
         if resource == "0x6c86c7947576caf8" and math.hypot(*centre) < .001:
@@ -55,16 +77,17 @@ def resolve_sun(scene, time_of_day=None):
                 sources.append((unit["id"], [v / length for v in axis]))
         elif resource == "0xe6beed40eb8deb78" and math.hypot(*centre) > 1:
             discs.append((unit["id"], [-v / math.hypot(*centre) for v in centre]))
-    if len(sources) != 1 or not discs:
+    if len(sources) != 1:
         return result
     light, direction = sources[0]
     x, y, z = direction
     if time_of_day:
-        pair = _time_of_day_disc(direction, discs, time_of_day)
+        pair = _time_of_day_light(direction, discs, time_of_day)
         if pair:
-            result.update(direction_source="light_source_and_time_of_day", light_unit=light,
-                          sun_direction=[x, -y, z], **pair)
+            result.update(light_unit=light, sun_direction=[x, -y, z], **pair)
             return result
+    if not discs:
+        return result
     cos_angle, sun = max((sum(x*y for x, y in zip(direction, axis)), uid) for uid, axis in discs)
     if cos_angle >= math.cos(math.radians(2)):
         result.update(direction_source="light_source_and_sun_disc", light_unit=light,

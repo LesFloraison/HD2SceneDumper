@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import struct
 
+from asset_grading import BINDINGS as ASSET_GRADE_BINDINGS
 from lighting import resolve_sun
 from terrain_materials import _resource
 
@@ -90,8 +91,38 @@ _BINDINGS = {
         "ambient_diffuse_tint": (0xf3fc1488, 0x82c94d03),
         "material_wetness": (0x80c77fd8,),
     }),
+    "asset_color_grading": ("Asset Color Grading", _CORE + "asset_color_grading", ASSET_GRADE_BINDINGS),
     "exposure": ("Exposure", _CORE + "exposure", {
         "exposure": (0xa802f64c,),
+    }),
+    "parametric_color_grading": ("Parametric Color Grading", _CORE + "parametric_color_grading", {
+        "pcg_mixer_red_to_red": (0x1020d254,),
+        "pcg_midtones_balance": (0xa82e1e29,),
+        "pcg_temperature": (0x77bb8030,),
+        "pcg_mixer_red_to_blue": (0xf62798f6,),
+        "pcg_shadows_start": (0x49e5042a,),
+        "pcg_shadows_balance": (0x4d8e6001,),
+        "pcg_exposure": (0xe228780a,),
+        "pcg_mixer_green_to_red": (0x8984562f,),
+        "pcg_highlights_end": (0x5addb1a7,),
+        "pcg_saturation": (0x54cd1721,),
+        "pcg_contrast": (0xade37d90,),
+        "color_grading_enabled": (0x14047f68,),
+        "pcg_mixer_green_to_green": (0x460a8c06,),
+        "pcg_mixer_blue_to_green": (0xacddcc16,),
+        "pcg_midtones": (0x87b55d82, 0xf6800409),
+        "pcg_highlights": (0x85a6a055, 0xf493f9de),
+        "pcg_tint": (0xf9311dba,),
+        "color_grading_cloudy_new_math_enabled": (0xca89d8d5,),
+        "pcg_hue_shift": (0xa50146b3,),
+        "pcg_shadows": (0xc2b58653, 0xb380dfd8),
+        "pcg_mixer_green_to_blue": (0xba79078c,),
+        "pcg_mixer_blue_to_blue": (0x6bfe70c9,),
+        "pcg_mixer_blue_to_red": (0x98b23191,),
+        "pcg_mixer_red_to_green": (0x4364d5ad,),
+        "pcg_shadows_end": (0x52865c19,),
+        "pcg_highlights_start": (0xec84e150,),
+        "pcg_highlights_balance": (0x2df2bb04,),
     }),
     "auto_exposure": ("Auto Exposure", _CORE + "auto_exposure", {
         "exposure_drift_interval_shrink_amount": (0xcc96d0f7,),
@@ -248,6 +279,17 @@ def _fog_digest(props):
     return hashlib.sha256(blob).hexdigest()
 
 
+def _dynamic_schema(keys, entity):
+    verified = 0
+    for short, extra in _DYNAMIC_EXTRA.items():
+        expected = {key for ids in _BINDINGS[short][2].values() for key in ids}
+        expected |= extra | {_TEMPLATE, _NAME}
+        if keys.get((entity, short)) != expected:
+            return 0
+        verified += len(expected)
+    return verified
+
+
 def _fog_reference(result, keys):
     """Identify a dynamic contributor without inferring blend weights."""
     groups = result["components"]
@@ -275,14 +317,8 @@ def _fog_reference(result, keys):
         if not weather_match and not (len(fogs) == 2 and len(static) == 1
                                       and static[0]["entity"] != entity and not result["rejected"]):
             continue
-        verified = 0
-        for short, extra in _DYNAMIC_EXTRA.items():
-            expected = {key for ids in _BINDINGS[short][2].values() for key in ids}
-            expected |= extra | {_TEMPLATE, _NAME}
-            if keys.get((entity, short)) != expected:
-                break
-            verified += len(expected)
-        else:
+        verified = _dynamic_schema(keys, entity)
+        if verified:
             matches.append((entity, verified, weather_match))
     if len(matches) == 1:
         entity, verified, weather_match = matches[0]
@@ -302,6 +338,78 @@ def _number(x):
 
 def _vector(value, n):
     return isinstance(value, list) and len(value) == n and all(map(_number, value))
+
+
+def _valid_grade(values):
+    """Constrain CPU slider values before passing them to camera controls."""
+    if values.get("color_grading_enabled") is not True:
+        return False
+    for name, fields in _BINDINGS["parametric_color_grading"][2].items():
+        v = values.get(name)
+        if name.endswith("_enabled"):
+            if type(v) is not bool:
+                return False
+        elif len(fields) == 2:
+            if not _vector(v, 4) or min(v) < 0 or max(v) > 16:
+                return False
+        elif not _number(v):
+            return False
+        elif name in ("pcg_exposure", "pcg_contrast", "pcg_saturation"):
+            if not 0 <= v <= 8 or (name == "pcg_exposure" and not v):
+                return False
+        elif name.endswith("_balance") and abs(v) > 1:
+            return False
+        elif name.startswith("pcg_mixer_") and abs(v) > 4:
+            return False
+        elif abs(v) > 180:
+            return False
+    return all(0 <= values[p+"_start"] < values[p+"_end"] <= 1 for p in ("pcg_shadows", "pcg_highlights"))
+
+
+def _grading(result, keys):
+    """Identify planetary grades without blending in the two utility grades.
+
+    In build 25480438 all 35 properties of the three entities immediately
+    after shading_env_code_dynamic match the packaged *_day, *_sunset and
+    *_night entities in that order. The phase weights are an estimate based
+    on the observed time-of-day values, not a measured post-process LUT.
+    """
+    groups = result["components"]
+    tod = groups.get("time_of_day_utility", [])
+    anchors = [r["entity"] for r in groups.get("atmosphere", []) if _dynamic_schema(keys, r["entity"])]
+    if len(anchors) != 1 or len(tod) != 1:
+        return
+    sunset, night = (tod[0]["values"].get(k+"_amount") for k in ("sunset", "night"))
+    if not all(_number(x) and 0 <= x <= 1 for x in (sunset, night)):
+        return
+    kind = "parametric_color_grading"
+    expected = {k for fields in _BINDINGS[kind][2].values() for k in fields}
+    expected |= {_TEMPLATE, _NAME, 0x81ed7006, 0xc4edabd7, 0xc6fe5600}
+    entities = [anchors[0] + i for i in (1, 2, 3)]
+    if any(keys.get((entity, kind)) != expected for entity in entities):
+        return
+    rows = {r["entity"]: r["values"] for r in groups[kind]}
+    grades = [rows[entity] for entity in entities]
+    if not all(_valid_grade(row) for row in grades):
+        return
+    weights = [(1-sunset)*(1-night), sunset*(1-night), night]
+
+    def blend(xs):
+        return sum(x*w for x, w in zip(xs, weights))
+
+    values = {}
+    for name in _BINDINGS[kind][2]:
+        samples = [grade[name] for grade in grades]
+        if type(samples[0]) is bool:
+            if len(set(samples)) != 1:
+                return
+            values[name] = samples[0]
+        elif isinstance(samples[0], list):
+            values[name] = [blend(channel) for channel in zip(*samples)]
+        else:
+            values[name] = blend(samples)
+    result["grading"] = dict(approximate=True, entities=entities, phases=["day", "sunset", "night"],
+                             weights=weights, values=values)
 
 
 def _property(prop):
@@ -433,8 +541,9 @@ def _disc_angle(source, sun_unit, reference_axis, angular_size, evidence):
 
 def _sun(source, sun, result):
     rows = result["components"].get("time_of_day_utility", [])
-    paired = sun.get("direction_source") == "light_source_and_time_of_day"
-    if len(rows) != 1 or not (paired or sun.get("direction_source") == "light_source_and_sun_disc"):
+    origin = sun.get("direction_source")
+    from_axes = origin in ("light_source_and_time_of_day", "light_source_and_atmosphere")
+    if len(rows) != 1 or not (from_axes or origin == "light_source_and_sun_disc"):
         return
     values = rows[0]["values"]
     evidence = result["sun_evidence"] = dict(entity=rows[0]["entity"], direction_verified=False)
@@ -442,31 +551,53 @@ def _sun(source, sun, result):
         if key in values:
             error = _direction_error(sun.get("sun_direction"), values[key])
             evidence[key + "_error_degrees"] = error
-            if error is None or (not paired and error > 2):
+            if error is None or (not from_axes and error > 2):
                 return
     disc_reference = sun.get("sun_direction")
-    if paired:
+    if from_axes:
         # The actual light controls shadows, the flare controls the sky disc.
         flare = values.get("flare_light_direction")
-        disc_error = _direction_error(sun.get("disc_direction"), flare)
         light_error = evidence.get("atmosphere_light_direction_error_degrees")
-        evidence["disc_flare_error_degrees"] = disc_error
-        if disc_error is None or light_error is None or max(disc_error, light_error) > .001:
+        if light_error is None or light_error > .001 or flare is None:
             return
+        if "sun_unit" in sun:
+            disc_error = _direction_error(sun.get("disc_direction"), flare)
+            evidence["disc_flare_error_degrees"] = disc_error
+            if disc_error is None or disc_error > .001:
+                return
         disc_reference = [flare[0], -flare[1], flare[2]]
     if "sun_light_direction" not in values:
         return
     evidence["direction_verified"] = True
-    color = values.get("sun_light_color")
-    if _vector(color, 4) and min(color[:3]) >= 0 and max(color[:3]) > 0:
-        atmosphere = values.get("atmosphere_light_color")
-        evidence.update(rgb_key="0xed74c69c", rgb_w=color[3],
-                        matches_atmosphere_rgb=_vector(atmosphere, 4) and atmosphere[:3] == color[:3])
-        if not paired or evidence["matches_atmosphere_rgb"]:
-            result["sun_color_linear"] = color[:3]
-    diameter = _disc_angle(source, sun.get("sun_unit"), disc_reference, values.get("sun_angular_size"), evidence)
-    if diameter is not None:
-        result["sun_angular_diameter_degrees"] = diameter
+    if "sun_unit" in sun:
+        diameter = _disc_angle(source, sun["sun_unit"], disc_reference, values.get("sun_angular_size"), evidence)
+        if diameter is not None:
+            result["sun_angular_diameter_degrees"] = diameter
+    solar = sun.get("solar", True)
+    atmosphere = values.get("atmosphere_light_color")
+    color = values.get("sun_light_color") if solar else atmosphere
+    if not _vector(color, 4) or min(color[:3]) < 0 or max(color[:3]) <= 0:
+        return
+    evidence.update(solar=solar, rgb_key="0xed74c69c" if solar else "0x6e06bf4d", rgb_w=color[3])
+    if solar:
+        evidence["matches_atmosphere_rgb"] = _vector(atmosphere, 4) and atmosphere[:3] == color[:3]
+        if from_axes and not evidence["matches_atmosphere_rgb"]:
+            return
+        result["sun_color_linear"] = color[:3]
+    if not from_axes:
+        return
+    main = result["main_light"] = dict(direction=sun["sun_direction"], color_linear=color[:3], solar=solar)
+    if solar and "sun_unit" in sun:
+        if "sun_angular_diameter_degrees" in result:
+            main["angular_diameter_degrees"] = result["sun_angular_diameter_degrees"]
+            evidence["main_angle_source"] = "verified_solar_disc"
+    else:
+        # The selected light's size incorporates phase for a reflecting
+        # body. No geometric disc check is possible for this effective size.
+        radius = values.get("lightsource_angular_size")
+        if _number(radius) and 0 < radius < math.pi * 500:
+            main["angular_diameter_degrees"] = math.degrees(2*radius/1000)
+            evidence["main_angle_source"] = "lightsource_angular_size"
 
 
 def resolve_environment(source, sun):
@@ -484,6 +615,7 @@ def resolve_environment(source, sun):
     result = dict(source=snapshot["source"], blend_weights_verified=False, final_render_verified=False,
                   absolute_photometry_verified=False, components={}, mappings={}, rejected=0,
                   units=dict(sun_color_linear="linear RGB in renderer units, lux conversion unknown",
+                             main_light="UE ray, linear RGB in renderer units, optional angular diameter in degrees",
                              sun_angular_diameter_degrees="degrees, checked against sun geometry",
                              light_directions="game XYZ unit vectors, negate Y for UE",
                              fog_parameters="scale height in m, height offset in m, dimensionless density",
@@ -511,6 +643,7 @@ def resolve_environment(source, sun):
         except (ValueError, AttributeError, KeyError, TypeError, OverflowError):
             result["rejected"] += 1
     _fog_reference(result, keys)
+    _grading(result, keys)
     if isinstance(sun, dict):
         _sun(source, sun, result)
     return result

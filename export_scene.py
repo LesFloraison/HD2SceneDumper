@@ -25,6 +25,7 @@ from glb import Model, convert_model, normalize
 from ground_blend import plan_arrays, prepare_blend
 from helpers import classify
 from environment_settings import resolve_lighting
+from scene_lighting import configure_lighting
 from mod.read_nodes import read_nodes
 from terrain_shading import apply_shading
 
@@ -273,23 +274,11 @@ def prepare(scene, source, folder, cfg, report, level):
         logging.exception("Optional node tables failed validation")
         report["node_capture"] = None
         report["node_capture_error"] = str(exc)
-    report["lighting"], environment = resolve_lighting(source, scene)
-    if report["lighting"].get("sun_direction"):
-        result["sun_direction"] = report["lighting"]["sun_direction"]
-    report["environment"] = environment
-    if "sun_color_linear" in environment:
-        rgb = environment["sun_color_linear"]
-        result["sun_rgb"] = [v / max(rgb) for v in rgb]
-    if "sun_angular_diameter_degrees" in environment:
-        result["sun_angle"] = environment["sun_angular_diameter_degrees"]
-    components = environment.get("components", {})
-    sky = components.get("atmosphere", [])
-    if len(sky) == 1 and sky[0]["values"].get("atmosphere_enabled") is True and sky[0].get("scattering"):
-        result["atmosphere"] = sky[0]["scattering"]
-    for fog in components.get("fog", []):
-        if (fog["entity"] == environment.get("fog_reference_entity") and fog.get("height_fog_ue")
-                and fog["values"].get("fog_enabled") is True and fog["values"].get("fog_color")):
-            result["fog"] = dict(**fog["height_fog_ue"], color=fog["values"]["fog_color"][:3])
+    report["lighting"], report["environment"] = resolve_lighting(source, scene)
+    configure_lighting(result, report)
+    if "clouds" in result:
+        from cloud_rendering import bind_cloud_pattern
+        bind_cloud_pattern(result["clouds"], report["environment"], cfg, ROOT/".cache"/"terrain", folder)
     view = camera(scene.get("camera"))
     if view:
         result["camera"] = view
@@ -345,14 +334,10 @@ def prepare(scene, source, folder, cfg, report, level):
     if generated and scene["terrain"]:
         from planet_materials import prepare_planet_materials
         planet = prepare_planet_materials(source, cfg, ROOT/".cache"/"models", resolved, rocks, report)
-    from arctic_weather import resolve_weathering, daylight_preview
+    from arctic_weather import resolve_weathering
     weather = resolve_weathering(source, cfg, ROOT/".cache"/"terrain", report)
     if weather and rocks:
         rocks["weather"] = weather
-        colors = daylight_preview(components, result)
-        if colors:
-            result["sky_colors"] = report["lighting"]["sky_colors_preview"] = colors
-            result["fog"]["color"] = colors["fog_color"]
     from speedtree_materials import prepare_snow_scatter, bind_snow_scatter
     snow = prepare_snow_scatter(source, cfg, ROOT/".cache"/"terrain", report)
     if snow and rocks and report.get("rock_binding", {}).get("planet") == "arctic":
@@ -362,6 +347,8 @@ def prepare(scene, source, folder, cfg, report, level):
         if zone and "arctic_weathering" in report:
             report["arctic_weathering"]["rock_zone_snow_weight"] = "inferred"
     report.update(rock_overridden_instances=0, rock_parameter_instances=0, unresolved_rocks=[])
+    from asset_grading import mesh_grades
+    grades = mesh_grades(report)
     bindings = {}
     if generated:
         from city_road_import import bake_road_mesh
@@ -380,6 +367,12 @@ def prepare(scene, source, folder, cfg, report, level):
             report["bindings_error"] = str(exc)
         report["unit_bind_resources"] = len(bindings)
     if nodes is not None:
+        from local_lights import build_local_lights
+        lights, stats = build_local_lights(scene, nodes, bindings)
+        report["lighting"]["local_lights"] = stats
+        if lights:
+            from scene_lighting import local_light_preview
+            result["local_lights"] = local_light_preview(lights, result.get("sky_colors", {}))
         from pose_groups import partition, record_partition
         from mesh_visibility import visibility_rows, extra_display_parts
         from skinned_parts import skin_candidate, compile_skin, bake_skin, skin_links
@@ -433,7 +426,7 @@ def prepare(scene, source, folder, cfg, report, level):
                 for asset, members, poses in batches:
                     transforms = positions(poses) if kind == "unit" else foliage(matches)
                     item = convert_model(path, kind, asset, folder, rocks, model=model, part_names=members,
-                                         planet=planet)
+                                         planet=planet, grades=grades)
                     if generated and kind == "unit" and resource not in helpers:
                         transforms = bake_road_mesh(item, units[resource], transforms, model, folder,
                                                     report, partitioned=bool(predicted))
@@ -493,7 +486,8 @@ def prepare(scene, source, folder, cfg, report, level):
                     # The game can draw its solar disc several degrees away
                     # from the light axis. Suppress UE's additional disc only
                     # if the matched emissive sphere actually made it through.
-                    if ("sun_angle" in result and resource == "0xe6beed40eb8deb78"
+                    if ("sun_angle" in result and not result.get("suppress_sun_disc")
+                            and resource == "0xe6beed40eb8deb78"
                             and all(m["source"] == "sun_disc" and max(m.get("emissive", [0])) > 0
                                     for m in item["materials"])
                             and any(u["id"] == report["lighting"].get("sun_unit")
@@ -524,6 +518,8 @@ def prepare(scene, source, folder, cfg, report, level):
                and (not item.get("masked_rows") or len(item["masked_rows"])*64 < Path(item["instances"]).stat().st_size)
                for m in item["materials"]]
     report["visible_material_slots"] = len(visible)
+    report["graded_mesh_slots"] = sum(bool(m.get("color_grade") or m.get("rock", {}).get("color_grade"))
+                                      for m in visible)
     report["averaged_palette_slots"] = sum(m.get("colony", {}).get("palette_selection") == "column_mean"
                                            for m in visible)
     report["static_emissive_slots"] = sum("emissive" in m for m in visible)
@@ -545,7 +541,7 @@ def prepare(scene, source, folder, cfg, report, level):
     return result
 
 
-def unreal(cfg, job, verify):
+def unreal(cfg, job, verify, *, apply_reference=False):
     exe = cfg["engine"]/"Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
     project = ROOT/"UE/SceneDumper.uproject"
     cmd = [str(exe), str(project), "-run=ImportScene", "-Job="+str(job), "-unattended",
@@ -553,7 +549,9 @@ def unreal(cfg, job, verify):
            "-stdout", "-FullStdOutLogOutput", "-NoCrashDialog", "-NoLogTimes", "-NoLiveCoding"]
     if verify:
         cmd.append("-Verify")
-    log = job.parent / ("verify.log" if verify else "import.log")
+    if apply_reference:
+        cmd.append("-ApplyReference")
+    log = job.parent / ("apply-reference.log" if apply_reference else "verify.log" if verify else "import.log")
     with log.open("wb") as stream:
         ret = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -581,13 +579,59 @@ def queue():
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _match_reference(cfg, folder, data, report, output):
+    """Only called for a map newly created under the conversion lock."""
+    from reference_alignment import match_reference
+    lighting = report.get("lighting", {})
+    try:
+        metrics = match_reference(cfg, ROOT, folder, data)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError,
+            SyntaxError, Image.DecompressionBombError, subprocess.SubprocessError) as exc:
+        logging.warning("Skipping optional reference calibration: %s", exc)
+        metrics = dict(status="skipped", reason=str(exc))
+    if not metrics:
+        return
+    lighting["reference"] = metrics
+    if metrics["status"] != "accepted":
+        return
+    # Render probes never save. Apply only after validation in both tile sets.
+    # Preserve the original until the reloaded level has passed the normal audit.
+    baseline = folder/"unmatched.umap.bak"
+    job = folder/"job.json"
+    original = data["sky_colors"]
+    try:
+        shutil.copyfile(output, baseline)
+    except OSError as exc:
+        metrics.update(status="skipped", reason=str(exc))
+        return
+    try:
+        data["sky_colors"] = dict(original, gain=metrics["gain"], baseline_gain=original["gain"],
+                                  highlight_gain=metrics["highlight_gain"])
+        write(job, data)
+        unreal(cfg, job, False, apply_reference=True)
+        unreal(cfg, job, True)
+        lighting["sky_colors_preview"] = data["sky_colors"]
+        metrics["status"] = "applied"
+    except (RuntimeError, OSError) as exc:
+        logging.warning("Restoring uncalibrated import: %s", exc)
+        baseline.replace(output)
+        data["sky_colors"] = original
+        write(job, data)
+        metrics.update(status="restored", reason=str(exc))
+    else:
+        with contextlib.suppress(OSError):
+            baseline.unlink()
+        return True
+
+
 def finish_import(cfg, folder, report):
     """Import an already decoded job while the caller holds the conversion lock."""
     level = report["level"]
     job = folder / "job.json"
     if not re.fullmatch(r"(?:Mission|Test)_[a-zA-Z0-9_]+", level) or folder.name != level:
         raise ValueError("Invalid prepared scene path")
-    if read(job)["folder"] != "/Game/Captures/" + level:
+    data = read(job)
+    if data["folder"] != "/Game/Captures/" + level:
         raise ValueError("Job output doesn't match its level")
     output = ROOT/"UE"/"Content"/"Captures"/level/"Scene.umap"
     if output.exists():
@@ -599,9 +643,15 @@ def finish_import(cfg, folder, report):
         unreal(cfg, job, False)
         if not output.is_file():
             raise RuntimeError("Unreal did not write Scene.umap")
+        calibrated = False
+        if level.startswith("Mission_") and data.get("sky_colors", {}).get("model") == "captured_surface_v1":
+            report.update(status="matching_reference", map=str(output))
+            write(status, report)
+            calibrated = _match_reference(cfg, folder, data, report, output)
         report.update(status="verifying", map=str(output))
         write(status, report)
-        unreal(cfg, job, True)
+        if not calibrated:
+            unreal(cfg, job, True)
         report.update(status="verified_import", verified=True)
         logging.info("Verified saved level %s", output)
     except Exception as exc:

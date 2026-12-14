@@ -47,7 +47,7 @@ do {
         $status += ' ' + (Get-Content -LiteralPath "$Capture\export.log" -Tail 1)
     }
     if ($previous -ne $status) { Write-Host "$($report.level)  $status"; $previous = $status }
-    if (!$Wait -or $phase -notin @('queued','decoding','checking','importing','verifying')) { break }
+    if (!$Wait -or $phase -notin @('queued','decoding','checking','importing','matching_reference','verifying')) { break }
     Start-Sleep -Seconds 3
 } while ($true)
 if (!$report.verified) { throw "Export state is $($report.status). Check $Capture\export.log" }
@@ -76,8 +76,15 @@ if ((Split-Path -Leaf $Capture) -eq $report.level -and (Test-Path -LiteralPath "
     $dir = $Capture
 }
 $preview = Get-ChildItem -LiteralPath $dir -Filter '*-editor.log' -File
-if ($preview -and (($preview | Select-String -Pattern 'Failed to compile Material|: Error:|err0r X\d+' -Quiet) -contains $true)) {
+if ($preview -and (($preview | Select-String -Pattern 'Failed to compile Material|: Error:|error X\d+' -Quiet) -contains $true)) {
     Write-Warning 'A viewport render reported errors. Check the editor logs in the conversion folder.'
+}
+if ($report.lighting.sky_colors_preview.model -eq 'captured_surface_v1') {
+    $light = $report.lighting
+    Write-Host "F9 environment: night weight $($light.sky_colors_preview.night_amount), clouds $($light.clouds_preview.layout_source), reference $($light.reference.status)."
+    if ($light.local_lights) {
+        Write-Host "Estimated local lights: $($light.local_lights.point) point, $($light.local_lights.spot) spot."
+    }
 }
 Write-Host "Full visual fidelity is unverified. See $dir\report.json"
 if ($Check) { Write-Output $report.map; return }

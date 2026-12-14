@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from arctic_weather import _BINDING, _NAMES, bindings, bind_cover, sky_colors, daylight_preview
+from arctic_weather import _BINDING, _NAMES, bindings, bind_cover
 from glb import Model
 from terrain_materials import _resource
 
@@ -63,31 +63,6 @@ class ArcticWeatherTests(unittest.TestCase):
         self.assertNotIn("dirt", rock["cover"])
         self.assertEqual(rock["cover"]["zone"], "zone.png")
         self.assertEqual(rock["cover"]["coverage_multiplier"], .1)
-
-    def test_daylight_calibration_does_not_modify_night_or_eclipse(self):
-        sky = dict(entity=1, values=dict(rayleigh_tint_hax=[1., 1.5, 2.4]))
-        light = dict(entity=1, values=dict(ambient_diffuse_tint=[.31, .64, 1, 1]))
-        tod = dict(night_amount=0, sun_eclipsed_amount=0)
-        comp = dict(atmosphere=[sky], global_lighting=[light], time_of_day_utility=[dict(values=tod)])
-        job = dict(atmosphere={}, sun_rgb=[1, .75, .5], sun_direction=[.8, 0, -.6], fog=dict(color=[.7, .8, 1]))
-        self.assertTrue(daylight_preview(comp, job)["approximate"])
-        self.assertEqual(job["fog"]["color"], [.7, .8, 1])
-        self.assertIsNone(daylight_preview(comp, job | dict(sun_direction=[1, 0, 0])))
-        for key in tod:
-            tod[key] = .5
-            self.assertIsNone(daylight_preview(comp, job))
-            tod[key] = 0
-
-    def test_sky_colors_require_matching_entities(self):
-        sky = dict(entity=1, values=dict(rayleigh_tint_hax=[1., 1.5, 2.4]))
-        light = dict(entity=1, values=dict(ambient_diffuse_tint=[.31, .64, 1, 2]))
-        comp = dict(atmosphere=[sky], global_lighting=[light])
-        self.assertEqual(sky_colors(comp), dict(diffuse=[.31, .64, 1], sky=[1., 1.5, 2.4]))
-        light["entity"] = 2
-        self.assertIsNone(sky_colors(comp))
-        light["entity"] = 1
-        light["values"]["ambient_diffuse_tint"][0] = float("nan")
-        self.assertIsNone(sky_colors(comp))
 
     def test_lamp_uses_only_verified_linear_map_and_untoggled_uvs(self):
         model = SimpleNamespace(doc=dict(textures=[dict(source=0)], images=[dict(name="0xe1a06f51bcf1f84b")]),

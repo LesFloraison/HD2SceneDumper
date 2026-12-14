@@ -24,6 +24,9 @@ static bool capture_terrain(const wchar_t *, const HfApi *, HfMod *, bool &) { r
 #include "terrain.h"
 #include "water.h"
 #include "environment.h"
+#if !defined(HD2_GENERATE)
+#include "reference.h"
+#endif
 #endif
 
 namespace hd2snap {
@@ -33,7 +36,7 @@ constexpr uint32_t max_slots = 1u << 22;
 constexpr char game_build[] = "25480438";
 
 struct Unit {
-    uint32_t id, meshes, terrains, nodes, level;
+    uint32_t id, meshes, terrains, nodes, level, lights;
     uint64_t hash, name;
     Matrix pose;
 };
@@ -42,6 +45,7 @@ struct Snapshot {
     Matrix camera{};
     uint32_t world_count = 0, registry_count = 0, invalid = 0, other_world = 0, no_pose = 0;
     bool camera_ok = false, terrain = false, nodes_saved = false;
+    bool light_count_available = false;
     std::vector<Unit> units, unplaced;
 };
 
@@ -141,6 +145,7 @@ static Snapshot read_world(HfMod *mod) {
     const auto pose = table.get(hf_fn_UnitWorldPose, 0x90, 0x1FD220);
     const auto nodes = table.get(hf_fn_UnitNumSceneGraphItems, 0x4F8, 0x2047B0);
     const auto meshes = table.get(hf_fn_UnitNumMeshes, 0x1A8, 0x200CD0);
+    const auto lights = table.get(hf_fn_UnitNumLights, 0x580, 0x204CF0);
     const auto terrains = table.get(hf_fn_UnitNumTerrains, 0x450, 0x203DD0);
     const auto unit_id = table.get(hf_fn_UnitId, 0x728, 0x1FEED0);
     const auto unit_level = table.get(hf_fn_UnitLevel, 0x710, 0x1FEE50);
@@ -154,6 +159,7 @@ static Snapshot read_world(HfMod *mod) {
     if (!world) throw std::runtime_error("No main world yet");
 
     Snapshot snap;
+    snap.light_count_available = lights != nullptr;
     // Offsets below are documented in SDK 20 hellforge_functions.h under MainWorld,
     // WorldSpawnUnit and WorldDestroyUnit. Refuse a different build at mod init.
     if (api->read(world + 0x2305B8, &snap.world_count, sizeof(snap.world_count)) ||
@@ -202,6 +208,9 @@ static Snapshot read_world(HfMod *mod) {
         unit.nodes = nodes(handle);
         unit.hash = resource(handle);
         unit.meshes = meshes(handle);
+        // The SDK exposes the count but no per-light getter. Do not infer
+        // enablement or a live intensity from this count.
+        if (lights) unit.lights = lights(handle);
         unit.terrains = terrains(handle);
         if (!levels.empty()) {
             const auto it = levels.find(reinterpret_cast<uintptr_t>(unit_level(handle)));
@@ -246,7 +255,7 @@ static void publish(const Snapshot &s, const fs::path &dir, const fs::path &logs
     out.open(temp, std::ios::binary);
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10) << std::boolalpha;
-    out << "{\"version\":1,\"build\":\"" << game_build << "\",\"mod_version\":\"0.2.0\",\"test_only\":" << test
+    out << "{\"version\":1,\"build\":\"" << game_build << "\",\"mod_version\":\"0.3.0\",\"test_only\":" << test
         << ",\"game_state\":" << state << ",\"landed_event\":" << landed
         << ",\"world_count\":" << s.world_count << ",\"registry_count\":" << s.registry_count
         << ",\"skipped\":{\"invalid\":" << s.invalid << ",\"other_world\":" << s.other_world
@@ -278,8 +287,9 @@ static void publish(const Snapshot &s, const fs::path &dir, const fs::path &logs
         out << "\n{\"id\":" << u.id << std::hex << std::setfill('0')
             << ",\"hash\":\"0x" << std::setw(16) << u.hash
             << "\",\"unit_id\":\"0x" << std::setw(16) << u.name << std::dec
-            << "\",\"meshes\":" << u.meshes << ",\"terrains\":" << u.terrains
-            << ",\"nodes\":" << u.nodes << ",\"level\":" << u.level << ",\"pose\":";
+            << "\",\"meshes\":" << u.meshes << ",\"terrains\":" << u.terrains;
+        if (s.light_count_available) out << ",\"lights\":" << u.lights;
+        out << ",\"nodes\":" << u.nodes << ",\"level\":" << u.level << ",\"pose\":";
         matrix(out, u.pose);
         out << '}';
     }
@@ -291,6 +301,12 @@ static void publish(const Snapshot &s, const fs::path &dir, const fs::path &logs
 
 static void capture(HfMod *mod, uint32_t state, bool test) {
     const auto api = HF_API(mod);
+#if !defined(HD2_TEST) && !defined(HD2_GENERATE)
+    LARGE_INTEGER trigger{};
+    QueryPerformanceCounter(&trigger);
+    const auto window = GetForegroundWindow();
+    hd2_reference::Capture reference;
+#endif
     api->set_status(mod, "Capturing scene...");
 #if !defined(HD2_TEST)
     if (test) hd2_terrain::probe(api, mod);
@@ -298,6 +314,19 @@ static void capture(HfMod *mod, uint32_t state, bool test) {
     auto snap = read_world(mod);
     bool terrain_complete = false;
     const auto dir = new_directory(context.folder);
+#if !defined(HD2_TEST) && !defined(HD2_GENERATE)
+    if (!test) reference.start(dir, window, trigger);
+#endif
+#if !defined(HD2_TEST)
+    // Sample shading before terrain/scatter reconstruction can take seconds.
+    if (!test) {
+        try {
+            hd2_environment::capture(dir, api, mod);
+        } catch (const std::exception &e) {
+            api->log(mod, "Environment capture failed: %s", e.what());
+        }
+    }
+#endif
     try {
         capture_nodes(mod, snap, dir);
         snap.nodes_saved = true;
@@ -316,11 +345,14 @@ static void capture(HfMod *mod, uint32_t state, bool test) {
         } catch (const std::exception &e) {
             api->log(mod, "Water capture failed: %s", e.what());
         }
+#if !defined(HD2_GENERATE)
         try {
-            hd2_environment::capture(dir, api, mod);
+            reference.publish(dir);
+            api->log(mod, "Window reference: %s (%ld)", reference.result.status, reference.result.error);
         } catch (const std::exception &e) {
-            api->log(mod, "Environment capture failed: %s", e.what());
+            api->log(mod, "Reference report failed: %s", e.what());
         }
+#endif
 #endif
     }
     const char *logs = api->logs_folder(mod);

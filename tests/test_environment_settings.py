@@ -140,9 +140,52 @@ class EnvironmentSettingsTest(unittest.TestCase):
         self.assertTrue(env["sun_evidence"]["direction_verified"])
         self.assertEqual(env["sun_color_linear"], [61., 46., 34.])
         self.assertAlmostEqual(env["sun_angular_diameter_degrees"], 2*math.degrees(math.asin(.03)))
+        self.assertTrue(env["main_light"]["solar"])
+        self.assertEqual(env["main_light"]["color_linear"], env["sun_color_linear"])
+        self.assertEqual(env["main_light"]["angular_diameter_degrees"], env["sun_angular_diameter_degrees"])
         self.tod["properties"][5]["value"] = [60., 45., 32.]
         self.write_capture(self.tod)
         self.assertNotIn("sun_color_linear", resolve_lighting(self.root, self.scene)[1])
+
+    def test_night_uses_selected_radiance_and_effective_size_separately_from_sun(self):
+        self.tod["properties"][1]["value"] = [1, 0, 0]
+        self.tod["properties"][3]["value"] = [0, 0, 0]
+        self.tod["properties"][5]["value"] = [.75, 1.25, 2.5]
+        self.tod["properties"].extend([prop("38d1e6ad", [1, 0, 0]), prop("1f0129a7", 1),
+                                        prop("a4aabbae", .5)])
+        self.scene["units"][1]["pose"][12:15] = [-1000, 0, 0]
+        self.write_capture(self.tod)
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertEqual(light["sun_unit"], 16)
+        self.assertEqual(light["disc_direction"], [1, 0, 0])
+        self.assertNotIn("sun_color_linear", env)
+        self.assertAlmostEqual(env["sun_angular_diameter_degrees"], 2*math.degrees(math.asin(.03)))
+        main = env["main_light"]
+        self.assertFalse(main["solar"])
+        self.assertEqual(main["color_linear"], [.75, 1.25, 2.5])
+        self.assertEqual(main["direction"], [0, .8, -.6])
+        self.assertAlmostEqual(main["angular_diameter_degrees"], math.degrees(.001))
+        self.assertEqual(env["sun_evidence"]["main_angle_source"], "lightsource_angular_size")
+        self.tod["properties"][-1]["value"] = -1
+        self.scene["units"].pop()
+        self.write_capture(self.tod)
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertNotIn("sun_unit", light)
+        self.assertNotIn("angular_diameter_degrees", env["main_light"])
+        self.assertNotIn("sun_angular_diameter_degrees", env)
+
+    def test_daytime_without_a_sphere_needs_color_and_axis_agreement(self):
+        self.sunset()
+        self.scene["units"].pop()
+        self.write_capture(self.tod)
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertEqual(light["direction_source"], "light_source_and_atmosphere")
+        self.assertTrue(env["main_light"]["solar"])
+        self.assertNotIn("sun_unit", light)
+        self.assertNotIn("sun_angular_diameter_degrees", env)
+        self.tod["properties"][5]["value"] = [1, 2, 3]
+        self.write_capture(self.tod)
+        self.assertNotIn("main_light", resolve_lighting(self.root, self.scene)[1])
 
     def test_sunset_requires_corroborated_atmosphere_flare_and_midpoint(self):
         self.sunset()
@@ -219,6 +262,50 @@ class EnvironmentSettingsTest(unittest.TestCase):
             properties = [prop(f"{k:08x}", overrides.get(k, 1)) for k in sorted(keys)]
             rows.append(component(name, path, 51, prop("31545b46", name), *properties))
         return weather, rows
+
+    def test_planet_grading_orders_verified_entities_and_interpolates_once(self):
+        name, path, bindings = _BINDINGS["parametric_color_grading"]
+        self.assertEqual(len(bindings), 27)
+        self.assertEqual(bindings["pcg_saturation"], (0x54cd1721,))
+        self.assertEqual(bindings["pcg_midtones"], (0x87b55d82, 0xf6800409))
+        self.tod["properties"].extend([prop("5a6159d3", .5), prop("1f0129a7", .25)])
+        _, rows = self.dynamic_fog()
+
+        def grade(entity, exposure):
+            fields = [prop("31545b46", name), prop("81ed7006", 1), prop("c4edabd7", 1), prop("c6fe5600", 1)]
+            for key, ids in bindings.items():
+                value = 0 if key.endswith("_start") else 1
+                if key.endswith("_enabled"):
+                    value = True
+                if key == "pcg_exposure":
+                    value = exposure
+                if len(ids) == 2:
+                    value = [exposure, 1, .5]
+                    fields.append(prop(f"{ids[1]:08x}", 1))
+                fields.append(prop(f"{ids[0]:08x}", value))
+            return component(name, path, entity, *fields)
+
+        day, sunset, night = grade(52, 1), grade(53, 2), grade(54, .5)
+        base = [*rows, self.tod, grade(45, 5), grade(46, 6), night, day]
+        result = self.decode(*base, sunset)
+        self.assertEqual(len(result["components"]["parametric_color_grading"]), 5)
+        grading = result["grading"]
+        self.assertTrue(grading["approximate"])
+        self.assertEqual(grading["entities"], [52, 53, 54])
+        self.assertEqual(grading["weights"], [.375, .375, .25])
+        self.assertEqual(grading["values"]["pcg_exposure"], 1.25)
+        self.assertEqual(grading["values"]["pcg_midtones"], [1.25, 1, .5, 1])
+        self.assertIs(grading["values"]["color_grading_enabled"], True)
+        for additions in ([], [grade(55, 2)], [grade(53, -1)], [sunset, sunset],
+                          [dict(sunset, properties=sunset["properties"][:-1])], [sunset, self.tod]):
+            self.assertNotIn("grading", self.decode(*base, *additions))
+        for key, value in (("14047f68", False), ("ca89d8d5", False), ("f9311dba", 1.e30),
+                           ("87b55d82", [-1, 1, 1]), ("a82e1e29", "invalid")):
+            invalid = grade(53, 2)
+            next(p for p in invalid["properties"] if p["key"] == "0x"+key).update(prop(key, value))
+            self.assertNotIn("grading", self.decode(*base, invalid))
+        self.tod["properties"][-1]["value"] = 1.01
+        self.assertNotIn("grading", self.decode(*base, sunset))
 
     def test_weather_reference_requires_coowned_templates_and_matching_color(self):
         weather, rows = self.dynamic_fog()
