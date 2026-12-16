@@ -34,6 +34,10 @@ class TerrainMaterialsTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        self.config = root / "build" / "independent-config"
+        config = patch.object(tm, "_CONFIG", self.config)
+        config.start()
+        self.addCleanup(config.stop)
         self.game = root / "HF" / "game"
         (self.game / "data").mkdir(parents=True)
         self.fd = root / "filediver.exe"
@@ -103,6 +107,28 @@ class TerrainMaterialsTest(unittest.TestCase):
         with self.assertLogs("terrain_materials", level="WARNING"):
             chosen = dict(tm._select(self.catalogue, {}, terrain, self.game))
         self.assertEqual(chosen, {"deciduous_planet_generic_projector": "loaded"})
+
+    def test_capture_rules_precedence_and_build(self):
+        plants = [{"speedtree_id": f"0x{i:016x}", "rules": [{"filter": 0}]} for i in range(3)]
+        terrain = {"species": [{"id": p["speedtree_id"]} for p in plants]}
+        biome = {"zones": {"default": {"zone_hash": "0x5", "species": plants}}}
+        scene = {"build": "25480438"}
+
+        def write_rules(directory, name):
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "all_biomes_scatter_rules.json"
+            path.write_text(json.dumps({"build": 25480438, "biomes": {name: biome}}), encoding="utf-8")
+            return path
+
+        write_rules(self.game.parent.parent / "HF_analysis" / "out", "moor")
+        self.assertEqual(tm._biome(scene, terrain, self.game), "moor")
+        write_rules(self.config, "deciduous")
+        self.assertEqual(tm._biome(scene, terrain, self.game), "deciduous")
+        custom = write_rules(self.cache, "coniferous")
+        self.assertEqual(tm._biome(scene, terrain, self.game, scatter_rules=custom), "coniferous")
+        with self.assertLogs("terrain_materials", level="WARNING"):
+            self.assertIsNone(tm._biome({"build": 24826606}, terrain, self.game))
+            self.assertIsNone(tm._biome(scene, terrain, self.game, scatter_rules=self.cache / "missing.json"))
 
     def test_full_binding_and_approximation_flags(self):
         with patch.object(tm, "_catalogue", return_value=self.catalogue), \

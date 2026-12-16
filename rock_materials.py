@@ -15,7 +15,7 @@ from glb import write_png
 from terrain_materials import _pattern, _resource, _run
 
 
-def binding(layers, catalogue, source=None, game=None):
+def binding(layers, catalogue, source=None, game=None, *, scatter_rules=None, build=None):
     # A specific projector can be loaded even when none of its terrain
     # slots have a positive weight in this mission.
     terrain = {}
@@ -53,10 +53,11 @@ def binding(layers, catalogue, source=None, game=None):
             biome = terrain.get("biome")
             if not biome and game and terrain.get("species"):
                 from terrain_materials import _biome
-                biome = _biome({}, terrain, game)
+                biome = _biome({"build": build}, terrain, game, scatter_rules=scatter_rules)
             if biome in options:
                 return biome, options[biome]
-            logging.warning("Ambiguous rock texture override for %s", sorted(names))
+            logging.warning("Ambiguous rock texture override for %s (biome=%s, candidates=%s)",
+                            sorted(names), biome, sorted(options))
             return None, None
         name = next(iter(names)).removesuffix(suffix)
         key = name if name in options else min(options)
@@ -92,7 +93,8 @@ def resolve_rocks(root, cfg, folder, report):
         return {}
     try:
         catalogue = json.loads((root / "rock_overrides.json").read_text(encoding="utf-8-sig"))["planets"]
-        planet, row = binding(report["terrain_materials"], catalogue, folder.parent, cfg["game"])
+        planet, row = binding(report["terrain_materials"], catalogue, folder.parent, cfg["game"],
+                              scatter_rules=cfg.get("scatter_rules"), build=report.get("build"))
         if not row:
             return {}
         game, fd = cfg["game"], cfg["filediver"]

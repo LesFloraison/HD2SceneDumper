@@ -14,10 +14,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from assets import _cache_version
+from generation_scatter_tables import scatter_rules_path
 from stingray_hash import id_string64
 
 
 _LOG = logging.getLogger(__name__)
+_CONFIG = Path(__file__).resolve().parent / "build" / "independent-config"
 _PROJECTORS = "content/env_shared/assets/terrain_projectors/"
 _MISSING = "0xc91688bd05dc6ff1"  # m_missing_terrain, assigned to unused slots
 _SHADING_SCALARS = {
@@ -316,10 +318,13 @@ def _mission_planet(scene, game):
         return None
 
 
-def _biome(scene, terrain, game):
+def _biome(scene, terrain, game, *, scatter_rules=None):
     """Estimate missing context only. The campaign index is not a projector ID."""
     if terrain.get("biome"):
         return terrain["biome"]
+    observed = {sp["id"].lower() for sp in terrain.get("species", []) if sp.get("id")}
+    if len(observed) < 3:
+        return None
     analysis = game.parent.parent / "HF_analysis" / "out"
     index = _mission_planet(scene, game)
     hint = None
@@ -338,11 +343,12 @@ def _biome(scene, terrain, game):
                     break
     except (OSError, ValueError, KeyError):
         pass
-    observed = {sp["id"].lower() for sp in terrain.get("species", []) if sp.get("id")}
-    if len(observed) < 3:
-        return None
+    path = scatter_rules_path(_CONFIG, {"game": game, "scatter_rules": scatter_rules})
     try:
-        rules = json.loads((analysis / "all_biomes_scatter_rules.json").read_text(encoding="utf-8"))
+        rules = json.loads(path.read_text(encoding="utf-8-sig"))
+        if rules.get("build") and scene.get("build") and str(rules["build"]) != str(scene["build"]):
+            _LOG.warning("Scatter rules %s are for build %s, capture is %s", path, rules["build"], scene["build"])
+            return None
         scores = {}
         for name, record in rules["biomes"].items():
             active = [zone for zone in record["zones"].values()
@@ -358,11 +364,12 @@ def _biome(scene, terrain, game):
             return hint
         winners = [name for name, score in scores.items() if best - score < 0.05]
         return winners[0] if len(winners) == 1 else None
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        _LOG.warning("Cannot infer biome from scatter rules %s: %s", path, exc)
         return None
 
 
-def _select(catalogue, scene, terrain, game):
+def _select(catalogue, scene, terrain, game, *, scatter_rules=None):
     live = {u.get("hash") for field in ("units", "unplaced") for u in scene.get(field, [])}
     present = {name for name in catalogue if _resource(_PROJECTORS + name) in live}
     loaded = set(terrain.get("projectors", []))
@@ -371,7 +378,7 @@ def _select(catalogue, scene, terrain, game):
     if unknown:
         _LOG.warning("Unknown terrain projectors: %s", sorted(unknown))
     hints = set()
-    biome = _biome(scene, terrain, game)
+    biome = _biome(scene, terrain, game, scatter_rules=scatter_rules)
     if biome:
         biome = {"primordial_blue": "primordial", "primordial_purple": "primordial",
                  "superearth": "super_earth"}.get(biome, biome)
@@ -450,7 +457,7 @@ def _snow_layer(row, snow, root):
 
 
 def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
-                    cache: Path, source: Path | None = None) -> dict[int, dict]:
+                    cache: Path, source: Path | None = None, *, scatter_rules=None) -> dict[int, dict]:
     """Resolve terrain layer IDs to PNGs, repeat rates and identification evidence.
 
     'verified' refers to the projector/slot/material binding, not shader equivalence.
@@ -472,7 +479,7 @@ def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
         legacy = str(scene.get("build")) == "24826606"
         active = set(terrain.get("active_slots", []))
         ambiguous = set()
-        for name, reason in _select(catalogue, scene, terrain, game):
+        for name, reason in _select(catalogue, scene, terrain, game, scatter_rules=scatter_rules):
             for slot, row in catalogue[name].items():
                 layer = row.get("material_index") if legacy else int(slot)
                 if not layer or (active and layer not in active):

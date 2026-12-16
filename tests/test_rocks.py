@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -25,6 +26,28 @@ class RockTest(unittest.TestCase):
         layer = dict(verified=True,projector="deciduous_planet_specific_projector")
         with self.assertLogs(level="WARNING"):
             self.assertEqual(binding({9:layer},CATALOGUE["planets"]), (None,None))
+
+    def test_shared_projector_uses_bundled_rules_without_analysis_directory(self):
+        table = CATALOGUE["planets"]
+        row = table["deciduous"]
+        plants = [{"speedtree_id": f"0x{i:016x}", "rules": [{"filter": 0}]} for i in range(4)]
+        terrain = dict(projectors=[row["specific"]], species=[{"id": p["speedtree_id"]} for p in plants])
+        biome = {"zones": {"default": {"zone_hash": "0x5", "species": plants}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "HF" / "game"
+            config = root / "build" / "independent-config"
+            config.mkdir(parents=True)
+            (root / "terrain.json").write_text(json.dumps(terrain), encoding="utf-8")
+            path = config / "all_biomes_scatter_rules.json"
+            rules = {"biomes": {"deciduous": biome}}
+            with patch("terrain_materials._CONFIG", config):
+                path.write_text(json.dumps(rules), encoding="utf-8")
+                self.assertEqual(binding({}, table, root, game), ("deciduous", row))
+                rules["biomes"]["coniferous"] = biome
+                path.write_text(json.dumps(rules), encoding="utf-8")
+                with self.assertLogs(level="WARNING"):
+                    self.assertEqual(binding({}, table, root, game), (None, None))
 
     def test_independent_texture_pair_selects_shared_projector(self):
         table = CATALOGUE["planets"]

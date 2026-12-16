@@ -201,4 +201,6 @@ $py = (Get-Content .\settings.json -Raw -Encoding UTF8 | ConvertFrom-Json).pytho
 
 岩石配置表 `rock_params.json` 和 `rock_overrides.json` 已随项目提供。开发者可在本机用 `python -B tools/generate_rock_tables.py --check` 重新核对。该开发工具另需本机相邻分析目录，日常导出无需重新生成表。
 
+多个生态共用投影器时，F9 快照可能需要用植被物种区分岩石贴图。导出器优先使用 `settings.json` 指定的 `scatter_rules` 文件，相对路径以项目根目录为准。未指定时先查 `build/independent-config/all_biomes_scatter_rules.json`，文件不存在再查旧的 `HF_analysis/out` 目录。无法确定生态时，查看 `export.log` 的候选列表和 `report.json` 的 `unresolved_rocks`。补齐规则表后可重新转换原始快照，已有 UE 地图会保留。
+
 要停用时，退出离线游戏，在 HellForge 的模组界面关闭 HD2 Scene Dumper。若有独立监听器，执行 `./StartOffline.ps1 -Stop`。已有快照和地图不会被删除。

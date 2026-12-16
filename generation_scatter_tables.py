@@ -187,13 +187,19 @@ def _verify_cells(settings, resources):
     return tuple(sorted(missing))
 
 
+def scatter_rules_path(directory, settings):
+    """Use the same rule catalogue for generated and captured scenes."""
+    if settings.get("scatter_rules"):
+        return Path(settings["scatter_rules"])
+    path = directory / _FILENAME
+    if not path.is_file() and settings.get("game"):
+        return Path(settings["game"]).resolve().parent.parent / "HF_analysis" / "out" / _FILENAME
+    return path
+
+
 def rules_for(config, fields, zone_palette, settings):
     """Select the static presets for a generated palette. No historical data is read."""
-    path = config.directory.parent / _FILENAME
-    if settings.get("scatter_rules"):
-        path = Path(settings["scatter_rules"])
-    elif not path.is_file() and settings.get("game"):
-        path = Path(settings["game"]).resolve().parent.parent / "HF_analysis" / "out" / _FILENAME
+    path = scatter_rules_path(config.directory.parent, settings)
     if path.is_file():
         library = catalogue(json.loads(path.read_bytes()))
     elif not settings.get("scatter_rules") and config.planet(fields["planet_settings"]).u32(0x2e8) == 0x850b200c:

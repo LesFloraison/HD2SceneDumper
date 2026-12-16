@@ -185,7 +185,7 @@ def ground(scene, source, folder, cfg, report):
         else:
             from terrain_materials import resolve_terrain
             materials = resolve_terrain(scene, data, cfg["game"], cfg["filediver"], ROOT/".cache"/"terrain",
-                                        source=source)
+                                        source=source, scatter_rules=cfg.get("scatter_rules"))
     except Exception as exc:
         logging.exception("Terrain texture resolution failed")
         report["terrain_resolution_error"] = str(exc)
@@ -615,6 +615,8 @@ def finish_import(cfg, folder, report):
 def run(source, allow_test=False, prepare_only=False):
     settings = ROOT/"settings.json"
     cfg = {k: Path(v) for k, v in (DEFAULTS | (read(settings) if settings.exists() else {})).items()}
+    if "scatter_rules" in cfg:
+        cfg["scatter_rules"] = ROOT / cfg["scatter_rules"]
     scene = read(source/"scene.json")
     if scene.get("test_only") and not allow_test:
         raise ValueError("Diagnostic capture requires --allow-test")
