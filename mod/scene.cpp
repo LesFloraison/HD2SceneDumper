@@ -26,6 +26,7 @@ static bool capture_terrain(const wchar_t *, const HfApi *, HfMod *, bool &) { r
 #include "environment.h"
 #if !defined(HD2_GENERATE)
 #include "reference.h"
+#include "overlay_runtime.h"
 #endif
 #endif
 
@@ -255,7 +256,7 @@ static void publish(const Snapshot &s, const fs::path &dir, const fs::path &logs
     out.open(temp, std::ios::binary);
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10) << std::boolalpha;
-    out << "{\"version\":1,\"build\":\"" << game_build << "\",\"mod_version\":\"0.3.0\",\"test_only\":" << test
+    out << "{\"version\":1,\"build\":\"" << game_build << "\",\"mod_version\":\"0.4.0\",\"test_only\":" << test
         << ",\"game_state\":" << state << ",\"landed_event\":" << landed
         << ",\"world_count\":" << s.world_count << ",\"registry_count\":" << s.registry_count
         << ",\"skipped\":{\"invalid\":" << s.invalid << ",\"other_world\":" << s.other_world
@@ -375,10 +376,11 @@ static void tick(HfMod *mod, float, void *) {
     const auto api = HF_API(mod);
     try {
         const auto state = api->game_state(mod);
+        if (state != HF_STATE_MISSION && state != HF_STATE_PREPARE_MISSION) context.landed = false;
 #if !defined(HD2_TEST)
         hd2_water::observe(api, mod, state);
+        hd2_panel::tick(api, mod, state, context.landed);
 #endif
-        if (state != HF_STATE_MISSION && state != HF_STATE_PREPARE_MISSION) context.landed = false;
         const bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
         bool trigger = down && !context.pressed;
         context.pressed = down;
@@ -437,8 +439,15 @@ HF_MOD_EXPORT int hellforge_mod_init(const HfApi *api, HfMod *mod) {
     }, nullptr, 0) != 0) api->log(mod, "Local landing event unavailable");
 #if defined(HD2_GENERATE)
     api->set_status(mod, "Waiting for an offline generation request");
-#else
+#elif defined(HD2_TEST)
     api->set_status(mod, "F9 during an offline mission to save the scene");
+#else
+    if (hd2_panel::init(api, mod, hd2snap::context.folder)) {
+        api->set_status(mod, "F7 overlay | F6 pages | F5 history | F9 save mission");
+    } else {
+        api->log(mod, "Scene overlay unavailable. Check the SDK and F7 binding.");
+        api->set_status(mod, "F9 during an offline mission to save the scene");
+    }
 #endif
     return 0;
 }

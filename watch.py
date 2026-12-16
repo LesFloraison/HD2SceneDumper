@@ -166,7 +166,7 @@ def start_game(cli, folder):
     with (folder / "hellforge.log").open("wb") as out:
         return subprocess.Popen(
             [str(cli), "play", "--multiplayer", "no", "--war", "open",
-             "--local-playfab", "yes", "--wait", "yes"],
+             "--local-playfab", "yes", "--engine-log", "yes", "--wait", "yes"],
             cwd=cli.parent, stdin=subprocess.DEVNULL, stdout=out,
             stderr=subprocess.STDOUT, creationflags=HIDDEN)
 

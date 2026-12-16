@@ -62,10 +62,10 @@ def _extract_labels(settings, folder):
         return
 
 
-def _strings(root, directory):
+def _strings(root, directory, *, extract=True):
     cache = root / "build/scene-studio/localization"
     paths = (directory / "localization", cache, root / ".cache/gen/localization/localization")
-    if any(not any((p / name).is_file() for p in paths) for name in _FILES):
+    if extract and any(not any((p / name).is_file() for p in paths) for name in _FILES):
         _extract_labels(_read(root / "settings.json"), cache)
     strings = {"cn": {}, "us": {}}
     for name in _FILES:
@@ -102,11 +102,11 @@ def _identifier(kind, key):
 
 
 class SceneCatalog:
-    def __init__(self, root: Path, config: GenerationConfig):
+    def __init__(self, root: Path, config: GenerationConfig, *, extract=True):
         self.config = config
         root = Path(root)
         directory = config.directory.parent
-        strings = _strings(root, directory)
+        strings = _strings(root, directory, extract=extract)
         cn, en = strings["cn"], strings["us"]
         settings = _read(root / "settings.json")
         scatter = settings.get("scatter_rules") or directory / "all_biomes_scatter_rules.json"

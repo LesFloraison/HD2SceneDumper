@@ -29,11 +29,13 @@ try {
         Copy-Item -LiteralPath 'generate.dll' -Destination $stage -Force
         if (!$Test) { return }
     }
-    & $env:ComSpec /d /c "$setup /LD `"$PSScriptRoot\scene.cpp`" /Fe:hd2_scene_dumper.dll /link user32.lib"
+    & $env:ComSpec /d /c "$setup /LD `"$PSScriptRoot\scene.cpp`" /Fe:hd2_scene_dumper.dll /link user32.lib gdi32.lib"
     if ($LASTEXITCODE -ne 0) { throw 'HD2 Scene Dumper compilation failed.' }
     if ($Test) {
-        foreach ($testName in 'test_scene', 'test_terrain', 'test_water', 'test_environment', 'test_reference') {
-            & $env:ComSpec /d /c "$setup `"$PSScriptRoot\$testName.cpp`" /Fe:$testName.exe /link user32.lib"
+        foreach ($testName in 'test_scene', 'test_terrain', 'test_water', 'test_environment', 'test_reference',
+                              'test_overlay_progress', 'test_overlay_sources', 'test_overlay_timeline',
+                              'test_overlay_wire', 'test_overlay_landing', 'test_overlay_packages', 'test_overlay') {
+            & $env:ComSpec /d /c "$setup `"$PSScriptRoot\$testName.cpp`" /Fe:$testName.exe /link user32.lib gdi32.lib"
             if ($LASTEXITCODE -ne 0) { throw "$testName compilation failed." }
             & ".\$testName.exe"
             if ($LASTEXITCODE -ne 0) { throw "$testName failed." }

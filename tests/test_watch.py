@@ -114,7 +114,7 @@ class WatcherTest(unittest.TestCase):
             watch.start_game(cli, self.folder)
         self.assertEqual(start.call_args.args[0],
                          [str(cli), "play", "--multiplayer", "no", "--war", "open",
-                          "--local-playfab", "yes", "--wait", "yes"])
+                          "--local-playfab", "yes", "--engine-log", "yes", "--wait", "yes"])
 
     @unittest.skipUnless(sys.platform == "win32", "Windows file locking")
     def test_status_requires_local_lock_and_matching_workspace(self):
@@ -225,7 +225,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"standalone watcher (PID {metadata['pid']})", result.stdout)
         self.assertEqual((self.folder / "hellforge.log").read_text(encoding="utf-8-sig").strip(),
-                         "play --multiplayer no --war open --local-playfab yes")
+                         "play --multiplayer no --war open --local-playfab yes --engine-log yes")
         again = self.launch("-WatchOnly", "-Hidden")
         self.assertEqual(again.returncode, 0, again.stdout)
         self.assertIn(f"standalone watcher (PID {metadata['pid']})", again.stdout)
@@ -266,7 +266,7 @@ class LauncherTest(unittest.TestCase):
         self.assertIn(f"standalone watcher (PID {info['pid']})", again.stdout)
         self.assertEqual(watch.watcher_state(self.folder), info)
         self.assertEqual((self.folder / "hellforge.log").read_text(encoding="utf-8-sig").strip(),
-                         "play --multiplayer no --war open --local-playfab yes")
+                         "play --multiplayer no --war open --local-playfab yes --engine-log yes")
         stop = self.launch("-Stop", "-Python", python)
         self.assertEqual(stop.returncode, 0, stop.stdout)
 

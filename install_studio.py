@@ -285,6 +285,15 @@ def deploy(root, settings):
     captures.mkdir(exist_ok=True)
     payload = {mod / name: (root / "build/mod" / name).read_bytes() for name in MOD_FILES}
     payload[mod / "outputs.txt"] = (str(captures) + "\r\n").encode("utf-8")
+    # Optional local labels. Capture-only installations still show numeric IDs.
+    if (root / "build/independent-config/data").is_dir():
+        try:
+            from tools.overlay_labels import generate
+            labels = generate(root)
+            if labels:
+                payload[mod / "overlay-labels.tsv"] = labels
+        except (ImportError, OSError, ValueError, KeyError) as error:
+            print(f"无法生成浮层名称表，将保留已有名称或使用数字 ID。{error}")
     legacy = mod / "converter.txt"
     if legacy.is_file():
         lines = legacy.read_text(encoding="utf-8-sig").splitlines()

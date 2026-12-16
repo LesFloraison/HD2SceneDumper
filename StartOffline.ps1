@@ -95,7 +95,7 @@ if ($active.mode -eq 'watch' -and (Test-SceneWatcher $active)) {
     if (!$WatchOnly) {
         # No --wait here. The already-running watcher is independent of the
         # game session and must continue processing after this command exits.
-        $started = & $cli play --multiplayer no --war open --local-playfab yes
+        $started = & $cli play --multiplayer no --war open --local-playfab yes --engine-log yes
         $started | Set-Content -LiteralPath "$captures\hellforge.log" -Encoding utf8
         if ($LASTEXITCODE) { throw "HellForge launch failed. See $captures\hellforge.log" }
         Write-Host 'Started HellForge offline. Press F9 after landing.'
