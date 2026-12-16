@@ -75,6 +75,8 @@ uintptr_t lookup(HfMod *, const char *name) {
             return id == 4 ? &unknown_level : &assigned_level;
         });
     if (!extra_getters) return 0;
+    if (!strcmp(name, "UnitNumLights"))
+        return reinterpret_cast<uintptr_t>(+[](uint32_t id) { return id == 4 ? 0u : 2u; });
     if (!strcmp(name, "RendererWindowSize"))
         return reinterpret_cast<uintptr_t>(+[](void *ptr, uint32_t id, uint32_t *width, uint32_t *height) {
             assert(ptr == &renderer && id == 0xffffffu);
@@ -200,7 +202,7 @@ int wmain(int argc, wchar_t **argv) {
     assert(!fs::exists(dir / "scene.json.tmp"));
     const auto data = contents(dir / "scene.json");
     for (auto expected : {"\"test_only\":true", "\"session\":\"deadbeef\"", "\"id\":8388609",
-                         "\"hash\":\"0xfee1000000000001\"", "\"meshes\":42", "-1.25,80.5,500,1",
+                         "\"hash\":\"0xfee1000000000001\"", "\"meshes\":42", "\"lights\":2", "-1.25,80.5,500,1",
                          "\"invalid\":1,\"other_world\":1,\"no_pose\":1",
                          "\"unplaced\":[{\"id\":4", "\"level\":0,\"reason\":\"no_nodes\"",
                          "\"level\":3,\"pose\":[", "\"nodes_file\":\"nodes.json\""}) {
@@ -348,7 +350,9 @@ int wmain(int argc, wchar_t **argv) {
     extra_getters = false;
     const auto fallback = root / "fallback";
     fs::create_directory(fallback);
-    capture_nodes(mod, read_world(mod), fallback);
+    auto fallback_scene = read_world(mod);
+    assert(!fallback_scene.light_count_available);
+    capture_nodes(mod, fallback_scene, fallback);
     assert(records<detail::NodeRecord>(fallback / "nodes.bin", 3)[1].flags == 1);
     assert(contents(fallback / "nodes.json").find("\"camera_getter_available\":false") != std::string::npos);
     assert(contents(fallback / "nodes.json").find("\"back_buffer_size\":null") != std::string::npos);

@@ -32,7 +32,7 @@ try {
     & $env:ComSpec /d /c "$setup /LD `"$PSScriptRoot\scene.cpp`" /Fe:hd2_scene_dumper.dll /link user32.lib"
     if ($LASTEXITCODE -ne 0) { throw 'HD2 Scene Dumper compilation failed.' }
     if ($Test) {
-        foreach ($testName in 'test_scene', 'test_terrain', 'test_water', 'test_environment') {
+        foreach ($testName in 'test_scene', 'test_terrain', 'test_water', 'test_environment', 'test_reference') {
             & $env:ComSpec /d /c "$setup `"$PSScriptRoot\$testName.cpp`" /Fe:$testName.exe /link user32.lib"
             if ($LASTEXITCODE -ne 0) { throw "$testName compilation failed." }
             & ".\$testName.exe"

@@ -2,6 +2,8 @@
 
 本机离线 HellForge 的任务场景生成与导出工具。已适配游戏 build 25480438、HellForge SDK 20 和 Unreal Engine 5.6.1。可以从开局参数独立生成初始静态地图，也可以落地后按 **F9** 采集实际对局。两条路径均能导出可编辑的 `Scene.umap` 及依赖资源。
 
+**F9 会同时记录光照和天气。** 模组 0.3.0 还会尝试在本地保存一张游戏窗口参考图，可能包含 HUD、玩家名或聊天。导入器在 UE 重建主光、天光、云雾、局部灯和调色，有合适的参考图时再做同机位校准。启动前设置 `HD2_SCENE_SKIP_REFERENCE=1` 可关闭截图和校准。已有安装请运行 `Setup.cmd` 更新模组和导入器。详见[现场光照还原](docs/rendering_alignment.md)。
+
 ## 新机安装
 
 **先运行 [Setup.cmd](Setup.cmd)，安装完成后用 [SceneStudio.cmd](SceneStudio.cmd) 打开工作台。** 首次打开工作台时若没有本机配置，也会进入安装向导。接手项目的 agent 可直接看[命令行部署](#命令行部署)和[首次验收](#首次验收)。
@@ -133,9 +135,9 @@ python export_scene.py .\captures\20261212_172732_520
 - 同目录的 `height.u16`、`material.u32`、`zone.u32`、`scatter.bin`、`terrain.json` 和 `stamps.json` 保存原始地形、混合编码、区域、散布和子关卡原点。
 - `nodes.json`、`nodes.bin` 和 `meshes.bin` 记录节点姿态、网格绑定、原始可见性掩码与镜头信息。用 `python mod/read_nodes.py captures/<时间戳>` 可核对数量、有效字段和根姿态。早期快照没有这些表，读取结果为 `null`。采集模组 0.2.0 起会在 `scene.json` 写入 `mod_version`，校验父节点编号，并为部分缺少直接图指针的静态物件补充绑定。
 - `environment.json` 和 `water.json` 记录可读的环境组件、水位与读取状态。成功取得局部水图时另有 `water_height.u16`。新版会在任务生成期间尝试预读，仅在同一世界、场景、配置和关卡签名匹配时复用。现场有效读数优先。
-- `report.json` 记录最新一次转换。正常情况下状态从 `queued`、`decoding`、`checking`、`importing`、`verifying` 进入 `verified_import`。可以用 `./OpenLatest.ps1 -Check -Wait` 只看状态。失败时查看 `export.log`、`conversion.log` 和这次转换子目录中的 `import.log`、`verify.log`。
+- `report.json` 记录最新一次转换。正常情况下状态从 `queued`、`decoding`、`checking`、`importing`，经过可选的 `matching_reference`，再由 `verifying` 进入 `verified_import`。可以用 `./OpenLatest.ps1 -Check -Wait` 只看状态。失败时查看 `export.log`、`conversion.log` 和这次转换子目录中的 `import.log`、`verify.log`。
 - `check.json` 对照原始快照和转换输入，检查实例矩阵、骨骼烘焙、地形权重、散布范围与高度。可用 `python check_capture.py .\captures\<时间戳>` 重做。第二个 UE 进程从已保存地图回读实例矩阵、原始网格的顶点、法线、UV0、三角形、材质槽和绑定、子关卡锚点、Landscape 高度、混合图、地表纹理数组、隐藏行及相机和环境参数。每个正式转换子目录另有自己版本的报告。
-- 以上两次 UE 运行使用 `-nullrhi -NoShaderCompile`。渲染检查需要额外运行下面的 `Preview.ps1`。该脚本会拒绝黑屏、着色器编译失败和报告错误的视口。旧版导入器在 20 层地表上曾超过 SM6 的 64 个资源槽限制。用新版重新转换此类快照可以生成采用纹理数组的新地图。
+- 地图导入和回读使用 `-nullrhi -NoShaderCompile`。另有可用的 `Game.png` 和镜头数据时，校准会启动离屏 UE 编辑器，使用 GPU 编译着色器和试渲。查看 `lighting.reference` 了解是否应用。用下面的 `Preview.ps1` 可单独核查存盘后的画面，脚本会拒绝黑屏、着色器编译失败和报告错误的视口。
 - `verified_import` 只说明已准备的数据完成了存盘与回读。请同时看 `missing_capture_data`、`snapshot_check_issues`、`unmapped`、`asset_errors`、`unresolved_layers`、`unverified_layers`、`materials_without_albedo`、`approximated_materials` 以及 `uv_repairs`。材质统计按可见网格材质槽计数。未绑定底色贴图的槽也可能使用原始常量色。
 
 ### 在编辑器中生成检查图
@@ -158,7 +160,7 @@ python export_scene.py .\captures\20261212_172732_520
 用 `python -B tools/check_camera.py <转换子目录>` 复算截图差异。将游戏原图、同机位旧版和新版 UE 预览分别命名为 `Game.png`、`BeforeCamera.png` 和 `Camera.png`。可选的 `CameraRegions.json` 用归一化的左、上、右、下坐标指定矩形区域，默认使用整帧。结果写在 `CameraCheck.json`，包含三张图的 SHA-256 和每个区域的 RGB 平均绝对差。这个数只反映当前画面，不能用于推断整张地图的还原比例。
 
 - 地表雪层读取当局 Snow Control 和 Snow Resources，区分扰动雪、新雪、风吹雪和压实雪。第 9 层位移图缺失时使用 128/255 中性高度，保留其他层的真实高度混合。查看 `terrain_blend.neutral_height_layers` 和 `source_displacement_textures`。雪丛用各自的 PNRB 切片和闪烁图。
-- 冰川岩石按实际覆盖材质、朝向、凹陷和环境雪层重建。四区锚点与资源表都匹配时，按区域混合权重和雪量属性估计 512² 雪量图，见 `snow_zone`。原 GPU 贴图、运行时印迹及每次绘制的着色器选择未采集。平台使用独立的覆盖色和法线图。白天的环境光、大气、雾色和后期映射按同机位截图校准，见 `lighting.sky_colors_preview`，原始环境值保留在 `environment`。
+- 冰川岩石按实际覆盖材质、朝向、凹陷和环境雪层重建。四区锚点与资源表都匹配时，按区域混合权重和雪量属性估计 512² 雪量图，见 `snow_zone`。原 GPU 贴图、运行时印迹及每次绘制的着色器选择未采集。平台使用独立的覆盖色和法线图。上面的历史样例采用冰川日光校准。重新导入时使用各群系共用的光照映射，原始环境值保留在 `environment`。
 - 光能族五层材质、平台灯发光图和两类额外贴花均按识别到的材质及贴图启用。护盾、天气片和遮罩等效果载体若直接显示会变成不透明几何，现保留在 `Hidden helpers`。未重建实际动态特效和实例随机相位。
 - 缺少完整水面高度图时，若区域锚点、水位与排水范围都通过核对，可用 `boundary_connected_preview` 重建与地图边界相连的水面，排除内陆洼地。独立水池仍使用现场网格。索引 `water.evidence.arctic_boundary` 记录推断依据。
 - `check.json` 仍报告双精度双线性采样偏差。超过 1 毫米的点只有在游戏单精度算法重放的高度和上方向都逐项相等时才排除误报。散布实例保留现场坐标，不贴合 UE 三角面重新摆放。
@@ -175,7 +177,7 @@ python export_scene.py .\captures\20261212_172732_520
 - **贴花**。转换子目录的 `decals.json` 列出子关卡及嵌套预制件中的材质覆盖项。先按位置、旋转、缩放匹配。对叠放或随地面倾斜的盒子，另用现场单位标识、原始记录和空间位置交叉核对。使用现场姿态，原始投影盒保留在辅助物件中。按图集参数截取有效区域，能解析且有可见覆盖的底色和透明度另建为 `Decals` 下的投影贴花。原始模型局部 Y 是深度方向，局部 X、−Z 映射到贴图 U、V。遇到轻微剪切时，只有投影盒八角最大偏差不超过 1 毫米才允许近似正交化。查看 `decals.projected_in_ue`、`projection_corner_errors_mm`、`rejected_poses` 和 `missing_or_empty_materials`。运行时材质替换、角度及深度淡化、视差、表面反射和法线仍未核实。
 - **建筑色表**。已支持殖民地饰面、道具及部分建筑主体的两层表面数据和八行参数。主体的 32 列调色板保留在地图中。无法核实实例选列时，预览在每行内取线性平均色，数量见 `averaged_palette_slots`。部分二次 UV 贴花、污渍及天气变化仍缺失。
 - **水域**。查看 `water.method`。有局部水面高度图时按原始取样生成分区网格，保留无水区域（`captured_height_grid`）。缺图时可用已核实的沿海水位（`flat_coastal_preview`）。若存在更高的局部水位，只有区域、现场、缓存和远景水位一致，低地连通，没有更低的有效区域水位，且已知排水范围都高于水面时，才单独生成区域基础水面（`regional_base_preview`）。独立水塘使用现场网格和高度，也可单独生成水材质（`pond_only_preview`）。水色与透明度近似换算为吸收和散射参数，波纹为静态贴图。
-- **环境与镜头**。用现场主光和太阳几何交叉验证方向。两者分离时，另核对大气光、太阳方向、光晕轴的角平分关系。场景已有核实的自发光太阳球时关闭 UE 的额外日盘。证据足够时导入相对光色、太阳视直径、大气散射和动态雾层参数。绝对照度、雾的最终混合、云层、动态天气、湿润、粒子和后期仍未完整复现。Captured view 保留最近渲染姿态。唯一透视相机只差至多 5 毫米和 0.1° 时，可借用其垂直视野。排除了远处正交相机时报告标记为 `nearby_unique_perspective`。后备缓冲宽高比与游戏最终屏幕裁切是否一致尚未核实。
+- **环境与镜头**。主光和可见太阳盘分别核验。主光来自其他天体或已有自发光太阳球时关闭 UE 额外日盘。光照、天气和材质调色的依据与局限见[现场光照还原](docs/rendering_alignment.md)。Captured view 保留最近渲染姿态。唯一透视相机只差至多 5 毫米和 0.1° 时，可借用其垂直视野。排除了远处正交相机时报告标记为 `nearby_unique_perspective`。后备缓冲宽高比与游戏最终屏幕裁切是否一致尚未核实。
 
 ## 构建与维护
 

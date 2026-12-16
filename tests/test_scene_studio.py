@@ -191,6 +191,10 @@ class StudioIndexTests(unittest.TestCase):
         rows = self.diagnostics()
         for key in ("game", "mod", "launcher"):
             self.assertFalse(rows[key]["missing"] or rows[key]["warning"])
+        write(self.root / "mod/hellforge-mod.json", dict(version="0.3.0"))
+        self.assertIn("0.3.0", self.diagnostics()["mod"]["warning"])
+        write(mod / "hellforge-mod.json", dict(id="local.hd2-scene-dumper", version="0.3.0"))
+        self.assertFalse(self.diagnostics()["mod"]["warning"])
 
     def test_diagnostics_check_actual_python_gpu_files_and_fast_inventory(self):
         python = self.root / "python.exe"

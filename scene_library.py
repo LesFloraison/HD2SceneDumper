@@ -167,6 +167,22 @@ class SceneLibrary:
             if terrain.get(key, report.get(key)) is False:
                 issues.append(f"{label}数据不完整")
         summary = {k: report[k] for k in _REPORT if k in report}
+        if detail:
+            # Expose only display data. Never publish the window reference,
+            # local texture paths or capture metadata to the web client.
+            lighting = report.get("lighting")
+            if isinstance(lighting, dict):
+                profile = lighting.get("sky_colors_preview")
+                if isinstance(profile, dict) and profile.get("model") == "captured_surface_v1":
+                    local = lighting.get("local_lights", {})
+                    clouds = lighting.get("clouds_preview", {})
+                    reference = lighting.get("reference", {})
+                    summary["rendering"] = dict(
+                        night=profile.get("night_amount"), grade=profile.get("grade_estimate"),
+                        clouds=clouds.get("layout_source") if isinstance(clouds, dict) else None,
+                        point=local.get("point") if isinstance(local, dict) else None,
+                        spot=local.get("spot") if isinstance(local, dict) else None,
+                        reference=reference.get("status") if isinstance(reference, dict) else None)
         for key, label in (("asset_errors", "资源错误"), ("unmapped", "未映射单位"),
                            ("approximated_materials", "近似材质"), ("unverified_layers", "未核验图层")):
             if isinstance(report.get(key), list):

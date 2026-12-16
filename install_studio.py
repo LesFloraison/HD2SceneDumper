@@ -168,6 +168,9 @@ def verify_stage(root):
     if not (stage / "hellforge-mod.json").is_file():
         raise ValueError("找不到 build/mod/hellforge-mod.json，请去掉 -SkipBuild 后重新安装。")
     doc = read_json(stage / "hellforge-mod.json")
+    source = root / "mod/hellforge-mod.json"
+    if source.is_file() and doc.get("version") != read_json(source).get("version"):
+        raise ValueError("build/mod 与本项目模组版本不一致，请去掉 -SkipBuild 后重新安装。")
     code = doc.get("code", {})
     if (doc.get("id") != MOD_ID or not isinstance(code, dict)
             or code.get("sdk") != 20 or str(code.get("game")) != "25480438"

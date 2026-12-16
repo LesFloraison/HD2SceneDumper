@@ -98,6 +98,9 @@ albedo = lerp(albedo,pow(abs(DirtTint),2.2),max(dirt,.001));
 RockRough = lerp(RockRough,.045+.955*DirtFinish.x,saturate(dirt*DirtFinish.y));
 extraSnow = dirt*DirtAO.z;
 #endif
+#endif
+HD2_ROCK_GRADE
+#if HD2_ROCK_COVER
 float up = (clamp(geom.z,-.05,1)+.05)/1.05;
 float smoothWeight = saturate(((up+pow(c,.7)-1)*2.5-.1)/1.1);
 smoothWeight = saturate(smoothWeight+extraSnow);

@@ -88,8 +88,13 @@ def runtime_checks(root: Path, settings: dict) -> list[dict]:
     row = add("mod", "F9 采集模组", mod, "退出游戏后，在当前项目运行 Setup.cmd 重新部署采集模组。",
               setting="game", files=[mod / "hd2_scene_dumper.dll"] if mod else [])
     if mod:
-        if _metadata(mod / "hellforge-mod.json").get("id") != "local.hd2-scene-dumper":
+        manifest = _metadata(mod / "hellforge-mod.json")
+        version = _metadata(root / "mod/hellforge-mod.json").get("version")
+        if manifest.get("id") != "local.hd2-scene-dumper":
             row["missing"].append(f"{mod / 'hellforge-mod.json'} 未识别到本项目模组")
+        elif version and manifest.get("version") != version:
+            row["warning"] = (f"已安装模组 {manifest.get('version') or '未知'}，本项目版本为 {version}。"
+                              "请运行 Setup.cmd 更新，以采集游戏窗口参考图和单位灯数。")
         try:
             with (mod / "outputs.txt").open(encoding="utf-8-sig") as stream:
                 output = stream.readline().rstrip("\r\n")

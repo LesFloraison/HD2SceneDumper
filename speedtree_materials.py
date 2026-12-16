@@ -107,9 +107,10 @@ def _normal(pixels, intensity, flip_x):
     return np.rint(np.clip(xyz * 127.5 + 127.5, 0, 255)).astype(np.uint8)
 
 
-def apply_speedtree(model, rec, extra, directory):
+def apply_speedtree(model, rec, extra, directory, *, grades=None):
     """Patch a verified GLB SpeedTree material before computing the UE key."""
     from glb import write_png
+    from asset_grading import bind_grade
     from terrain_materials import _resource
 
     name = extra.get("filediver_material_name")
@@ -139,6 +140,7 @@ def apply_speedtree(model, rec, extra, directory):
     decoded = _normal(normal, intensity, material in _SCATTER)
     rec.update(orm=write_png(packed, directory), normal=write_png(decoded, directory),
                metallic=0, source="speedtree_srasm", approximate=True)
+    bind_grade(rec, grades, extra, "grading_group_id_trunk" if material in _BUSH else None)
     if material not in _PEBBLE and rec.get("two_sided") and np.any(packed[:, :, 3]):
         rec["foliage_ss"] = True
     return True

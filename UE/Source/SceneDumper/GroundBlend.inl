@@ -1,3 +1,31 @@
+// Shared by ground, rock and SpeedTree materials. Group 0 bypasses the LUT.
+static bool GradeTerms(const TArray<TSharedPtr<FJsonValue>>& Grades, const TCHAR* Base, FString* Terms)
+{
+    for (int32 g=0;g<Grades.Num();++g)
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Matrix;
+        if (!Grades[g]->TryGetArray(Matrix)) return false;
+        if (Matrix->IsEmpty()) { Terms[g]=Base; continue; }
+        if (Matrix->Num()!=4) return false;
+        FString Coefficients;
+        for (const auto& Vector : *Matrix)
+        {
+            const TArray<TSharedPtr<FJsonValue>>* Components;
+            if (!Vector->TryGetArray(Components) || Components->Num()!=3) return false;
+            for (const auto& Component : *Components)
+            {
+                double Value;
+                if (!Component->TryGetNumber(Value) || !FMath::IsFinite(Value) || FMath::Abs(Value)>128.)
+                    return false;
+                if (!Coefficients.IsEmpty()) Coefficients += TEXT(",");
+                Coefficients += FString::Printf(TEXT("%.9f"),Value);
+            }
+        }
+        Terms[g] = FString::Printf(TEXT("saturate(mul(float4(%s,1),float4x3(%s)))"),Base,*Coefficients);
+    }
+    return true;
+}
+
 // Member of FBuilder. Keep weight textures as normal UE samples, so their source
 // bytes and per-layer channels can still be audited independently of the shader.
 bool GroundBlend(UMaterial* M, const FJson& Data, UMaterialExpression* WeightUV, const FGroundArrays& Arrays)
@@ -54,7 +82,7 @@ bool GroundBlend(UMaterial* M, const FJson& Data, UMaterialExpression* WeightUV,
             Snow->GetNumberField(TEXT("snow_glint_roughness")),Snow->GetNumberField(TEXT("snow_specular"))),-650);
     }
     TMap<FString,UMaterialExpressionTextureSample*> Weights;
-    FString Candidates, Cases;
+    FString Candidates, Cases, GradeCases;
     int32 Row = 0;
     for (int32 i=0;i<Arrays.Textures.Num();++i)
     {
@@ -91,6 +119,14 @@ bool GroundBlend(UMaterial* M, const FJson& Data, UMaterialExpression* WeightUV,
         Candidates += FString::Printf(TEXT("Consider(GroundW%d, %du);\n"),Id,Id);
         Cases += FString::Printf(TEXT("case %du: Fetch(GroundArray%d,%d,GroundArray%d,%d,GroundArray%d,%d,%d,%.9f); break;\n"),
             Id,C->Group,C->Index,D->Group,D->Index,N->Group,N->Index,Mode,Sharpen);
+        const TArray<TSharedPtr<FJsonValue>>* Grades;
+        if (Layer->TryGetArrayField(TEXT("color_grade"),Grades))
+        {
+            FString Terms[3];
+            if (Grades->Num()!=3 || Mode>1 || !GradeTerms(*Grades,TEXT("ca.rgb"),Terms)) return false;
+            GradeCases += FString::Printf(TEXT("case %du: ca.rgb=lerp(lerp(%s,%s,gradeMask.x),%s,gradeMask.y); break;\n"),
+                Id,*Terms[0],*Terms[1],*Terms[2]);
+        }
         Row += 290;
     }
     Expr->Code = TEXT(R"SHADER(
@@ -165,9 +201,9 @@ GroundSpec = .5;
     float scale = mode==2 ? .75 : (mode==3 ? .2/.1875 : 1); \
     float2 coord = (rotated?ua:uv)*scale; \
     ca=GroundSample(C,ci,coord); na=GroundSample(N,ni,coord); \
-    ha=GroundSample(D,di,mode==1?ua:uv).r; \
+    da=GroundSample(D,di,mode==1?ua:uv); \
     if (rotated) { cb=GroundSample(C,ci,ub*scale); nb=GroundSample(N,ni,ub*scale); } \
-    if (mode==1) hb=GroundSample(D,di,ub).r; }
+    if (mode==1) db=GroundSample(D,di,ub); }
 [loop] for (int s=0;s<3;s++)
 {
     uint id = ids[s];
@@ -176,13 +212,14 @@ GroundSpec = .5;
     bool isSnow = false;
     float strength = 0;
     float4 ca = 0, cb = 0, na = 0, nb = 0;
-    float ha = .5, hb = .5;
+    float4 da = .5, db = .5;
     switch(id)
     {
         HD2_CASES
         default: break;
     }
-    float h = ha;
+    float ha = da.r, hb = db.r, h = ha;
+    float2 gradeMask = da.ba;
     na.xy = 2*na.xy - 1;
     if (rotated)
     {
@@ -191,10 +228,14 @@ GroundSpec = .5;
         float2 masks = saturate((float2(ca.a,cb.a)-.5)*strength+.5);
         float f = saturate(4*(masks.x-masks.y+3*t-1));
         ca = lerp(ca,cb,f);
+        gradeMask = lerp(da.ba,db.ba,f);
         na.xy = mul(ma,na.xy);
         nb.xy = mul(mb,2*nb.xy-1);
         na = lerp(na,nb,f);
     }
+    // 0xfb8c5ec0882a9c43 PS +50344. Apply the three matrices to the
+    // same linear sample, then blend secondary with B and detail with A.
+    HD2_GRADES
     if (id==31u) h = .5;
     float alpha = saturate(.5 + 5*(h - baseHeight + 2*curve[s] - 2));
     baseHeight = lerp(baseHeight,h,alpha);
@@ -228,6 +269,8 @@ return color;
     Expr->Code.ReplaceInline(TEXT("HD2_GRID_DIMS"),*GridSize);
     Expr->Code.ReplaceInline(TEXT("HD2_CANDIDATES"),*Candidates);
     Expr->Code.ReplaceInline(TEXT("HD2_CASES"),*Cases);
+    if (!GradeCases.IsEmpty()) GradeCases = TEXT("switch(id){\n") + GradeCases + TEXT("default:break;}");
+    Expr->Code.ReplaceInline(TEXT("HD2_GRADES"),*GradeCases);
     auto* Ed = M->GetEditorOnlyData();
     Ed->BaseColor.Connect(0,Expr);
     Ed->Normal.Connect(1,Expr);

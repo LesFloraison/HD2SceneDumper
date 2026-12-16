@@ -214,7 +214,7 @@ class Model:
                             ("use_uv_for_coloring", "pulse_intensity", "glitch_intensity"))):
             rec["emissive"] = [c * strength[0] for c in rgb[:3]]
 
-    def _rock(self, rec, extra, directory, rocks):
+    def _rock(self, rec, extra, directory, rocks, grades=None):
         def image_id(key):
             tex = self.doc["textures"][extra[key]]
             return self.doc["images"][tex["source"]].get("name")
@@ -256,9 +256,12 @@ class Model:
         arrays["base"] = self.texture(extra[base], directory)
         arrays["mask"] = self.texture(extra["detail_mask_"], directory)
         arrays["tiler"] = extra.get("triplanar_detail_tiler", rec.pop("tiler"))
-        if not vista and rec.get("rock_override_material") and rocks.get("snow"):
-            from arctic_weather import bind_cover
-            bind_cover(arrays, extra, rocks["snow"])
+        if not vista and rec.get("rock_override_material"):
+            from asset_grading import bind_grade
+            bind_grade(arrays, grades, extra, "grading_secondary_group_id")
+            if rocks.get("snow"):
+                from arctic_weather import bind_cover
+                bind_cover(arrays, extra, rocks["snow"])
         for param, default in (("triplanar_mask_sharpen",8),("base_normal_intensity",1),
                                ("triplanar_normal_intensity",1),("triplanar_vertex_normal_lerp",.5),
                                ("base_ao_intensity",1),("tiler_ao_intensity",1),("albedo_intensity",1)):
@@ -274,7 +277,7 @@ class Model:
                 arrays["vista"][key] = extra.get(key,[1])[0]
         rec.update(rock=arrays, albedo=arrays["albedo"][0], source="vista" if vista else "rock_array")
 
-    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None):
+    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None, grades=None):
         m = self.doc["materials"][idx] if idx is not None else {}
         pbr, extra = m.get("pbrMetallicRoughness", {}), m.get("extras", {})
         color = pbr.get("baseColorFactor")
@@ -305,7 +308,7 @@ class Model:
         if rec["source"] == "triplanar_detail_albedo":
             rec["tiler"] = extra.get("triplanar_detail_tiler", [1] * 3)
             rec["approximate"] = True
-            self._rock(rec, extra, directory, rocks)
+            self._rock(rec, extra, directory, rocks, grades)
         if "albedo" not in rec and "baseColorFactor" not in pbr and "cape_lut" in extra:
             from cape_material import apply_cape
             apply_cape(self, rec, extra, directory)
@@ -327,7 +330,7 @@ class Model:
             speedtree = self.path.name.endswith(".speedtree.glb")
         if speedtree:
             from speedtree_materials import apply_speedtree
-            apply_speedtree(self, rec, extra, directory)
+            apply_speedtree(self, rec, extra, directory, grades=grades)
         else:
             from lighting import apply_sky
             apply_sky(rec, extra)
@@ -449,7 +452,7 @@ def compact_model(source: Path, target: Path):
 
 
 def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
-                  model=None, part_names=None, planet=None):
+                  model=None, part_names=None, planet=None, grades=None):
     from mesh_tangents import tangents
     if model is None:
         model = Model(path)
@@ -483,7 +486,7 @@ def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
         if mat not in slots:
             slots[mat] = len(materials)
             materials.append(planet.material(model, mat, folder, rocks, kind) if planet and mat is not None
-                             else model.material(mat, folder, rocks))
+                             else model.material(mat, folder, rocks, **({"grades": grades} if grades else {})))
         slot = slots[mat]
         xyz = (pos @ world[:3, :3].T + world[:3, 3]) * 100
         normals = (model.array(a["NORMAL"])[used] @ np.linalg.inv(world[:3, :3])

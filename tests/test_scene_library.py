@@ -110,6 +110,21 @@ class SceneLibraryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.lib.source(key)
 
+    def test_lighting_summary_keeps_capture_metadata_private(self):
+        lighting = dict(sky_colors_preview=dict(model="captured_surface_v1", night_amount=.65,
+                                                grade_estimate="time_of_day"),
+                        local_lights=dict(point=5, spot=3),
+                        clouds_preview=dict(pattern="NOT_PUBLIC", layout_source="captured_weather_maps"),
+                        reference=dict(status="applied", capture=dict(source="NOT_PUBLIC")))
+        write(self.folder / "report.json", dict(status="matching_reference", lighting=lighting))
+        row = self.lib.detail(self.id)
+        self.assertEqual(row["status"], "matching_reference")
+        self.assertEqual(row["report_summary"]["rendering"],
+                         dict(point=5, spot=3, grade="time_of_day", night=.65,
+                              clouds="captured_weather_maps", reference="applied"))
+        self.assertNotIn("NOT_PUBLIC", json.dumps(row))
+        self.assertNotIn("report_summary", self.lib.list_captures()[0])
+
     def test_refresh_ue_progress_and_partial_capture(self):
         report = self.folder / "report.json"
         write(report, dict(status="importing", verified=False))

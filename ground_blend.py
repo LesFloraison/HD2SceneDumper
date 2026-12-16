@@ -11,6 +11,7 @@ import subprocess
 
 from PIL import Image
 
+from asset_grading import terrain_grades
 from terrain_materials import _cache_version, _textures
 
 
@@ -39,6 +40,7 @@ def plan_arrays(terrain, report):
     arrays = [dict(field=field, width=w, height=h, files=files)
               for (field, w, h), files in groups.items()]
     terrain["arrays"] = arrays
+    terrain_grades(terrain, report)
     report["terrain_arrays"] = dict(
         resources=len(weights) + len(arrays) + len(glints), weights=len(weights), glints=len(glints),
         slices=sum(len(a["files"]) for a in arrays),
