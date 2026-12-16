@@ -96,6 +96,7 @@ class IndependentTests(unittest.TestCase):
             cfg.directory = root/"data"
             cfg.records.return_value = [cfg]
             cfg.u64.return_value = 55
+            cfg.planet.return_value.u64.side_effect = {0xb0: 0x111, 0x360: 0x222}.__getitem__
             cfg.region.return_value.f32.return_value = 0.
             material = object()
             fields = dict(race=3, planet_settings=10)
@@ -131,3 +132,5 @@ class IndependentTests(unittest.TestCase):
             meta = json.loads((root/"terrain.json").read_text())
             self.assertEqual(meta["scatter_count"], 3)
             self.assertEqual(meta["zone_palette"], [51, 53, 54])
+            self.assertEqual(meta["asset_grading_entity"], "0x0000000000000111")
+            self.assertEqual(meta["weathering_entity"], "0x0000000000000222")

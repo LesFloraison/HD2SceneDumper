@@ -15,7 +15,7 @@ from glb import write_png
 from terrain_materials import _pattern, _resource, _run
 
 
-def binding(layers, catalogue, source=None, game=None, *, scatter_rules=None, build=None):
+def binding(layers, catalogue, source=None, game=None, *, scatter_rules=None, build=None, resources=None):
     # A specific projector can be loaded even when none of its terrain
     # slots have a positive weight in this mission.
     terrain = {}
@@ -24,6 +24,12 @@ def binding(layers, catalogue, source=None, game=None, *, scatter_rules=None, bu
     # Independent snapshots carry the actual planet redirects. Several
     # environments share the same projector but use different rock arrays.
     textures = terrain.get("resource_overrides", {}).get("texture", {})
+    if resources and resources.origin == "f9_seed" and "resource_overrides" not in terrain:
+        # A validated mission link disambiguates shared projectors even if
+        # none of the identifying scatter species were captured.
+        terrain["biome"] = resources.biome
+        if all(k in resources.textures for k in ("0x97d390d15d499b0c", "0xcdf23c25ccab7a90")):
+            textures = resources.textures
     if textures:
         pair = (textures.get("0x97d390d15d499b0c"), textures.get("0xcdf23c25ccab7a90"))
         catalogue = {key: row for key, row in catalogue.items()
@@ -88,13 +94,13 @@ def fetch_arrays(game, fd, cache, keys, folder):
     return {k: slices(path, folder, allow_short=True) for k,path in files.items()}
 
 
-def resolve_rocks(root, cfg, folder, report):
+def resolve_rocks(root, cfg, folder, report, *, resources=None):
     if not report.get("terrain_materials"):
         return {}
     try:
         catalogue = json.loads((root / "rock_overrides.json").read_text(encoding="utf-8-sig"))["planets"]
         planet, row = binding(report["terrain_materials"], catalogue, folder.parent, cfg["game"],
-                              scatter_rules=cfg.get("scatter_rules"), build=report.get("build"))
+                              scatter_rules=cfg.get("scatter_rules"), build=report.get("build"), resources=resources)
         if not row:
             return {}
         game, fd = cfg["game"], cfg["filediver"]

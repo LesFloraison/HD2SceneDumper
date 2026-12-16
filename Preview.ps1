@@ -7,7 +7,9 @@ param(
     [switch]$Test,
     [switch]$CapturedView,
     [switch]$NoFog,
-    [switch]$Unlit
+    [switch]$Unlit,
+    [ValidateSet('BaseColor','WorldNormal','Roughness','MaterialAO')][string]$Buffer,
+    [ValidateSet('CoverMask','DirtMask','NoCover','NoDirt','NoZone','Off')][string]$MeshWeathering
 )
 $ErrorActionPreference = 'Stop'
 $folder = (Resolve-Path -LiteralPath $Capture).ProviderPath
@@ -47,6 +49,8 @@ if ($CapturedView -and $job.vertical_fov) { $argsUE += "-VerticalFOV=$($job.vert
 if ($CapturedView -and $job.aspect_ratio) { $argsUE += "-PreviewAspect=$($job.aspect_ratio)" }
 if ($NoFog) { $argsUE += '-ScenePreviewNoFog' }
 if ($Unlit) { $argsUE += '-ScenePreviewUnlit' }
+if ($Buffer) { $argsUE += "-SceneBuffer=$Buffer" }
+if ($MeshWeathering) { $argsUE += "-MeshWeathering=$MeshWeathering" }
 $lock = [IO.File]::Open("$PSScriptRoot\UE\Saved\preview.lock",'OpenOrCreate','ReadWrite','None')
 try {
     $started = [DateTime]::UtcNow

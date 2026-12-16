@@ -82,7 +82,10 @@ def matrix(values, index):
 def mesh_grades(report):
     """Resolve the one enabled main-world component for the verified LUT layout."""
     env = report.get("environment") or {}
-    if str(report.get("build")) != "25480438" or env.get("source") != "main_world_shading_environment":
+    if str(report.get("build")) != "25480438":
+        return {}
+    if env.get("source") != "main_world_shading_environment" and not (
+            env.get("source") == "planet_settings" and env.get("asset_grading_entity")):
         return {}
     rows = env.get("components", {}).get("asset_color_grading")
     if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):

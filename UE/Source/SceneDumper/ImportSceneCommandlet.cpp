@@ -35,6 +35,8 @@
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionAppendVector.h"
 #include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant4Vector.h"
@@ -442,6 +444,9 @@ struct FBuilder
         return S;
     }
 
+#include "Weathering.inl"
+#include "SpecialWeathering.inl"
+
     bool Projected(UMaterial* M, const FJson& Data, bool bColony, bool bPlatform)
     {
         auto* Expr = Node<UMaterialExpressionCustom>(M,-360,-440);
@@ -584,10 +589,11 @@ struct FBuilder
         Output(TEXT("RockAO"),CMOT_Float1);
         Output(TEXT("RockRough"),CMOT_Float1);
         const FJson* Dirt = nullptr;
-        const bool bDirt = bCover && (*Cover)->TryGetObjectField(TEXT("dirt"),Dirt);
+        const bool bDirt = (bCover ? *Cover : Data)->TryGetObjectField(TEXT("dirt"),Dirt);
+        const bool bSnow = bCover && (*Cover)->HasField(TEXT("pnrb"));
         FString ZoneFile;
         const bool bZone = bCover && (*Cover)->TryGetStringField(TEXT("zone"),ZoneFile);
-        if (bCover) Output(TEXT("RockSpec"),CMOT_Float1);
+        if (bSnow) Output(TEXT("RockSpec"),CMOT_Float1);
         Expr->RebuildOutputs();
         for (int i=0; i<4; ++i)
         {
@@ -624,48 +630,7 @@ struct FBuilder
         Constant(TEXT("RockStrength"),2,Data->GetNumberField(TEXT("base_normal_intensity")),
             Data->GetNumberField(TEXT("triplanar_normal_intensity")),Data->GetNumberField(TEXT("base_ao_intensity")));
         Constant(TEXT("RockDetailAO"),3,Data->GetNumberField(TEXT("tiler_ao_intensity")),0,0);
-        if (bCover)
-        {
-            const FJson& W = *Cover;
-            if (bVista || !MapInput(TEXT("CoverPNRB"),W->GetStringField(TEXT("pnrb")),SAMPLERTYPE_Masks,-1650,-470)
-                || !MapInput(TEXT("CoverGlints"),W->GetStringField(TEXT("glints")),SAMPLERTYPE_Masks,-1650,-180))
-                return false;
-            Add(TEXT("CoverPosition"),Node<UMaterialExpressionWorldPosition>(M,-1650,-700));
-            CoverVector(TEXT("CoverLocal"),0,FLinearColor(W->GetNumberField(TEXT("coverage")),
-                W->GetNumberField(TEXT("ao_amount")),W->GetNumberField(TEXT("ao_cutoff"))));
-            CoverVector(TEXT("CoverSurface"),1,FLinearColor(W->GetNumberField(TEXT("tiling")),
-                W->GetNumberField(TEXT("thickness")),W->GetNumberField(TEXT("snow_roughness"))));
-            CoverVector(TEXT("CoverBase"),2,LinearRGB(W,TEXT("snow_base_color")));
-            CoverVector(TEXT("CoverFuzz"),3,LinearRGB(W,TEXT("snow_fuzz_color")));
-            CoverVector(TEXT("CoverGlitter"),4,FLinearColor(W->GetNumberField(TEXT("snow_glint_size")),
-                W->GetNumberField(TEXT("snow_glint_amount")),W->GetNumberField(TEXT("snow_glint_roughness"))));
-            auto* Spec = Node<UMaterialExpressionConstant>(M,-1650,1050);
-            Spec->R = W->GetNumberField(TEXT("snow_specular"));
-            Add(TEXT("CoverSpec"),Spec);
-            if (bZone)
-            {
-                auto* Zone = Node<UMaterialExpressionTextureObject>(M,-1650,1230);
-                Zone->SamplerType = SAMPLERTYPE_LinearColor;
-                Zone->Texture = Texture(ZoneFile,SAMPLERTYPE_LinearColor,true);
-                if (!Zone->Texture) return false;
-                Add(TEXT("CoverZone"),Zone);
-                auto* Mult = Node<UMaterialExpressionConstant>(M,-1650,1510);
-                Mult->R = W->GetNumberField(TEXT("coverage_multiplier"));
-                Add(TEXT("CoverZoneMult"),Mult);
-            }
-            if (bDirt)
-            {
-                const FJson& D = *Dirt;
-                CoverVector(TEXT("DirtAO"),9,FLinearColor(D->GetNumberField(TEXT("dirt_ao")),
-                    D->GetNumberField(TEXT("dirt_ao_sharpness")),D->GetNumberField(TEXT("weathering_on_dirt_amount"))));
-                CoverVector(TEXT("DirtDetail"),10,FLinearColor(D->GetNumberField(TEXT("dirt_detail_ao")),
-                    D->GetNumberField(TEXT("dirt_detail_sharpness")),D->GetNumberField(TEXT("dirt_detail_mask"))));
-                CoverVector(TEXT("DirtTint"),11,LinearRGB(D,TEXT("color")));
-                CoverVector(TEXT("DirtFinish"),12,FLinearColor(D->GetNumberField(TEXT("dirt_roughness")),
-                    D->GetNumberField(TEXT("dirt_roughness_blend")),0));
-            }
-            Ed->Specular.Connect(4,Expr);
-        }
+#include "RockWeathering.inl"
         if (bVista)
         {
             const auto& V = *Vista;
@@ -686,6 +651,8 @@ struct FBuilder
         ;
         Expr->Code.ReplaceInline(TEXT("HD2_VISTA_PASS"),bVista ? TEXT("1") : TEXT("0"));
         Expr->Code.ReplaceInline(TEXT("HD2_ROCK_COVER"),bCover ? TEXT("1") : TEXT("0"));
+        Expr->Code.ReplaceInline(TEXT("HD2_ROCK_SNOW"),bSnow ? TEXT("1") : TEXT("0"));
+        Expr->Code.ReplaceInline(TEXT("HD2_COVER_GRADE"),*CoverGrade);
         Expr->Code.ReplaceInline(TEXT("HD2_ROCK_DIRT"),bDirt ? TEXT("1") : TEXT("0"));
         Expr->Code.ReplaceInline(TEXT("HD2_ROCK_ZONE"),bZone ? TEXT("1") : TEXT("0"));
         const TArray<TSharedPtr<FJsonValue>>* Grades;
@@ -728,6 +695,7 @@ struct FBuilder
             || Data->TryGetObjectField(TEXT("rock"),ProjectedData))
         {
             if (!Projected(M,*ProjectedData,bColony,bPlatform)) return nullptr;
+            if (!WeatherSurface(M,Data)) return nullptr;
             M->PostEditChange();
             if (!Save(M)) return nullptr;
             Materials.Add(Key,M);
@@ -838,6 +806,7 @@ struct FBuilder
                 Ed->SubsurfaceColor.Connect(0,Transmitted);
             }
         }
+        if (!WeatherSurface(M,Data) || !SpecialWeathering(M,Data)) return nullptr;
         M->PostEditChange();
         if (!Save(M)) return nullptr;
         Materials.Add(Key,M);
@@ -1570,6 +1539,27 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
             auto* Mat = C->GetMaterial(i);
             if (!Mat || Mat->GetName()!=Slots[i]->AsObject()->GetStringField(TEXT("key")) || (Disabled && Disabled->GetMaterial(i)!=Mat))
                 return false;
+            const FJson& Slot = Slots[i]->AsObject();
+            const FJson* Rock = nullptr;
+            const bool bRockGraph = Slot->HasField(TEXT("weathering_info")) &&
+                Slot->TryGetObjectField(TEXT("rock"),Rock) &&
+                ((*Rock)->HasField(TEXT("cover")) || (*Rock)->HasField(TEXT("dirt")));
+            if (bRockGraph || Slot->HasField(TEXT("weathering")) || Slot->HasField(TEXT("special_weathering")))
+            {
+                // A material key alone also matches a job imported by an old
+                // commandlet which silently skipped its new surface fields.
+                bool bControl = false;
+                for (UMaterialExpression* E : Mat->GetMaterial()->GetExpressions())
+                {
+                    auto* P = Cast<UMaterialExpressionScalarParameter>(E);
+                    if (P && P->ParameterName==TEXT("WXDebug")) { bControl = true; break; }
+                }
+                if (!bControl)
+                {
+                    UE_LOG(LogSceneDumper,Error,TEXT("Missing weathering graph on %s"),*Mat->GetName());
+                    return false;
+                }
+            }
         }
         int32 NextVisible=0, NextHidden=0;
         for (int i=0;i<Bytes.Num()/64;++i)

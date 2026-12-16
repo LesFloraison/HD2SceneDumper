@@ -5,6 +5,8 @@
 #include "Engine/World.h"
 #include "Engine/PostProcessVolume.h"
 #include "EngineUtils.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "ImageUtils.h"
 #include "LevelEditorViewport.h"
 #include "ShaderCompiler.h"
@@ -18,6 +20,38 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
     FTSTicker::FDelegateHandle Ticker;
     FString Probe;
     int32 Ready = 0;
+
+    // Only used by the unattended preview process. Instance overrides are
+    // transient and do not touch the imported materials or saved packages.
+    static void MeshWeathering(UWorld* World, const FString& Mode)
+    {
+        TMap<UMaterialInterface*,UMaterialInstanceDynamic*> Overrides;
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            auto* Mesh = It->FindComponentByClass<UInstancedStaticMeshComponent>();
+            if (!Mesh) continue;
+            for (int32 Index=0; Index<Mesh->GetNumMaterials(); ++Index)
+            {
+                auto* Base = Mesh->GetMaterial(Index);
+                float Dummy;
+                if (!Base || !Base->GetScalarParameterValue(FMaterialParameterInfo(TEXT("WXDebug")),Dummy))
+                    continue;
+                auto*& D = Overrides.FindOrAdd(Base);
+                if (!D)
+                {
+                    D = UMaterialInstanceDynamic::Create(Base,World);
+                    if (Mode==TEXT("NoCover") || Mode==TEXT("Off")) D->SetScalarParameterValue(TEXT("WXCover"),0);
+                    if (Mode==TEXT("NoDirt") || Mode==TEXT("Off")) D->SetScalarParameterValue(TEXT("WXDirt"),0);
+                    if (Mode==TEXT("NoZone")) D->SetScalarParameterValue(TEXT("WXZone"),0);
+                    if (Mode==TEXT("CoverMask")) D->SetScalarParameterValue(TEXT("WXDebug"),1);
+                    if (Mode==TEXT("DirtMask")) D->SetScalarParameterValue(TEXT("WXDebug"),2);
+                }
+                Mesh->SetMaterial(Index,D);
+            }
+        }
+        UE_LOG(LogTemp,Display,TEXT("Mesh weathering %s on %d materials"),*Mode,Overrides.Num());
+    }
+
     bool Capture(float)
     {
         if (!GEditor || !GEditor->GetEditorWorldContext().World()) return true;
@@ -97,6 +131,19 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
                 {
                     View->EngineShowFlags.SetFog(false);
                     UE_LOG(LogTemp,Display,TEXT("Diagnostic view without height fog"));
+                }
+                FString Mode, Buffer;
+                if (FParse::Value(FCommandLine::Get(),TEXT("MeshWeathering="),Mode))
+                {
+                    MeshWeathering(World,Mode);
+                    if (Mode==TEXT("CoverMask") || Mode==TEXT("DirtMask")) Buffer = TEXT("BaseColor");
+                }
+                if (Buffer.IsEmpty()) FParse::Value(FCommandLine::Get(),TEXT("SceneBuffer="),Buffer);
+                if (Buffer==TEXT("BaseColor") || Buffer==TEXT("WorldNormal")
+                    || Buffer==TEXT("Roughness") || Buffer==TEXT("MaterialAO"))
+                {
+                    View->ChangeBufferVisualizationMode(FName(*Buffer));
+                    UE_LOG(LogTemp,Display,TEXT("Diagnostic buffer %s"),*Buffer);
                 }
             }
             View->Invalidate();

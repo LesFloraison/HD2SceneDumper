@@ -10,6 +10,7 @@ from PIL import Image
 
 from assets import _cache_version
 from environment_settings import _CORE, _decode, _number, _vector
+from rock_weathering import bind_rock_detail
 from terrain_materials import _pattern, _run
 
 
@@ -97,11 +98,4 @@ def bind_cover(surface, extra, weather, *, platform=False):
         mult = extra.get("weathering_coverage_multiplier")
         if weather.get("zone") and _vector(mult, 1) and 0 < mult[0] <= 1:
             surface["cover"].update(zone=weather["zone"], coverage_multiplier=mult[0])
-        # Matched snow programs 0x540d8d39 and 0xbddb43a2. Restrict this
-        # term to the neutral height gradient and non-metallic dirt path.
-        fields = ("dirt_ao", "dirt_ao_sharpness", "dirt_detail_ao", "dirt_detail_sharpness",
-                  "dirt_detail_mask", "weathering_on_dirt_amount", "dirt_roughness", "dirt_roughness_blend")
-        if (all(extra.get(k) == [0] for k in ("bottom_dirt_value", "top_dirt_value", "dirt_metallic"))
-                and _vector(extra.get("dirt_color"), 3)
-                and all(_vector(extra.get(k), 1) and 0 <= extra[k][0] <= 16 for k in fields)):
-            surface["cover"]["dirt"] = dict(color=extra["dirt_color"], **{k: extra[k][0] for k in fields})
+        bind_rock_detail(surface["cover"], extra)

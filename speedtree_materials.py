@@ -41,7 +41,8 @@ def prepare_snow_scatter(source, cfg, cache, report):
     from snow_resources import resolve_snow
 
     report["snow_scatter_instances"] = 0
-    snow = resolve_snow(source, cfg["game"], cfg["filediver"], cache)
+    confirmed = {v.get("projector") for v in report.get("terrain_materials", {}).values() if v.get("verified")}
+    snow = resolve_snow(source, cfg["game"], cfg["filediver"], cache, confirmed=confirmed)
     if snow:
         report["snow_resources"] = {k: snow[k] for k in
                                     ("control_entity", "resource_entity", "texture", "shader")}

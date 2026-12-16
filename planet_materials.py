@@ -153,7 +153,7 @@ class PlanetMaterials:
         self.targets = targets
         self.images = images
 
-    def material(self, model, idx, folder, rocks, kind):
+    def material(self, model, idx, folder, rocks, kind, *, grades=None, weathering=None):
         original = _id(model.doc["materials"][idx])
         replacement = self.materials.get(original)
         redirects = {}
@@ -177,7 +177,8 @@ class PlanetMaterials:
                 images[pos] = dict(original_image, name=pairs[_resource(original_image["name"])])
             model.doc = dict(model.doc, images=images)
             redirects["texture_overrides"] = pairs
-        return model.material(idx, folder, rocks, speedtree=kind == "speedtree", redirects=redirects)
+        return model.material(idx, folder, rocks, speedtree=kind == "speedtree", redirects=redirects,
+                              grades=grades, weathering=weathering)
 
 
 def prepare_planet_materials(source, cfg, cache, resolved, rocks, report):

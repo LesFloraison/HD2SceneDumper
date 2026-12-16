@@ -168,8 +168,12 @@ def validate_grid(path, w, h, stride):
         raise ValueError(f"Unexpected grid size: {path.name}")
 
 
-def ground(scene, source, folder, cfg, report):
+def ground(scene, source, folder, cfg, report, *, resources=None):
     data = read(source / "terrain.json")
+    if resources and "resource_overrides" not in data and (resources.materials or resources.textures):
+        # The F9 snapshot only stores projector names. Apply the same planet
+        # redirects as independent generation before resolving surface masks.
+        data["resource_overrides"] = dict(material=resources.materials, texture=resources.textures)
     w, h = data["width"], data["height"]
     mw, mh = data["material_width"], data["material_height"]
     validate_grid(source / "height.u16", w, h, 2)
@@ -275,6 +279,9 @@ def prepare(scene, source, folder, cfg, report, level):
         report["node_capture"] = None
         report["node_capture_error"] = str(exc)
     report["lighting"], report["environment"] = resolve_lighting(source, scene)
+    if scene["terrain"] and not historical:
+        from weathering_environment import prepare_environment
+        prepare_environment(source, cfg, report, generated)
     configure_lighting(result, report)
     if "clouds" in result:
         from cloud_rendering import bind_cloud_pattern
@@ -304,8 +311,10 @@ def prepare(scene, source, folder, cfg, report, level):
     report["unmapped"].extend(dict(type="unit", hash=key, instances=count)
                               for key, count in sorted(missing.items()))
     scatter = np.empty(0, SCATTER)
+    from weathering_resources import WeatheringResources
+    resources = WeatheringResources(source, report, cfg)
     if scene["terrain"]:
-        result["terrain"], scatter = ground(scene, source, folder, cfg, report)
+        result["terrain"], scatter = ground(scene, source, folder, cfg, report, resources=resources)
         if (source/"stamps.json").exists():
             result["stamps"] = stamp_origins(source, cfg, report)
             try:
@@ -329,23 +338,25 @@ def prepare(scene, source, folder, cfg, report, level):
                   foliage_ss_instances=0, platform_instances=0, illuminate_instances=0)
     helpers = classify(cfg["game"], cfg["filediver"], ROOT/".cache"/"models") if units else {}
     from rock_materials import resolve_rocks
-    rocks = resolve_rocks(ROOT, cfg, folder, report)
+    rocks = resolve_rocks(ROOT, cfg, folder, report, resources=resources)
     planet = None
     if generated and scene["terrain"]:
         from planet_materials import prepare_planet_materials
         planet = prepare_planet_materials(source, cfg, ROOT/".cache"/"models", resolved, rocks, report)
-    from arctic_weather import resolve_weathering
-    weather = resolve_weathering(source, cfg, ROOT/".cache"/"terrain", report)
-    if weather and rocks:
-        rocks["weather"] = weather
+    from weathering_environment import environment_resources
+    from weathering import Weathering, summarize
+    if resources.origin == "unresolved" and report.get("rock_binding"):
+        resources = WeatheringResources(source, report, cfg)
+    weather = environment_resources(report, resources.textures, cfg, ROOT/".cache"/"terrain")
     from speedtree_materials import prepare_snow_scatter, bind_snow_scatter
     snow = prepare_snow_scatter(source, cfg, ROOT/".cache"/"terrain", report)
-    if snow and rocks and report.get("rock_binding", {}).get("planet") == "arctic":
-        from snow_zone import prepare_snow_zone
-        zone = prepare_snow_zone(source, folder, cfg, report)
-        rocks["snow"] = dict(**snow, zone=zone)
-        if zone and "arctic_weathering" in report:
-            report["arctic_weathering"]["rock_zone_snow_weight"] = "inferred"
+    from terrain_weathering import prepare_terrain_weathering
+    zone = prepare_terrain_weathering(source, folder, cfg, report, result.get("terrain"), weather, snow)
+    if snow and zone and "g" in zone["channels"]:
+        snow = dict(snow, zone=zone["path"])
+        if "arctic_weathering" in report:
+            report["arctic_weathering"]["rock_zone_snow_weight"] = "inferred" if zone["inferred"] else "provided"
+    weathering = Weathering(resources, resolved.values(), cfg, ROOT/".cache"/"terrain", report, weather, snow, zone)
     report.update(rock_overridden_instances=0, rock_parameter_instances=0, unresolved_rocks=[])
     from asset_grading import mesh_grades
     grades = mesh_grades(report)
@@ -426,7 +437,7 @@ def prepare(scene, source, folder, cfg, report, level):
                 for asset, members, poses in batches:
                     transforms = positions(poses) if kind == "unit" else foliage(matches)
                     item = convert_model(path, kind, asset, folder, rocks, model=model, part_names=members,
-                                         planet=planet, grades=grades)
+                                         planet=planet, grades=grades, weathering=weathering)
                     if generated and kind == "unit" and resource not in helpers:
                         transforms = bake_road_mesh(item, units[resource], transforms, model, folder,
                                                     report, partitioned=bool(predicted))
@@ -535,7 +546,7 @@ def prepare(scene, source, folder, cfg, report, level):
             logging.exception("Unable to reconstruct water surface")
             report["water_error"] = str(exc)
     report["material_sources"] = dict(Counter(m["source"] for m in visible))
-    report["weathered_slots"] = sum("cover" in m.get("rock", m.get("platform", {})) for m in visible)
+    summarize(visible, report)
     report["materials_with_constant_color"] = sum(not {"albedo", "platform", "illuminate", "snow_scatter"}.intersection(m)
                                                  and m["source"] not in ("constant", "local_water") for m in visible)
     return result

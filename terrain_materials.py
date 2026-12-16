@@ -36,6 +36,17 @@ _SHADING_SCALARS = {
     0x76a3727d: "snow_tile_01",
 }
 
+# These parameters also occur as unused defaults on ordinary IMP materials.
+# Read them only for the programs which sample a snow mask.
+COVERING_PROGRAMS = ("0x87c0fa70076258a0", "0xf3c4524650eca6f5")
+SNOW_BLEND_PROGRAM = "0x0d646381cbbb56d7"
+_COVER_SCALARS = {id_string64(name) >> 32: name for name in (
+    "snow_amount", "snow_from_top", "snow_from_bottom", "snow_hardness_top",
+    "snow_hardness_bottom", "snow_mask", "snow_mask_depth", "snow_mask_tile",
+    "snow_mask_hardness", "snow_per_zone_disabling", "snow_normal_mask",
+    "wetness", "wetness_bottom", "trample_make_wet_weight", "trample_puddle_weight",
+)}
+
 # 25480438. The two snow pixel programs use different sampling coordinates.
 _SNOW_MATERIALS = {
     9: ("0xad5816e7fe1deae3", 3),
@@ -111,13 +122,17 @@ def _material(data: bytes) -> dict:
         raise ValueError("Invalid material parameter count")
     base = struct.unpack_from("<Q", data, 24)[0]
     shading = {"base_material": f"0x{base:016x}"}
+    cover = shading["base_material"] in (*COVERING_PROGRAMS, SNOW_BLEND_PROGRAM)
+    scalars = _SHADING_SCALARS | _COVER_SCALARS if cover else _SHADING_SCALARS
     for key, ref in zip(usages, ids):
+        if cover and key == 0x1e706dd3 and ref:
+            shading["snow_mask_texture"] = f"0x{ref:016x}"
         if key == 0x09bdff27 and ref:  # displacement_tex, B/A are grading masks
             shading["displacement"] = f"0x{ref:016x}"
         if key in (0x213aa1e1, 0xacf10dd1) and ref:
             shading["glints"] = f"0x{ref:016x}"
     for kind, _, key, offset, _ in struct.iter_unpack("<5I", data[start:values]):
-        if kind != 0 or (key != 0x51764e98 and key not in _SHADING_SCALARS):
+        if kind != 0 or (key != 0x51764e98 and key not in scalars):
             continue
         if values + offset + 4 > len(data):
             raise ValueError("Invalid material scalar offset")
@@ -128,7 +143,7 @@ def _material(data: bytes) -> dict:
             if value in range(1, 32):
                 result["material_index"] = int(value)
         else:
-            shading[_SHADING_SCALARS[key]] = int(value) if value.is_integer() else value
+            shading[scalars[key]] = int(value) if value.is_integer() else value
     if base:
         result["shading"] = shading
     return result
@@ -205,7 +220,7 @@ def _planet_materials(rows, overrides, game, fd, root):
                 row[key] = textures.get(row[key], row[key])
         if "shading" in row:
             shading = row["shading"] = row["shading"].copy()
-            for key in ("displacement", "glints"):
+            for key in ("displacement", "glints", "snow_mask_texture"):
                 if key in shading:
                     shading[key] = textures.get(shading[key], shading[key])
         if target and "albedo" not in row:
@@ -218,7 +233,7 @@ def _planet_materials(rows, overrides, game, fd, root):
 
 
 def _catalogue(game, fd, root):
-    cache = root / "projectors-v5.json"
+    cache = root / "projectors-v6.json"
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     projectors, materials = {}, {}
@@ -507,7 +522,8 @@ def resolve_terrain(scene: dict, terrain: dict, game: Path, filediver: Path,
     if (source is not None and str(scene.get("build")) == "25480438"
             and any(row.get("snow") for row in rows.values())):
         from snow_resources import resolve_snow
-        snow = resolve_snow(source, game, filediver, cache)
+        confirmed = {v["projector"] for v in rows.values() if v["evidence"] in ("world", "loaded")}
+        snow = resolve_snow(source, game, filediver, cache, confirmed=confirmed)
     result = {}
     for slot, row in rows.items():
         verified = not legacy and row["evidence"] in {"loaded", "world"} and not row["baked"]

@@ -15,7 +15,7 @@ float2 baseSq = baseXY*baseXY;
 baseXY *= rsqrt(max(1-baseSq.x-baseSq.y, max(baseSq.x,baseSq.y)*.000061));
 float3 G = (baseXY.x*T+baseXY.y*B)*RockStrength.x;
 float3 N = normalize(lerp(normalize(V+G),V,RockBlend.y));
-#if HD2_ROCK_COVER
+#if HD2_ROCK_SNOW
 float3 q = abs(N);
 float3 weights = q.x>q.y && q.x>q.z ? float3(1,0,0) :
     (q.y>=q.x && q.y>q.z ? float3(0,1,0) : float3(0,0,1));
@@ -75,43 +75,66 @@ float3 n = normalize(V+G+normalDelta);
 RockNormal = float3(dot(n,T),dot(n,B),dot(n,V));
 RockAO = saturate(lerp(1,RockBase.b,RockStrength.z)*lerp(1,surface.b,RockDetailAO.x));
 RockRough = .045+.955*saturate(surface.a);
+float dirt = 0;
+float extraCover = 0;
+float amount = 0;
+)SHADER")
+TEXT(R"SHADER(
+#if HD2_ROCK_DIRT
+// Local metres, before instance transforms. The gradient modifies cavity
+// thresholds below zero and places a lower bound on dirt above zero.
+float span = DirtHeight.x-DirtHeight.y;
+float tDirt = abs(span) > .00001 ? saturate((P.z-DirtHeight.y)/span) : 0;
+float bias = lerp(DirtValues.y,DirtValues.x,smoothstep(0,1,tDirt));
+float fine = saturate(1-surface.b+min(0,bias));
+float fineDirt = smoothstep(0,max(.0001,1-DirtDetail.y),saturate(fine-(1-DirtDetail.x)));
+float cavity = saturate(1-RockBase.b+min(0,bias)-pow(max(0,surface.b*.5),4));
+float baseDirt = smoothstep(0,max(.0001,1-DirtAO.y),cavity-saturate(1-DirtAO.x));
+float dirtMask = saturate(max(max(fineDirt,baseDirt),max(bias,RockBase.a*DirtDetail.z)));
+dirt = dirtMask*saturate(WXDirt);
+albedo = lerp(albedo,pow(abs(DirtTint),2.2),max(dirtMask,.001)*saturate(WXDirt));
+RockRough = lerp(RockRough,.045+.955*DirtFinish.x,saturate(dirt*DirtFinish.y));
+extraCover = dirt*DirtAO.z;
+#endif
+#if HD2_ROCK_COVER || HD2_ROCK_DIRT
+// 0x5a5677966cb2bc29 PS 3/5. Local height tints the base after dirt
+// and before the two asset grades. Its fade is independent of coverage.
+float tintWeight = pow(saturate(P.z/max(.001,RockTintFade.x)),max(.001,RockTintFade.y));
+albedo *= lerp(RockBottomTint,RockTopTint,tintWeight);
+#endif
+HD2_ROCK_GRADE
+#if HD2_ROCK_DIRT
+// Both permutations use dirt_metallic as a post-grade tint factor.
+albedo = lerp(albedo,DirtTint,saturate(dirt*DirtFinish.z));
+#endif
 #if HD2_ROCK_COVER
-// Arctic PS 0x540d8d39 and 0xbddb43a2. Work in world metres so that
-// rotation of each instance affects its snow.
+// Ordinary rock PS 0x5a5677966cb2bc29 (5, 75) and Arctic PS 0x540d8d39,
+// 0xbddb43a2. The cover texture follows world axes, unlike the rock array.
 float3 flipY = float3(1,-1,1);
 float3 pos = CoverPosition * (.01*flipY);
 float3 geom = normalize(Parameters.TangentToWorld[2]) * flipY;
 float3 detailN = normalize(mul(RockNormal,Parameters.TangentToWorld)) * flipY;
 float c = saturate(CoverLocal.x);
 #if HD2_ROCK_ZONE
-// Estimated from the captured zone mixture and each zone's snow weight.
+// Only bind an explicitly available green channel. The runtime shader
+// samples mip 1 of generated_zone_material_input, never the raw zone IDs.
 float2 zoneUV = CoverPosition.xy/204800 + .5;
-c = saturate(c + CoverZoneMult*Texture2DSampleLevel(CoverZone,CoverZoneSampler,zoneUV,1).g);
+c = saturate(c + saturate(WXZone)*CoverZoneMult*Texture2DSampleLevel(CoverZone,CoverZoneSampler,zoneUV,1).g);
 #endif
-float extraSnow = 0;
-#if HD2_ROCK_DIRT
-float fineDirt = smoothstep(0,max(.0001,1-DirtDetail.y),DirtDetail.x-surface.b);
-float cavity = saturate(1-RockBase.b-pow(max(0,surface.b*.5),4));
-float baseDirt = smoothstep(0,max(.0001,1-DirtAO.y),cavity-(1-DirtAO.x));
-float dirt = saturate(max(max(fineDirt,baseDirt),RockBase.a*DirtDetail.z));
-albedo = lerp(albedo,pow(abs(DirtTint),2.2),max(dirt,.001));
-RockRough = lerp(RockRough,.045+.955*DirtFinish.x,saturate(dirt*DirtFinish.y));
-extraSnow = dirt*DirtAO.z;
-#endif
-#endif
-HD2_ROCK_GRADE
-#if HD2_ROCK_COVER
+if (CoverHeight.x <= 99.9)
+    c *= pow(1-saturate(P.z/max(.001,CoverHeight.x)),max(.001,CoverHeight.y));
 float up = (clamp(geom.z,-.05,1)+.05)/1.05;
 float smoothWeight = saturate(((up+pow(c,.7)-1)*2.5-.1)/1.1);
-smoothWeight = saturate(smoothWeight+extraSnow);
-float3 sn = normalize(lerp(detailN,geom,saturate(smoothWeight*CoverSurface.y)));
+smoothWeight = saturate(smoothWeight+extraCover);
+float3 sn = normalize(lerp(detailN,geom,saturate(smoothWeight*CoverSurface.y)*saturate(WXCover)));
 float slopeWeight = saturate(((clamp(sn.z,-.125,1)+.125)/1.125+c*c-1)*2.5/(c*c+.001));
 float occlusionWeight = saturate((1-RockAO)*CoverLocal.y*saturate(sn.z)-CoverLocal.z);
-float amount = saturate(slopeWeight + occlusionWeight + extraSnow);
+amount = saturate(slopeWeight + occlusionWeight + extraCover)*saturate(WXCover);
 float3 w = abs(sn);
 bool useX = w.x > w.y && w.x > w.z;
 bool useY = w.y >= w.x && w.y > w.z;
 float2 plane = useX ? pos.yz : (useY ? pos.xz : pos.xy);
+#if HD2_ROCK_SNOW
 float4 pnrb = Texture2DSample(CoverPNRB,CoverPNRBSampler,plane*CoverSurface.x);
 float2 d = pnrb.rg*2-1;
 float2 snowSlope = -d*rsqrt(max(1-dot(d,d),max(d.x*d.x,d.y*d.y)/16384.0));
@@ -127,6 +150,26 @@ RockSpec = lerp(.5,saturate(pnrb.a*CoverSpec),amount);
 RockAO += .5*(1-RockAO)*amount;
 albedo = lerp(albedo,pow(max(CoverBase,.000001),1+pnrb.b),amount);
 albedo = lerp(albedo,saturate(amount*CoverFuzz),amount*(1-saturate(dot(finalN,Parameters.CameraVector))));
+#else
+// Cover alpha is unused. Grade the linear RGB separately from the two
+// base grades. The NAR texture stores unmodified XY, occlusion and roughness.
+float2 coverUV = plane*CoverSurface.x;
+float3 coverRGB = Texture2DSample(CoverAlbedo,CoverAlbedoSampler,coverUV).rgb;
+float4 nar = Texture2DSample(CoverNAR,CoverNARSampler,coverUV);
+HD2_COVER_GRADE
+albedo = lerp(albedo,saturate(coverRGB),amount);
+float2 d = nar.rg*2-1;
+float2 perturb = -d*rsqrt(max(1-dot(d,d),max(d.x*d.x,d.y*d.y)/16384.0));
+float3 grad = useX ? float3(0,perturb) : (useY ? float3(perturb.x,0,perturb.y) : float3(perturb,0));
+grad -= dot(grad,sn)*sn;
+float3 finalN = normalize(lerp(sn,normalize(sn+grad*CoverSurface.z),amount))*flipY;
+RockNormal = normalize(mul(Parameters.TangentToWorld,finalN));
+RockRough = lerp(RockRough,.045+.955*nar.a,amount);
+RockAO = min(RockAO,lerp(1,nar.b,amount));
+#endif
+#endif
+#if HD2_ROCK_COVER || HD2_ROCK_DIRT
+if (WXDebug > .5) return WXDebug < 1.5 ? amount.xxx : dirt.xxx;
 #endif
 return albedo;
 )SHADER")

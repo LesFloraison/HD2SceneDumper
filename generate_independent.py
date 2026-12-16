@@ -197,8 +197,13 @@ def snapshot(config, fields, row, terrain, material, settings, output, *, densit
         meta["levels_complete"] = False
         meta["missing_model_instances"] = len(missing_models)
         meta["missing_models"] = sorted(set(missing_models))
-    if "arctic_planet_specific_projector" in meta["projectors"]:
-        meta["asset_grading_entity"] = f"0x{config.planet(fields['planet_settings']).u64(0xb0):016x}"
+    # These are separate planet entities. The environment can have zero
+    # coverage while rock or bark shaders still use the asset grading LUT.
+    planet = config.planet(fields["planet_settings"])
+    for field, offset in (("asset_grading_entity", 0xb0), ("weathering_entity", 0x360)):
+        key = planet.u64(offset)
+        if key not in (0, 0xffffffffffffffff):
+            meta[field] = f"0x{key:016x}"
     _write(output / "terrain.json", meta)
     _write(output / "stamps.json", dict(terrain.levels, captured=len(levels), skipped=0))
     _write(output / "water.json", _water(config, fields, row, settings))

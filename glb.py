@@ -277,7 +277,7 @@ class Model:
                 arrays["vista"][key] = extra.get(key,[1])[0]
         rec.update(rock=arrays, albedo=arrays["albedo"][0], source="vista" if vista else "rock_array")
 
-    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None, grades=None):
+    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None, grades=None, weathering=None):
         m = self.doc["materials"][idx] if idx is not None else {}
         pbr, extra = m.get("pbrMetallicRoughness", {}), m.get("extras", {})
         color = pbr.get("baseColorFactor")
@@ -339,6 +339,8 @@ class Model:
             bind_cover(rec["platform"], extra, rocks["weather"], platform=True)
         if "emissive_f_stop_10_intensity_map" in extra:
             self._lamp(rec, extra, directory)
+        if weathering:
+            weathering.bind(rec, extra, grades)
         rec["key"] = "M_" + hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()[:24]
         return rec
 
@@ -452,7 +454,7 @@ def compact_model(source: Path, target: Path):
 
 
 def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
-                  model=None, part_names=None, planet=None, grades=None):
+                  model=None, part_names=None, planet=None, grades=None, weathering=None):
     from mesh_tangents import tangents
     if model is None:
         model = Model(path)
@@ -485,8 +487,13 @@ def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
         faces = remap.reshape(-1, 3)
         if mat not in slots:
             slots[mat] = len(materials)
-            materials.append(planet.material(model, mat, folder, rocks, kind) if planet and mat is not None
-                             else model.material(mat, folder, rocks, **({"grades": grades} if grades else {})))
+            options = {}
+            if grades:
+                options["grades"] = grades
+            if weathering:
+                options["weathering"] = weathering
+            materials.append(planet.material(model, mat, folder, rocks, kind, **options) if planet and mat is not None
+                             else model.material(mat, folder, rocks, **options))
         slot = slots[mat]
         xyz = (pos @ world[:3, :3].T + world[:3, 3]) * 100
         normals = (model.array(a["NORMAL"])[used] @ np.linalg.inv(world[:3, :3])

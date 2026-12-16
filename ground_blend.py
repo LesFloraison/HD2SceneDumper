@@ -15,6 +15,22 @@ from asset_grading import terrain_grades
 from terrain_materials import _cache_version, _textures
 
 
+_ICE_PREVIEWS = {10: "0xd6ad8e24071f1bb7", 11: "0x8e2d63f90c83716b"}
+
+
+def _ice_preview(layer, item):
+    # Only these two 25480438 slots resolve to a baked minimap substitute.
+    # A substitute's displacement and grading parameters do not describe ice.
+    slot = layer["slot"]
+    return (slot in _ICE_PREVIEWS and item.get("material") == _ICE_PREVIEWS[slot]
+            and item.get("projector") == "arctic_planet_specific_projector"
+            and item.get("projector_slot") == slot and item.get("indexing") == "projector_slot"
+            and item.get("evidence") in ("world", "loaded") and item.get("minimap") is True
+            and item.get("verified") is False and layer.get("tiling") == .25
+            and not layer.get("flip_v") and not layer.get("nar_roughness")
+            and layer.get("albedo") and layer.get("nar"))
+
+
 def plan_arrays(terrain, report):
     """One UE array per semantic and native resolution. Do not resample slices.
 
@@ -49,7 +65,7 @@ def plan_arrays(terrain, report):
 
 
 def prepare_blend(layers, cfg, folder, report):
-    """Enable the height-aware pass only for a complete set of supported inputs."""
+    """Require verified displacement for each layer entering the height pass."""
     info = report["terrain_blend"] = {"enabled": False}
     if not layers or str(report.get("build")) != "25480438":
         info["reason"] = "unsupported capture"
@@ -57,9 +73,13 @@ def prepare_blend(layers, cfg, folder, report):
     selected = {}
     snow = {}
     neutral = set()
+    previews = set()
     for layer in layers:
         slot = layer["slot"]
         item = report["terrain_materials"].get(str(slot), {})
+        if slot not in previews and slot not in selected and _ice_preview(layer, item):
+            previews.add(slot)
+            continue
         shader = item.get("shading") or {}
         mode = shader.get("uv_mapping_technique")
         strength = shader.get("bomb_sharpen")
@@ -76,7 +96,7 @@ def prepare_blend(layers, cfg, folder, report):
             if (slot == 9 and item["material"] == "0xad5816e7fe1deae3"
                     and height == "0x5b2322082cc68f96" and mode == 2):
                 neutral.add(height)
-        if not (1 <= slot <= 31 and slot not in selected and item.get("verified")
+        if not (1 <= slot <= 31 and slot not in selected and slot not in previews and item.get("verified")
                 and layer.get("tiling_verified") and math.isclose(layer.get("tiling") or 0, tiling, abs_tol=1e-7)
                 and layer.get("flip_v") and layer.get("nar_roughness")
                 and layer.get("albedo") and layer.get("nar") and height
@@ -84,6 +104,10 @@ def prepare_blend(layers, cfg, folder, report):
             info["reason"] = f"unsupported or incomplete terrain layer {slot}"
             return
         selected[slot] = (height, int(mode), strength)
+
+    if not selected:
+        info["reason"] = "no verified terrain layers"
+        return
 
     try:
         game, fd = Path(cfg["game"]).resolve(), Path(cfg["filediver"]).resolve()
@@ -121,10 +145,15 @@ def prepare_blend(layers, cfg, folder, report):
         return
 
     for layer in layers:
+        if layer["slot"] in previews:
+            layer["blend_mode"] = 4  # Separate linear sampling, outside the height prepass.
+            continue
         height, mode, strength = selected[layer["slot"]]
         layer.update(blend_mode=mode, bomb_sharpen=strength, displacement=paths[height])
         if layer["slot"] in snow:
             layer["snow"] = params
+    if previews:
+        info["linear_minimap_layers"] = sorted(previews)
     # Source GPU programs take an array of displacement slices. We resolve
     # their source textures from each material, not the live GPU descriptor.
     info.update(enabled=True, prepass="0x972691f0d6cab16b", package="18235e0c9ec0e636.gpu_resources",

@@ -127,15 +127,35 @@ def _static_bindings(grading, game, fd):
     return snow
 
 
-def resolve_snow(source, game, fd, cache):
+def _snow_biome(terrain, confirmed=()):
+    # Snow Control can be present in a non-snow environment. A grading
+    # entity alone is likewise insufficient evidence for a PNRB binding.
+    biome = terrain.get("biome")
+    if biome:
+        return biome in ("arctic", "arctic_coldrocky", "cyberstan")
+    for group in ("_planet_specific_projector", "_planet_generic_projector"):
+        for rows in (terrain.get("projector_overrides", []), confirmed, terrain.get("projectors", [])):
+            planets = [p for p in rows if isinstance(p, str) and p.endswith(group)]
+            if planets:
+                return all(p.startswith(("arctic_planet_", "arctic_coldrocky_planet_")) for p in planets)
+    return False
+
+
+def resolve_snow(source, game, fd, cache, *, confirmed=()):
     """Resolve either a live environment or the independent planet configuration."""
     try:
+        snapshot = Path(source) / "terrain.json"
+        terrain = json.loads(snapshot.read_bytes()) if snapshot.is_file() else {}
+        if not _snow_biome(terrain, confirmed):
+            return None
         path = Path(source) / "environment.json"
         if path.is_file():
             snow = _bindings(json.loads(path.read_bytes()))
         else:
-            terrain = Path(source) / "terrain.json"
-            grading = json.loads(terrain.read_bytes()).get("asset_grading_entity") if terrain.is_file() else None
+            grading = terrain.get("asset_grading_entity")
+            if not grading and (Path(source) / "independent.json").is_file():
+                from weathering_environment import planet_entities
+                grading = planet_entities(Path(source), terrain, {}).get("asset_grading_entity")
             if not grading:
                 return None
             snow = _static_bindings(grading, game, fd)

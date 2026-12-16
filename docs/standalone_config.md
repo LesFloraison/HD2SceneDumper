@@ -75,7 +75,9 @@ print(cfg.territory(fields["planet_settings"], 178).u32(0x78))
 - Julheim 的 `arctic_planet_specific_projector` 槽 10、11 分别为 `ice_clear`（`0xd6ad8e24071f1bb7`）和 `ice_frosty`（`0x8e2d63f90c83716b`）。`terrain_ice` 着色器 `0x0f80b1dbce8d9239` 用冰面纹理的不同通道计算颜色和覆盖率，结合 `snow_mask` 0.25 或 0.75、雪数组第 0 片、扭曲、视差和颜色分级。两个位移 ID `0x431e586ff7618ec8` 和 `0x57e44adbc79438d4` 在本机资源索引中均无记录。虽然能提取 `arctic_ice_albedo_graded` 和 `arctic_ice_nar`，直接把两张图作为普通地表贴图会解释错通道。当前预览仍用相应小地图材质，明确标记 `minimap=true`、`verified=false`。
 - 虫族投影器槽 22、23、24 各有 2、2、1 个不同的星球替换目标，五种都含普通 albedo 与 NAR。光能族投影器的槽 22 至 25 在原始 unit 中均为 `m_missing_terrain`（`0xc91688bd05dc6ff1`），本机 44 组星球替换均未提供对应资源。两张光能族独立测试图中，`primordial_blue` 有 6 个像素对槽 23 的权重大于零，`deciduous_autumn` 有 35 个。这些像素可追溯到关卡 `0x7ec2fee502bde119` 和 `0xfcf3e6dc9958e17c` 自带的地表权重图。启用但无法解析的材质槽计入导出报告的 `unresolved_layers`，不会套用另一阵营的材质。
 
-[导出回归测试](../tests/test_generation_overrides.py) 用 4 × 2 的合成权重图连接真实静态材质和导出流程。只启用槽 16 和 28 时，两层能使用同一份原版位移贴图进行高度混合。改用槽 10、11、23 和 28 时，`unverified_layers=[10,11]`，`unresolved_layers=[23]`。只要有不支持的活动层，[高度混合](../ground_blend.py) 就会对整张图关闭。此时槽 28 仍有颜色和法线贴图，依赖高级混合的旋转采样和闪光效果不会启用。
+北极槽 10、11 的小地图替代层独立使用原始权重和预览 UV，并在 `terrain_blend.linear_minimap_layers` 中列出。其他已核实的层继续执行[高度混合](../ground_blend.py)、旋转采样和[积雪覆盖](weathering.md)。小地图材质的位移、调色和雪遮罩参数不会参与冰面计算。
+
+[导出回归测试](../tests/test_generation_overrides.py) 用 4 × 2 的合成权重图连接真实静态材质和导出流程。只启用槽 16 和 28 时，两层能使用同一份原版位移贴图进行高度混合。改用槽 10、11、23 和 28 时，`unverified_layers=[10,11]`，`unresolved_layers=[23]`。槽 23 缺少可用的替代输入，此时仍会回退到整张图的权重混合。槽 28 保留颜色和法线贴图，依赖高级混合的旋转采样和闪光效果不会启用。
 
 ### UE 模型材质和纹理
 
