@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 import webbrowser
 
 
@@ -30,6 +29,7 @@ try:
     from scene_maps import terrain_extent, terrain_png
     from studio_health import runtime_checks
     from studio_jobs import Jobs, bounded, effects, plan_input, read, summary
+    from studio_window import StudioWindows
     from watch import watcher_state, singleton, WatcherBusy
 except ImportError as exc:
     if __name__ == "__main__":
@@ -329,6 +329,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def track_window(self, marker):
+        windows = self.server.windows
+        if windows is None:
+            return self.send_body(204, b"", "text/event-stream")
+        with windows.connection():
+            attached = windows.attach(marker)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if attached:
+                self.wfile.write(b"data: attached\n\n")
+            else:
+                # A normal browser tab has no dedicated HWND. EventSource holds
+                # this HTTP/1.0 connection until the tab closes, without timers.
+                self.wfile.write(b"retry: 1000\ndata: tab\n\n")
+                self.connection.settimeout(None)
+                self.connection.recv(1)
+
     def handle_request(self):
         server = self.server
         path = self.path.partition("?")[0]
@@ -352,10 +371,15 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(payload)
                 if not isinstance(data, dict):
                     raise ValueError("请求参数错误")
-            server.last_seen = time.monotonic()
+            if self.command == "GET":
+                window = re.fullmatch(r"api/window(?:/([0-9a-f]{12}))?", route)
+                if window:
+                    return self.track_window(window.group(1))
             assets = {"": ("index.html", "text/html; charset=utf-8"), "studio.css": ("studio.css", "text/css"),
                       "studio.js": ("studio.js", "text/javascript"), "logo.svg": ("logo.svg", "image/svg+xml")}
             if self.command == "GET" and route in assets:
+                if route == "" and server.windows is not None:
+                    server.windows.opening()
                 name, mime = assets[route]
                 return self.send_body(200, (ROOT / "scene_ui" / name).read_bytes(), mime)
             result = server.studio.request(self.command, route, data)
@@ -380,12 +404,12 @@ class StudioServer(ThreadingHTTPServer):
     request_queue_size = 32
 
 
-def server_for(studio):
+def server_for(studio, *, no_browser=False):
     server = StudioServer(("127.0.0.1", 0), Handler)
     server.host = "127.0.0.1:" + str(server.server_port)
     server.prefix = "/" + secrets.token_urlsafe(28) + "/"
     server.studio = studio
-    server.last_seen = time.monotonic()
+    server.windows = None if no_browser else StudioWindows()
     return server
 
 
@@ -394,7 +418,7 @@ def show(url):
                       ("ProgramFiles", "Google/Chrome/Application/chrome.exe")):
         exe = Path(os.environ.get(env, "")) / name
         if exe.is_file():
-            subprocess.Popen([str(exe), "--app=" + url, "--window-size=1440,936", "--no-first-run"])
+            subprocess.Popen([str(exe), "--app=" + url + "?app", "--window-size=1440,936", "--no-first-run"])
             return
     webbrowser.open(url)
 
@@ -405,23 +429,26 @@ def main():
     args = parser.parse_args()
     base = ROOT / "build/scene-studio"
     base.mkdir(exist_ok=True, parents=True)
-    logging.basicConfig(filename=base / "studio.log", level=logging.INFO)
+    logging.basicConfig(filename=base / "studio.log", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
     state = base / "server.json"
     try:
         with singleton(base):
             studio = Studio()
-            with server_for(studio) as server:
+            with server_for(studio, no_browser=args.no_browser) as server:
                 url = "http://" + server.host + server.prefix
                 save_info = {"url": url, "pid": os.getpid()}
                 state.write_text(json.dumps(save_info), encoding="utf-8")
-                if args.no_browser:
-                    print(url, flush=True)
-                else:
-                    show(url)
-                server.timeout = 1
                 try:
-                    while args.no_browser or studio.jobs.active() or time.monotonic() - server.last_seen < 125:
+                    logging.info("Studio started (pid=%s, manual=%s)", os.getpid(), args.no_browser)
+                    if args.no_browser:
+                        print(url, flush=True)
+                    else:
+                        show(url)
+                    server.timeout = 1
+                    while server.windows is None or server.windows.alive() or studio.jobs.active():
                         server.handle_request()
+                    logging.info("Studio exiting: no open windows or pending jobs")
                 finally:
                     state.unlink(missing_ok=True)
     except WatcherBusy:

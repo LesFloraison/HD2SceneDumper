@@ -1,4 +1,21 @@
 'use strict';
+// Give the native app window a temporary, non-secret title for discovery.
+// A browser tab instead keeps the event stream open until the page closes.
+function trackWindow() {
+  const title = document.title;
+  const marker = location.search === '?app' ? crypto.randomUUID().slice(-12) : '';
+  if (marker) document.title = `${title} [${marker}]`;
+  const channel = new EventSource('api/window' + (marker ? '/' + marker : ''));
+  channel.onmessage = (event) => {
+    document.title = title;
+    if (event.data === 'attached') channel.close();
+  };
+  channel.onerror = () => {
+    if (channel.readyState === EventSource.CLOSED) document.title = title;
+  };
+}
+trackWindow();
+
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 const e = (value) =>
@@ -120,11 +137,11 @@ const S = {
 const root = $('#detail'),
   popup = $('#popup'),
   dialog = $('#dialog');
-async function api(route, data) {
+async function api(route, data, signal) {
   const r = await fetch(
     'api/' + route,
     data === undefined
-      ? {}
+      ? { signal }
       : {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Studio': '1' },
@@ -332,9 +349,9 @@ async function selectCapture(id, reset = true) {
   drawDetail();
   if (S.tab === 'result') await loadMatches();
 }
-async function loadMatches() {
+async function loadMatches(signal) {
   const id = S.selected;
-  const match = await api('matches/' + id);
+  const match = await api('matches/' + id, undefined, signal);
   if (id !== S.selected) return;
   S.match = match;
   if (S.tab === 'result') drawDetail();
@@ -876,8 +893,8 @@ async function page(key) {
   }
   if (key === 'captures') scale();
 }
-async function loadOutputs() {
-  S.outputs = await api('outputs');
+async function loadOutputs(signal) {
+  S.outputs = await api('outputs', undefined, signal);
   drawJobs();
 }
 function drawJobs() {
@@ -960,12 +977,12 @@ function outputModal(id) {
     'large',
   );
 }
-async function showJob(key, refreshing = false) {
+async function showJob(key, refreshing = false, signal) {
   if (!refreshing) {
     modal('任务详情', empty('正在读取任务…'), 'large');
     S.task = key;
   }
-  const t = await api('task/' + key);
+  const t = await api('task/' + key, undefined, signal);
   if (!dialog.open || S.task !== key) return;
   const active = running(t),
     wasLog = $('#joblog')?.open;
@@ -1019,45 +1036,61 @@ function watcher(state) {
   $('#watch').innerHTML =
     `<span class="dot ${['watch', 'offline'].includes(state.mode) ? 'green' : 'amber'}"></span>${texts[state.mode] || '未监听'}${icon('down')}`;
 }
-let pollBusy = false;
+let pollController = null;
+let pollStarted = 0;
+function resumePoll() {
+  // A single wake-up can dispatch visibilitychange, pageshow and focus together.
+  if (document.hidden || Date.now() - pollStarted < 1000) return;
+  if (pollController) pollController.abort('resume');
+  else poll();
+}
 async function poll() {
-  if (pollBusy) return;
-  pollBusy = true;
+  if (pollController) return;
+  pollStarted = Date.now();
+  const controller = new AbortController();
+  pollController = controller;
+  const { signal } = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    const state = await api('status');
+    const state = await api('status', undefined, signal);
     watcher(state.watcher);
     const last = S.jobs;
-    S.jobs = state.tasks;
     $('#alert').hidden = !state.error;
     $('#alert').textContent = state.error;
-    const count = S.jobs.filter(running).length;
-    $('#activeCount').textContent = count ? count : '';
-    for (const task of S.jobs) {
-      const old = last.find((t) => t.id === task.id);
-      if (old && running(old) && !running(task)) {
-        if (!dialog.open) toast(task.name + ' · ' + task.stage, task.status === 'failed');
-        if (task.capture === S.selected) {
-          S.match = null;
-          S.matchId = task.output_id;
-          S.reportIndex = 0;
-          if (S.tab === 'result') await loadMatches();
-        }
-        if (S.page === 'tasks' && S.jobTab === 'outputs') await loadOutputs();
+    const finished = state.tasks.filter(
+      (task) => !running(task) && last.some((t) => t.id === task.id && running(t)),
+    );
+    for (const task of finished) {
+      if (task.capture === S.selected) {
+        S.match = null;
+        S.matchId = task.output_id;
+        S.reportIndex = 0;
+        if (S.tab === 'result') await loadMatches(signal);
       }
     }
+    if (finished.length && S.page === 'tasks' && S.jobTab === 'outputs') await loadOutputs(signal);
     if (
       S.task &&
       dialog.open &&
-      (last.some((t) => t.id === S.task && running(t)) || S.jobs.some((t) => t.id === S.task && running(t)))
+      (last.some((t) => t.id === S.task && running(t)) || state.tasks.some((t) => t.id === S.task && running(t)))
     )
-      await showJob(S.task, true);
+      await showJob(S.task, true, signal);
+    // An interrupted detail read must still be retried on the next poll.
+    S.jobs = state.tasks;
+    $('#activeCount').textContent = S.jobs.filter(running).length || '';
+    if (!dialog.open) {
+      for (const task of finished) toast(task.name + ' · ' + task.stage, task.status === 'failed');
+    }
     if (S.page === 'tasks' && S.jobTab === 'jobs' && JSON.stringify(S.jobs) !== JSON.stringify(last))
       drawJobs();
   } catch (ex) {
+    if (signal.reason === 'resume') return;
     $('#alert').hidden = false;
-    $('#alert').textContent = '本地连接暂时不可用 · ' + ex.message;
+    $('#alert').textContent = signal.aborted ? '本地服务响应超时，正在重试…' : '本地连接暂时不可用 · ' + ex.message;
   } finally {
-    pollBusy = false;
+    clearTimeout(timeout);
+    pollController = null;
+    if (signal.reason === 'resume') poll();
   }
 }
 async function startJob(data) {
@@ -1380,6 +1413,9 @@ async function boot() {
   S.config = await api('config');
   setupGen();
   await refresh(true);
+  document.addEventListener('visibilitychange', resumePoll);
+  window.addEventListener('pageshow', resumePoll);
+  window.addEventListener('focus', resumePoll);
   setInterval(poll, 3400);
   setInterval(() => {
     if (S.page === 'captures' && !dialog.open) refresh().catch((ex) => toast(ex.message, true));

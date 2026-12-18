@@ -1,9 +1,11 @@
 """Exercise the local Studio session and workspace index without running external tools."""
+from contextlib import closing, nullcontext
 from http.client import HTTPConnection
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -56,6 +58,34 @@ class StudioHttpTests(unittest.TestCase):
         self.assertEqual(self.send("api/status", headers={"Host": "other.invalid"})[0], 404)
         self.app.request.assert_not_called()
 
+    def test_window_registration_is_private_and_independent_of_status(self):
+        with patch.object(self.server.windows, "attach", return_value=True) as attach:
+            route = "api/window/0123456789ab"
+            self.assertEqual(self.send(route, prefix="/")[0], 404)
+            self.assertEqual(self.send(route, headers={"Host": "outside.invalid"})[0], 404)
+            attach.assert_not_called()
+            status, headers, body = self.send(route)
+            self.assertEqual((status, headers.get_content_type()), (200, "text/event-stream"))
+            self.assertEqual(body, b"data: attached\n\n")
+            attach.assert_called_once_with("0123456789ab")
+            self.app.request.assert_not_called()
+
+    def test_tab_connection_ends_when_browser_disconnects(self):
+        windows = self.server.windows
+        with closing(HTTPConnection(*self.server.server_address, timeout=3)) as client:
+            client.request("GET", self.server.prefix + "api/window")
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.readline(), b"retry: 1000\n")
+                self.assertEqual(response.readline(), b"data: tab\n")
+                self.assertEqual(windows.connections, 1)
+                self.app.request.return_value = {}
+                self.assertEqual(self.send("api/status")[0], 200)
+        deadline = time.monotonic() + 2
+        while windows.connections and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(windows.connections, 0)
+
     def test_only_same_origin_json_commands_are_accepted(self):
         for key, value in (("Origin", "https://other.invalid"), ("X-Studio", "0"),
                            ("Content-Type", "text/plain")):
@@ -88,6 +118,46 @@ class StudioHttpTests(unittest.TestCase):
         self.app.request.side_effect = ValueError("无效的采集目录名称")
         status, _, body = self.send("api/capture/bad")
         self.assertEqual((status, json.loads(body)), (400, {"error": "无效的采集目录名称"}))
+
+
+class StudioLifetimeTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.state = root / "build/scene-studio/server.json"
+        self.enterContext(patch.object(scene_studio, "ROOT", root))
+        self.enterContext(patch.object(scene_studio.logging, "basicConfig"))
+        self.enterContext(patch.object(scene_studio, "singleton", return_value=nullcontext()))
+        self.studio = self.enterContext(patch.object(scene_studio, "Studio")).return_value
+        self.server = self.enterContext(patch.object(scene_studio, "server_for")).return_value.__enter__.return_value
+        self.server.host = "127.0.0.1:49999"
+        self.server.prefix = "/private/"
+        self.show = self.enterContext(patch.object(scene_studio, "show"))
+        self.enterContext(patch("sys.argv", ["scene_studio.py"]))
+
+    def test_waits_for_pending_jobs_after_last_window_exits(self):
+        self.server.windows.alive.side_effect = [True, False, False, False]
+        self.studio.jobs.active.side_effect = [True, True, False]
+        self.server.handle_request.side_effect = lambda: self.assertTrue(self.state.exists())
+        scene_studio.main()
+        self.assertEqual(self.server.handle_request.call_count, 3)
+        self.show.assert_called_once_with("http://127.0.0.1:49999/private/")
+        self.assertFalse(self.state.exists())
+
+    def test_manual_session_ignores_windows_and_cleans_up_on_interrupt(self):
+        self.server.windows = None
+        self.server.handle_request.side_effect = [None, KeyboardInterrupt]
+        with patch("sys.argv", ["scene_studio.py", "--no-browser"]), patch("builtins.print"), \
+                self.assertRaises(KeyboardInterrupt):
+            scene_studio.main()
+        self.show.assert_not_called()
+        self.assertEqual(self.server.handle_request.call_count, 2)
+        self.assertFalse(self.state.exists())
+
+    def test_browser_launch_failure_cleans_up_private_url(self):
+        self.show.side_effect = OSError("browser launch failed")
+        with self.assertRaises(OSError):
+            scene_studio.main()
+        self.assertFalse(self.state.exists())
 
 
 class StudioIndexTests(unittest.TestCase):
