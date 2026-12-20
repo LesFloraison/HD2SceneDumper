@@ -31,6 +31,44 @@ class AssetGradingTests(unittest.TestCase):
         self.assertEqual(list(grades), [1])
         np.testing.assert_allclose(grades[1], expected, atol=5e-6)
 
+    def test_separate_scalar_does_not_replace_hue_or_scale_the_lut(self):
+        # WARP dispatch of build 25480438's LUT shader using its reflected
+        # c0 layout: RGB, hue, saturation, value, contrast and midpoint.
+        self.values.update(asset_grade_color_terrain1=[1, .313237995, .313237995, 1.5],
+                           asset_grade_hue_terrain1=-.16, asset_grade_saturation_terrain1=.75,
+                           asset_grade_value_terrain1=1.06, asset_grade_contrast_terrain1=1.15,
+                           asset_grade_contrast_midpoint_terrain1=.5)
+        expected = [[.650531292, -.0892790556, .1899239421],
+                    [.767455399, .2542433739, -.03880675882],
+                    [-.1989869177, .2168727517, .230719924],
+                    [-.03974999115, -.0124512082, -.0124512082]]
+        for scalar in (0., .5, 1., 1.5, 2., 10.):
+            self.values["asset_grade_color_terrain1"][3] = scalar
+            np.testing.assert_allclose(mesh_grades(self.report)[1], expected, atol=5e-6)
+            self.assertEqual(self.values["asset_grade_color_terrain1"][3], scalar)
+
+    def test_non_unit_scalar_across_terrain_and_foliage(self):
+        sliders = {k.removesuffix("terrain1"): v for k, v in self.values.items()
+                   if k.endswith("_terrain1") and "color" not in k}
+        for name, color in (("terrain1", [1, .313238, .313238, 1.5]),
+                            ("terrain3", [1, 1, 1, 2]),
+                            ("moss", [1, .31113943, .31113943, 1.5])):
+            self.values.update({prefix + name: v for prefix, v in sliders.items()})
+            self.values["asset_grade_color_" + name] = color
+        shading = dict(grading_group_id=5, grading_group_id_secondary_color=1, grading_group_id_masked_details=20)
+        self.report.update(terrain_materials={"1": dict(verified=True, shading=shading)},
+                           terrain_blend={"enabled": True}, terrain_shading={})
+        layer = dict(slot=1, blend_mode=1, tiling_verified=True)
+        terrain_grades({"layers": [layer]}, self.report)
+        grades = mesh_grades(self.report)
+        self.assertEqual(layer["color_grade"], [grades[5], grades[1], grades[20]])
+        foliage = {}
+        bind_grade(foliage, grades, {"grading_group_id": [20]})
+        self.assertEqual(foliage["color_grade"], [grades[20]])
+        generated = dict(self.report, environment=dict(self.report["environment"],
+                         source="planet_settings", asset_grading_entity="0x0000000000000001"))
+        self.assertEqual(mesh_grades(generated), grades)
+
     def test_unsupported_or_ambiguous_inputs(self):
         self.assertFalse(mesh_grades(dict(self.report, build="next")))
         self.assertFalse(mesh_grades(dict(self.report, environment=dict(self.report["environment"],
@@ -39,7 +77,8 @@ class AssetGradingTests(unittest.TestCase):
             self.values["asset_grade_enabled"] = value
             self.assertFalse(mesh_grades(self.report))
         self.values["asset_grade_enabled"] = True
-        for value in ([1]*3, [1, 1, 1, .5], [1, float("nan"), 1, 1], None):
+        for value in ([1]*3, [1, 1, 1, -1], [1, 1, 1, True], [1, 1, 1, float("inf")],
+                      [1, 1.5, 1, 1], [1, float("nan"), 1, 1], None):
             self.assertIsNone(matrix(dict(self.values, asset_grade_color_terrain1=value), 1))
         for value in (None, float("inf"), True, -.01, 2.1):
             self.assertIsNone(matrix(dict(self.values, asset_grade_saturation_terrain1=value), 1))

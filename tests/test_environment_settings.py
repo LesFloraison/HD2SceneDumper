@@ -6,6 +6,7 @@ import unittest
 
 from environment_settings import _BINDINGS, _DYNAMIC_EXTRA, resolve_environment, resolve_lighting
 from lighting import resolve_sun
+from scene_lighting import configure_lighting
 from terrain_materials import _resource
 
 
@@ -79,11 +80,42 @@ class EnvironmentSettingsTest(unittest.TestCase):
         self.assertEqual(light["sun_unit"], 16)
         self.assertEqual(light["sun_direction"], [0, .8, -.6])
         self.assertEqual(env["sun_color_linear"], color[:3])
+        self.assertEqual(env["main_light"]["color_linear"], color[:3])
+        self.assertTrue(env["main_light"]["solar"])
+        self.assertTrue(env["sun_evidence"]["direction_verified"])
+        self.assertTrue(env["missing_environment_assets"])
         self.assertAlmostEqual(env["sun_angular_diameter_degrees"], 2*math.degrees(math.asin(.03)))
         for bad in (dict(sun_angular_size=-1), dict(flare_light_direction=[0, 1, 0]),
                     dict(source="main_world_shading_environment"), dict(sun_light_color=[0]*4),
                     dict(sun_light_direction=[]), dict(atmosphere={}),
                     dict(weather=dict(time_resolved=True, fog=dict(fog, fog_color=[-1]*4)))):
+            path.write_text(json.dumps(dict(sky, **bad)))
+            with self.assertRaises(ValueError):
+                resolve_lighting(self.root, self.scene)
+
+    def test_independent_night_selects_the_reflected_light_and_checks_its_slot(self):
+        self.scene["source"] = "independent_generation"
+        self.scene["units"][1]["pose"][12:15] = [-1000, 0, 0]
+        sky = dict(version=1, source="planet_settings", time_of_day_resolved=True,
+                   atmosphere=dict(atmosphere_enabled=True, mie_beta=11., rayleigh_beta=[13., 13., 11.],
+                                   mie_height=2000., sky_phase_g=.75),
+                   sun_light_direction=[1, 0, 0], flare_light_direction=[1, 0, 0],
+                   sun_angular_size=self.radius, sun_light_color=[0., 0., 0., 1.],
+                   atmosphere_light_direction=self.axis, atmosphere_light_color=[.5, 1., .75, 1.],
+                   light_source_slot=1, lightsource_angular_size=250., night_amount=1.)
+        path = self.root / "sky.json"
+        path.write_text(json.dumps(sky))
+        light, env = resolve_lighting(self.root, self.scene)
+        self.assertFalse(env["main_light"]["solar"])
+        self.assertNotIn("sun_color_linear", env)
+        job = {}
+        configure_lighting(job, dict(lighting=light, environment=env))
+        self.assertTrue(job["suppress_sun_disc"])
+        self.assertEqual(job["sky_colors"]["night_amount"], 1.)
+        self.assertEqual(job["sun_rgb"], [.5, 1., .75])
+        self.assertAlmostEqual(job["sun_angle"], math.degrees(.5))
+        for bad in (dict(light_source_slot=9), dict(light_source_slot=False),
+                    dict(atmosphere_light_color=[0, 0, 0, 1]), dict(atmosphere_light_direction=[1, 0, 0])):
             path.write_text(json.dumps(dict(sky, **bad)))
             with self.assertRaises(ValueError):
                 resolve_lighting(self.root, self.scene)

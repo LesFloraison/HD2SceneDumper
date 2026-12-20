@@ -4,7 +4,9 @@ The F3FB planet name key selects the solar system and atmosphere. The
 surface cell and the simulation clock also determine the light and orbits.
 """
 from collections import Counter
+import logging
 import math
+import subprocess
 
 import numpy as np
 
@@ -141,11 +143,24 @@ def _parameters(config, fields):
                       # shading_env_code_dynamic.entity, property 0x6d8e4cc2.
                       atmosphere_intensity=3.,
                       phases=phases)
-    objects = list(_bodies(template.array(0xd0, 0xc8), fields["planet_name_id"]))
+    bodies = template.array(0xd0, 0xc8)
+    objects = list(_bodies(bodies, fields["planet_name_id"]))
     types, = config.records("planet_types_settings")
     primary = dict(index=9, resource=f"0x{template.u64(8):016x}",
                    fog_sun_multiplier=template.f32(0xc0))
-    _variants(template.text(0), types.array(0, 0x18), objects+[primary])
+    object_types = types.array(0, 0x18)
+    _variants(template.text(0), object_types, objects+[primary])
+    # The +8 type is a separate, single-variant ring. Slot 0 is the
+    # observer's own planet and uses a different pass and projection.
+    for row, body in zip(bodies, objects):
+        if not body["index"] or not row.u64(8):
+            continue
+        choices = [v for t in object_types if t.u64(0) == row.u64(8) for v in t.array(8, 0x60)]
+        if len(choices) == 1:
+            ring = choices[0]
+            if ring.u64(0x10) and ring.u64(0x18) and 1 < ring.f32(0x20) <= 10:
+                body["ring"] = dict(unit=f"0x{ring.u64(0x10):016x}", material=f"0x{ring.u64(0x18):016x}",
+                                    scale=ring.f32(0x20))
     fallback = [_f32(c*template.f32(0x100)) for c in vector(template, 0xf4)]
     return dict(version=1, source="planet_settings", time_of_day_resolved=False,
                 solar_system=f"0x{system:016x}", template_index=i, template=template.text(0),
@@ -358,6 +373,15 @@ def _body_light(context, obj, position, sun):
     return ray, color*_transmission(ray, context["atmosphere"]), 1000.*angle*phase**2
 
 
+def _phase_weights(space, rgb):
+    # +1013880 bases both blends on the ratio of the two luminances.
+    source = space@_LUMA
+    received = rgb@_LUMA
+    sunset = 1.-min(1., max(0., (received-source/3.)/max(.001, source/1.25-source/3.)))**2
+    night = (1.-min(1., received/max(.001, source/12.)))**4
+    return sunset, night
+
+
 def _lighting(context, positions, objects, radius):
     sun = positions[9]
     direction = _normal(sun)
@@ -365,11 +389,7 @@ def _lighting(context, positions, objects, radius):
     atmosphere["atmosphere_enabled"] = True
     space = np.array(context["space_sun_light_color"][:3])
     rgb = space*_transmission(direction, atmosphere)
-    # +1013880 bases both blends on the ratio of the two luminances.
-    source = space@_LUMA
-    received = rgb@_LUMA
-    sunset = 1.-min(1., max(0., (received-source/3.)/max(.001, source/1.25-source/3.)))**2
-    night = (1.-min(1., received/max(.001, source/12.)))**4
+    sunset, night = _phase_weights(space, rgb)
     colors = atmosphere["phases"]
     for key in colors["day"]:
         a, b, c = (np.asarray(colors[phase][key]) for phase in ("day", "sunset", "night"))
@@ -447,8 +467,8 @@ def _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds, *
         # blend from the unobscured sky. Apply the chosen fog scale below.
         transmission = _transmission(_normal(projected[9]), context["atmosphere"])
         space = np.array(context["space_sun_light_color"][:3])
-        amount = (1.-min(1., ((space*transmission)@_LUMA)/max(.001, (space@_LUMA)/12.)))**4
-        inputs = dict(war_seconds=war_seconds, night_amount=amount, fog_sun_multiplier=1.)
+        sunset, amount = _phase_weights(space, space*transmission)
+        inputs = dict(war_seconds=war_seconds, night_amount=amount, sunset_amount=sunset, fog_sun_multiplier=1.)
         weather = weather_context(config, fields, accepted_seed, inputs)
         weather["light_input"] = "unmodulated_sky"
         context["weather"] = weather
@@ -475,6 +495,10 @@ def _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds, *
             basis = basis @ bend.T
             position = bend @ position
         geometry.append((int(o["unit"], 16), _pose(position, basis*scale)))
+        if ring := o.get("ring"):
+            # The ring is coaxial with the host. Its one-row lookup uses
+            # only radius, so in-plane rotation is visually immaterial.
+            geometry.append((int(ring["unit"], 16), _pose(position, basis*(scale*ring["scale"]))))
         if int(o["flare"], 16):
             basis = _align(_Z, _normal(position)).T
             geometry.append((int(o["flare"], 16), _pose(position, basis*(scale*o["flare_scale"]))))
@@ -522,7 +546,43 @@ def sky_scene(config, fields, settings, accepted_seed, first_id=1, *, territory_
     """Resolve the sky and weather together for a static observation."""
     context, moving = _evaluate(config, fields, territory_index, war_seconds, sky_start_seconds,
                                 accepted_seed=accepted_seed)
+    if context["time_of_day_resolved"] and settings.get("game") and settings.get("filediver"):
+        # Entity controls enrich the preview. Preserve the computed weather
+        # and orbits if the optional Filediver extraction or decoding fails.
+        planet = config.planet(fields["planet_settings"])
+        try:
+            context["environment_assets"] = _environment_assets(planet, settings)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+                subprocess.SubprocessError) as exc:
+            logging.warning("Optional sky environment assets unavailable: %s", exc)
+            # Do not put local command lines or temporary paths in sky.json.
+            context["environment_assets_error"] = type(exc).__name__
     return context, list(_units(moving, settings, first_id))
+
+
+def _environment_assets(planet, settings, entities=None):
+    """Resolve authored controls once from the same game build as the generated units."""
+    from environment_settings import _BINDINGS, _DYNAMIC
+    from generation_height import _extract
+    from weathering_environment import decode_static_component
+
+    # The order in PlanetData is day, night, sunset. Use the same logical
+    # order as the three contiguous grading entities observed in F9.
+    phases = [planet.u64(k) for k in (0xc0, 0xd0, 0xc8)]
+    weather, dynamic = planet.u64(0x360), id_string64(_DYNAMIC)
+    if entities is None:
+        entities = _extract({*phases, weather, dynamic}, "entity", settings)
+
+    def read(key, name):
+        return decode_static_component(f"0x{key:016x}", _BINDINGS[name], entities[key])
+
+    grades = [read(key, "parametric_color_grading") for key in phases]
+    cloud = read(weather, "volumetric_clouds_dynamic")["values"]
+    return dict(parametric_color_grading=grades, auto_exposure=read(weather, "auto_exposure"),
+                cloud_offsets={k: cloud[k] for k in ("cloud_offset0", "cloud_offset1",
+                              "high_altitude_cloud_offset", "high_altitude_cloud_coverage_offset")},
+                clouds_enabled=read(dynamic, "volumetric_clouds")["values"]["clouds_enabled"],
+                cloud_shadows_enabled=read(weather, "volumetric_clouds_shadows")["values"]["cloud_shadows_enabled"])
 
 
 def _units(moving, settings, first_id):

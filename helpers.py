@@ -30,7 +30,7 @@ _PASS_ONLY = {
     "0x11ee988c27bf8040": "depth_fog_plane",
     # skydome_custom only has a selection pass and a zero-alpha constant.
     "0x5a1af10627dab49c": "custom_sky_proxy",
-    # Both planet_disc halves use PS 0xa3aa4a45 with ring LUT and depth.
+    # Hidden unless planet_ring.bind_ring verifies the satellite and its LUT.
     "0x41e8414fb249707f": "planet_ring_pass",
     # PS 0x8e18fc24 uses animated smoke, distortion and scene depth.
     "0x17ce3bf66798cdef": "vista_smoke_pass_01",

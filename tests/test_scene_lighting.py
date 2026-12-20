@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 
-from scene_lighting import configure_lighting, local_light_preview
+from scene_lighting import bind_ground_mist, configure_lighting, local_light_preview
 
 
 def report(peak=34., solar=True):
@@ -108,3 +108,74 @@ class LightingProfileTests(unittest.TestCase):
         self.assertAlmostEqual(lamps[0]["candela"], 3.1)
         self.assertEqual(lamps[1]["candela"], 500.)
         self.assertNotIn("candela", lights[0])
+
+    def test_ground_mist_requires_real_heights_and_replaces_only_secondary_fog(self):
+        for height_file in ("height.u16", None):
+            r = report()
+            fog = r["environment"]["components"]["fog"][0]["values"]
+            fog.update(near_ground_fog_color=[.8,.9,1.,1.], near_ground_fog_noise_amount=.8,
+                       near_ground_fog_curve=2.)
+            job = make(r)
+            job["terrain"] = dict(height_file=height_file)
+            bind_ground_mist(job, r)
+            self.assertEqual(job["fog"]["density"], .01)
+            self.assertNotIn("ground_profile", job["fog"]["mist"])
+            if not height_file:
+                self.assertNotIn("ground_mist", job["fog"])
+                self.assertGreater(job["fog"]["mist"]["second_density"], 0.)
+                continue
+            profile = job["fog"]["ground_mist"]
+            self.assertEqual(job["fog"]["mist"]["second_density"], 0.)
+            self.assertEqual((profile["height_m"], profile["curve"], profile["density_per_m"]), (4.,2.,.25))
+            self.assertAlmostEqual(profile["noise_weight"], .7598181818)
+            self.assertEqual(r["lighting"]["ground_mist"]["radiance"], profile["radiance"])
+            self.assertTrue(all(0 < v <= 8 for v in profile["radiance"]))
+
+    def test_zero_or_bad_near_fog_never_masks_terrain(self):
+        for key, bad in (("near_ground_fog_density", 0.), ("near_ground_fog_height", float("nan")),
+                         ("near_ground_fog_color", [0., -1., 0.])):
+            r = report()
+            fog = r["environment"]["components"]["fog"][0]["values"]
+            fog["near_ground_fog_color"] = [1.]*3
+            fog[key] = bad
+            job = make(r)
+            job["terrain"] = dict(height_file="height.u16")
+            bind_ground_mist(job, r)
+            self.assertNotIn("ground_mist", job["fog"])
+
+    def test_identical_verified_inputs_produce_identical_lighting(self):
+        from tests.test_atmosphere_lookup import mission
+        for day in (False, True):
+            env, camera = mission(day)
+            env["components"]["atmosphere"][0]["scattering"] = {"mie_g":.5}
+            env["components"]["fog"][1]["height_fog_ue"] = {"density":.01}
+            jobs = []
+            for name in ("planet_settings", "main_world_shading_environment"):
+                r = dict(lighting={"sun_direction":env["main_light"]["direction"]},
+                         environment=dict(env, source=name, sun_evidence={"direction_verified":True}))
+                job = dict(camera=camera)
+                configure_lighting(job, r)
+                lookup = r["lighting"]["atmosphere_lookup"]
+                self.assertAlmostEqual(lookup["camera_game_m"][2], camera[2]/100.)
+                self.assertEqual(lookup["model"], "static_atmosphere_25480438")
+                self.assertTrue(all(0 <= x <= 8 for x in job["fog"]["color"]))
+                jobs.append(job)
+            self.assertEqual(*jobs)
+
+    def test_weather_volumes_work_without_a_second_height_layer(self):
+        from tests.test_atmosphere_lookup import mission
+        env, camera = mission(False)
+        env.update(source="main_world_shading_environment")
+        env["components"]["atmosphere"][0]["scattering"] = {"mie_g":.5}
+        env["components"]["fog"][1]["height_fog_ue"] = {"density":.01}
+        report = dict(lighting={}, environment=env)
+        volume = dict(color_file="color.rgba", parameters_file="params.rgba", width=512, height=512)
+        job = dict(camera=camera, terrain={"height_file":"height.u16"})
+        configure_lighting(job, report)
+        bind_ground_mist(job, report, volume)
+        profile = job["fog"]["ground_mist"]
+        self.assertEqual(profile["density_per_m"], 0.)
+        self.assertEqual(profile["volume"]["color_file"], "color.rgba")
+        self.assertNotIn("light_rgb", volume)
+        self.assertTrue(all(0. < c <= 8. for c in profile["volume"]["light_rgb"]))
+        self.assertTrue(0 <= job["sky_colors"]["sky_weight"] <= 1)

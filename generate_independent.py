@@ -352,7 +352,7 @@ def main():
     print(json.dumps(report, indent=2))
     if args.ue or args.prepare_only:
         from export_scene import run as export
-        imported = export(output, prepare_only=args.prepare_only)
+        imported = export(output, prepare_only=args.prepare_only, independent_config=args.config)
         print(imported["status"], imported["level"])
         if args.ue and not imported.get("verified"):
             raise RuntimeError("UE import was not verified")

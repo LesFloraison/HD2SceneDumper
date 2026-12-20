@@ -37,7 +37,24 @@ def _score(target, rendered, train):
     return dict(fit_mae=float(errors[train].mean()), validation_mae=float(errors[~train].mean()))
 
 
-def propose(target, baseline, train, gain):
+def _working_luminance(y, profile):
+    """Estimate the pre-grade AP1 level of an SDR tile for UE's smoothstep.
+
+    Approximate the neutral axis of the UE 5.6 film inverse. Only positions
+    the blend, never used for the actual error metric or final pixels.
+    """
+    v = y / 255.
+    linear = np.where(v <= .04045, v/12.92, ((v+.055)/1.055)**2.4)
+    toe = .374816 * (.9/np.clip(linear, .0001, .8)-1.)**(-.588729)
+    shoulder = .227986 * (1.56/(1.04-linear)-1.)**1.02046
+    t = np.clip((linear-.35)*10., 0., 1.)
+    graded = toe + (shoulder-toe)*t*t*(3.-2.*t)
+    gamma = float(np.median(profile.get("gamma", 1.)))
+    gain = float(np.median(profile["gain"]))
+    return .18 * ((graded/gain)**gamma/.18)**(1./profile.get("contrast", 1.))
+
+
+def propose(target, baseline, train, gain, profile=None):
     # Compare the spatial ordering of luminance, independent of absolute EV.
     # Strongly unrelated frames (loading screens, map overlay, wrong view)
     # must not drive a global correction.
@@ -53,9 +70,16 @@ def propose(target, baseline, train, gain):
     mask = (np.minimum(y0, y1) > 13) & (np.maximum(y0, y1) < 235)
     if mask.sum() < len(y0)//4:
         raise ValueError("Too many clipped samples")
-    def correction(selection):
+    def correction(selection, film=False):
         ratios = (target[train][selection]+6.) / (baseline[train][selection]+6.)
-        shift = np.median(np.log2(ratios), axis=0)*1.95
+        if film:
+            # On UE's toe the response is closer to linear than sRGB.
+            # Use the film inverse on both samples before applying EV limits.
+            levels = [_working_luminance(frame[train][selection], profile)
+                      for frame in (target, baseline)]
+            shift = np.median(np.log2(levels[0]/levels[1]), axis=0)
+        else:
+            shift = np.median(np.log2(ratios), axis=0)*1.95
         ev = float(np.median(shift))
         return np.clip(ev,-1.25,1.25) + np.clip(shift-ev,-.35,.35)
 
@@ -63,13 +87,30 @@ def propose(target, baseline, train, gain):
     # bright. Estimate two smooth ranges only if both are well represented.
     base = correction(mask)
     highlights = np.zeros(3)
+    band = {}
     low, high = mask & (y1 < 145), mask & (y1 > 165)
     if min(low.sum(), high.sum()) >= .15*len(y1):
         base = .25*base + .75*correction(low)
         highlights = np.clip(correction(high)-base, -.75, .75)
+    elif profile and mask.sum() >= .5*len(y1):
+        # A night sky can sit entirely below the daylight highlight band.
+        # Require separated luma populations *and* a different correction.
+        # Select both anchors on training samples, leaving validation untouched.
+        a, b = np.quantile(y1[mask], [.35, .8])
+        low, high = mask & (y1 <= a), mask & (y1 >= b)
+        if b-a > 24 and min(low.sum(), high.sum()) >= .1*len(y1):
+            near, far = correction(low, True), correction(high, True)
+            start, end = np.clip(_working_luminance(np.array([a,b]), profile), .005, 1.)
+            if end-start > .015 and np.max(np.abs(near-far)) > .18:
+                # Symmetric regularization keeps both ranges within one stop
+                # of each other, even in strongly backlit views.
+                center = .5*(near+far)
+                highlights = np.clip(far-near, -1., 1.)
+                base = center - .5*highlights
+                band = dict(highlight_start=float(start), highlight_end=float(end))
     return dict(correlation=similarity, before=_score(target, baseline, train),
                 gain=np.clip(np.asarray(gain)*np.exp2(base), .25, 3.).tolist(),
-                highlight_gain=np.exp2(highlights).tolist())
+                highlight_gain=np.exp2(highlights).tolist(), **band)
 
 
 def improves(metrics):
@@ -90,6 +131,8 @@ def _render(cfg, root, folder, job, name, trial=None):
             "-VerticalFOV="+str(job["vertical_fov"]), "-PreviewAspect="+str(job["aspect_ratio"])]
     args.extend("-View"+key+"="+str(v) for key, v in zip(("X","Y","Z","Pitch","Yaw","Roll"), job["camera"], strict=True))
     if trial:
+        if "highlight_start" in trial:
+            args.extend(["-ProbeStart="+str(trial["highlight_start"]), "-ProbeEnd="+str(trial["highlight_end"])])
         for switch, key in (("ProbeGain", "gain"), ("ProbeHigh", "highlight_gain")):
             args.extend(f"-{switch}{channel}={v}" for channel,v in zip("RGB", trial[key], strict=True))
     log = folder/(name+"-editor.log")
@@ -134,7 +177,7 @@ def match_reference(cfg, root, folder, job):
     target, train = _tiles(game, aspect, dimensions)
     base = _render(cfg, root, folder, job, "BeforeAlignment")
     baseline, _ = _tiles(base, aspect)
-    metrics = propose(target, baseline, train, profile["gain"])
+    metrics = propose(target, baseline, train, profile["gain"], profile)
     metrics.update(reference_sha256=sha256(game.read_bytes()).hexdigest(),
                    same_frame_verified=False, source="window" if dimensions else "manual",
                    baseline_gain=profile["gain"], metric="tile mean absolute RGB byte error (0..255)")

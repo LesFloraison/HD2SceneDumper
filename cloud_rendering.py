@@ -22,7 +22,9 @@ def _component(groups, suffix):
     rows = groups.get("volumetric_clouds" + suffix)
     if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict):
         row = rows[0]
-        if type(row.get("entity")) is int and isinstance(row.get("values"), dict):
+        entity = row.get("entity")
+        valid_entity = type(entity) is int or entity in ("computed_weather", "computed_clouds")
+        if valid_entity and isinstance(row.get("values"), dict):
             return row["entity"], row["values"]
     return None, {}
 
@@ -51,22 +53,29 @@ def _offset(dynamic, low):
 
 def resolve_clouds(environment):
     """Return an optional job block. Never populate a missing, disabled or clear sky."""
-    if environment.get("source") != "main_world_shading_environment":
+    computed = environment.get("source") == "planet_settings"
+    if not computed and environment.get("source") != "main_world_shading_environment":
         return None
     groups = environment.get("components", {})
     enabled_id, enabled = _component(groups, "")
     dynamic_id, dynamic = _component(groups, "_dynamic")
     light_id, light = _component(groups, "_lighting")
     shadow_id, shadow = _component(groups, "_shadows")
+    if computed and (enabled_id != "computed_weather" or dynamic_id != "computed_clouds"):
+        return None
     coverage = dynamic.get("cloud_coverage")
     density = dynamic.get("cloud_density_multiplier")
     height = dynamic.get("cloud_start_height")
     thickness = dynamic.get("cloud_height_mult")
     high = dynamic.get("high_alt_cloud_coverage", 0.)
-    if (enabled.get("clouds_enabled") is not True or not _valid(coverage)
+    # The 25480438 scenarios author low and high coverage up to 5 and
+    # 1.25 respectively. Keep the originals in the environment, saturate
+    # only the UE mask inputs rather than discarding the entire sky.
+    if (enabled.get("clouds_enabled") is not True or not _valid(coverage, 5.00001)
             or not _valid(density, 16) or not _valid(height, 15000)
-            or not _valid(thickness, 16) or not _valid(high)):
+            or not _valid(thickness, 16) or not _valid(high, 1.25001)):
         return None
+    coverage, high = min(1., coverage), min(1., high)
     low = coverage * density * thickness > 0
     if not low and not high:
         return None
@@ -231,5 +240,6 @@ def bind_cloud_pattern(job, environment, cfg, cache, folder):
         repeat_factor = 10.
         job["extinction_scale"] = min(.016, job["extinction_scale"] * 9.)
     repeat = max(8., repeat_factor * (job["bottom_km"] - origin / 1000 + .5 * job["depth_km"]))
-    job.update(layout_source="captured_weather_maps", pattern=str(target), pattern_ids=sorted(ids),
+    source = "computed_weather_maps" if environment.get("source") == "planet_settings" else "captured_weather_maps"
+    job.update(layout_source=source, pattern=str(target), pattern_ids=sorted(ids),
                pattern_mapping="estimated_profile_masks", layout_scale_km=repeat)

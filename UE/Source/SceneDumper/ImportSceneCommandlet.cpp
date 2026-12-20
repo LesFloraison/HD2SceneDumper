@@ -44,11 +44,13 @@
 #include "Materials/MaterialExpressionTextureObject.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialExpressionCameraPositionWS.h"
+#include "Materials/MaterialExpressionSceneTexture.h"
 #include "Materials/MaterialExpressionDeriveNormalZ.h"
 #include "Materials/MaterialExpressionLandscapeVisibilityMask.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionConstant2Vector.h"
 #include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionPerInstanceFadeAmount.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSample.h"
@@ -95,6 +97,8 @@ static FLinearColor LinearRGB(const FJson& Data, const TCHAR* Field)
     const auto& RGB = Data->GetArrayField(Field);
     return FLinearColor(RGB[0]->AsNumber(),RGB[1]->AsNumber(),RGB[2]->AsNumber(),1.f);
 }
+
+#include "GroundMist.inl"
 
 static bool SunDirection(const FJson& Data, FVector& Ray)
 {
@@ -183,7 +187,8 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
                 if ((*Colors)->HasField(TEXT("highlight_gain")))
                 {
                     const auto High = LinearRGB(*Colors,TEXT("highlight_gain"));
-                    SetReferenceGrade(S,S.ColorGain,FVector4(High.R,High.G,High.B,1.));
+                    FReferenceBand Band;
+                    if (Band.Read(**Colors)) SetReferenceGrade(S,S.ColorGain,FVector4(High.R,High.G,High.B,1.),Band);
                 }
                 TActorIterator<ADirectionalLight> Sun(World);
                 auto* Light = CastChecked<UDirectionalLightComponent>(Sun->GetLightComponent());
@@ -224,7 +229,7 @@ static void BuildEnvironment(UWorld* World, const FJson& Data)
 
 static bool VerifyEnvironment(UWorld* World, const FJson& Data)
 {
-    if (!VerifyClouds(World,Data) || !MissionLights(World,Data,true)) return false;
+    if (!VerifyClouds(World,Data) || !MissionLights(World,Data,true) || !GroundMist(World,Data,true)) return false;
     const FJson* Colors;
     if (Data->TryGetObjectField(TEXT("sky_colors"),Colors))
     {
@@ -265,10 +270,11 @@ static bool VerifyEnvironment(UWorld* World, const FJson& Data)
             if ((*Colors)->HasField(TEXT("highlight_gain")))
             {
                 const auto High = LinearRGB(*Colors,TEXT("highlight_gain"));
-                if (!S.bOverride_ColorGainHighlights ||
+                FReferenceBand Band;
+                if (!Band.Read(**Colors) || !S.bOverride_ColorGainHighlights ||
                     !S.ColorGainHighlights.Equals(FVector4(High.R,High.G,High.B,1.),1.e-5) ||
                     !S.bOverride_ColorCorrectionHighlightsMin || !S.bOverride_ColorCorrectionHighlightsMax ||
-                    S.ColorCorrectionHighlightsMin!=HighlightStart || S.ColorCorrectionHighlightsMax!=HighlightEnd)
+                    S.ColorCorrectionHighlightsMin!=Band.Start || S.ColorCorrectionHighlightsMax!=Band.End)
                     return false;
             }
         }
@@ -717,6 +723,7 @@ struct FBuilder
             Ed->WorldPositionOffset.Connect(0,Offset);
             if (Data->HasField(TEXT("emissive"))) M->SetShadingModel(MSM_Unlit);
         }
+#include "PlanetRing.inl"
         auto* C = Node<UMaterialExpressionConstant3Vector>(M, -680, -390);
         C->Constant = FLinearColor(Tint[0]->AsNumber(), Tint[1]->AsNumber(), Tint[2]->AsNumber());
         Ed->BaseColor.Connect(0, C);
@@ -756,7 +763,16 @@ struct FBuilder
             {
                 M->BlendMode = BLEND_Masked;
                 M->OpacityMaskClipValue = Data->GetNumberField(TEXT("cutoff"));
-                Ed->OpacityMask.Connect(4,S);
+                // UE supplies 1 for instances without a cull range. Only
+                // masked foliage can fade without changing the blend mode.
+                if (Data->GetStringField(TEXT("source"))==TEXT("speedtree_srasm"))
+                {
+                    auto* Fade = Node<UMaterialExpressionMultiply>(M,-300,-60);
+                    Fade->A.Connect(4,S);
+                    Fade->B.Connect(0,Node<UMaterialExpressionPerInstanceFadeAmount>(M,-680,40));
+                    Ed->OpacityMask.Connect(0,Fade);
+                }
+                else Ed->OpacityMask.Connect(4,S);
             }
         }
         if (Data->TryGetStringField(TEXT("normal"), File))
@@ -1257,6 +1273,14 @@ struct FBuilder
         Component->SetMobility(EComponentMobility::Static);
         Component->SetStaticMesh(SM);
         Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        const FJson* Cull;
+        if (Data->TryGetObjectField(TEXT("scatter_cull"),Cull))
+        {
+            const int32 Start = (*Cull)->GetIntegerField(TEXT("start_cm"));
+            const int32 End = (*Cull)->GetIntegerField(TEXT("end_cm"));
+            if (Start<0 || End<=Start) return false;
+            Component->SetCullDistances(Start,End);
+        }
         bool bSky = false;
         if (Data->TryGetBoolField(TEXT("sky"), bSky) && bSky)
         {
@@ -1524,6 +1548,18 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
             (Disabled ? Disabled->GetInstanceCount() : 0)!=NumHidden ||
             (Disabled && (Disabled->GetVisibleFlag() || !Disabled->bHiddenInGame ||
              Disabled->GetStaticMesh()!=C->GetStaticMesh()))) return false;
+        const FJson* Cull;
+        if (Asset->TryGetObjectField(TEXT("scatter_cull"),Cull))
+        {
+            for (auto* Group : {Visible,Disabled})
+            {
+                if (!Group) continue;
+                int32 Start, End;
+                Group->GetCullDistances(Start,End);
+                if (Start!=(*Cull)->GetIntegerField(TEXT("start_cm")) ||
+                    End!=(*Cull)->GetIntegerField(TEXT("end_cm"))) return false;
+            }
+        }
         if (!VerifyMesh(C->GetStaticMesh(),Asset,Vertices,Triangles))
         {
             UE_LOG(LogSceneDumper,Error,TEXT("Mesh source mismatch for %s"),*C->GetStaticMesh()->GetName());
@@ -1540,6 +1576,20 @@ static bool Verify(UWorld* World, const FJson& Data, int32& Count)
             if (!Mat || Mat->GetName()!=Slots[i]->AsObject()->GetStringField(TEXT("key")) || (Disabled && Disabled->GetMaterial(i)!=Mat))
                 return false;
             const FJson& Slot = Slots[i]->AsObject();
+            const FJson* Ring;
+            if (Slot->TryGetObjectField(TEXT("planet_ring"),Ring))
+            {
+                auto* Surface = Mat->GetMaterial();
+                auto* Ed = Surface->GetEditorOnlyData();
+                auto* Expr = Cast<UMaterialExpressionCustom>(Ed->EmissiveColor.Expression);
+                auto* LUT = Cast<UMaterialExpressionTextureSample>(Ed->Opacity.Expression);
+                if (Surface->BlendMode!=BLEND_Translucent || !Expr || Expr->Inputs.Num()!=10 ||
+                    !LUT || !LUT->Texture || LUT->Texture->SRGB || Ed->Opacity.OutputIndex!=4) return false;
+                auto* Factor = Cast<UMaterialExpressionConstant>(Expr->Inputs[2].Input.Expression);
+                double Expected = 1.;
+                (*Ring)->TryGetNumberField(TEXT("radiance_scale"),Expected);
+                if (!Factor || !FMath::IsNearlyEqual(Factor->R,float(Expected),1.e-6f)) return false;
+            }
             const FJson* Rock = nullptr;
             const bool bRockGraph = Slot->HasField(TEXT("weathering_info")) &&
                 Slot->TryGetObjectField(TEXT("rock"),Rock) &&
@@ -1739,7 +1789,9 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
             !Vol->Settings.ColorGain.Equals(FVector4(Before.R,Before.G,Before.B,1.),1.e-5) ||
             High.GetMin()<.5f || High.GetMax()>2.f || !FMath::IsFinite(High.R+High.G+High.B) ||
             After.GetMin()<.25f || After.GetMax()>3.f || !FMath::IsFinite(After.R+After.G+After.B)) return 15;
-        SetReferenceGrade(Vol->Settings,FVector4(After.R,After.G,After.B,1.),FVector4(High.R,High.G,High.B,1.));
+        FReferenceBand Band;
+        if (!Band.Read(**Colors)) return 15;
+        SetReferenceGrade(Vol->Settings,FVector4(After.R,After.G,After.B,1.),FVector4(High.R,High.G,High.B,1.),Band);
         if (!VerifyEnvironment(Loaded,Data)) return 15;
         Loaded->MarkPackageDirty();
         if (!UEditorLoadingAndSavingUtils::SaveMap(Loaded,Map)) return 15;
@@ -1821,7 +1873,7 @@ int32 UImportSceneCommandlet::Main(const FString& Params)
         Sky->GetLightComponent()->SetRealTimeCapture(true);
     }
     BuildEnvironment(World,Data);
-    if (!BuildClouds(World,Data) || !MissionLights(World,Data,false)) return 14;
+    if (!BuildClouds(World,Data) || !MissionLights(World,Data,false) || !GroundMist(World,Data,false)) return 14;
     const TArray<TSharedPtr<FJsonValue>>* Camera;
     if (Data->TryGetArrayField(TEXT("camera"),Camera) && Camera->Num()==6)
     {

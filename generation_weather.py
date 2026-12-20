@@ -3,6 +3,7 @@ import math
 
 from generation_sky import _select
 from mission_objectives import _advance, _f32
+from stingray_hash import id_string64
 
 
 def _schedule(scenario):
@@ -48,7 +49,7 @@ def _lerp(a, b, t):
 def _color(row, field, slot, palette, planet_set, width=3):
     # +FE4FF0. A nonnegative first component is an authored RGB triple.
     # Otherwise consult the planet and then the weather-specific color set.
-    if row.f32(field) >= 0:
+    if field is not None and row.f32(field) >= 0:
         return [row.f32(field + 4*k) for k in range(width)]
     color = None
     for key, inline in (planet_set, (row.u32(0xdc), row.inline(0x248, 0xd4))):
@@ -62,7 +63,17 @@ def _color(row, field, slot, palette, planet_set, width=3):
     return color
 
 
-_LINEAR = (0x98, 0xac, 0xb0, 0xb4, 0xb8, 0x13c, 0x140, 0x144, 0x148)
+_CLOUDS = {0x28: "cloud_density_multiplier", 0x2c: "cloud_coverage", 0x34: "cloud_start_height",
+           0x38: "cloud_height_mult", 0x70: "high_alt_cloud_coverage", 0x8c: "high_alt_shadow_intensity",
+           0x90: "high_alt_cloud_shadow_total_distance", 0x94: "high_alt_cloud_sharpness"}
+_SHADOWS = {0x54: "cloud_shadows_density", 0x58: "cloud_shadows_density_offset",
+            0x5c: "cloud_shadows_opacity"}
+_CLOUD_MAPS = {0x20: "volumetric_cloud_weather_map", 0x68: "volumetric_high_altitude_weather_map",
+               0x78: "volumetric_high_altitude_clouds"}
+_TINTS = ("ambient_diffuse_tint", "ambient_diffuse_ground_bounce_tint",
+          "fog_ambient_tint", "fog_ambient_ground_bounce_tint")
+_LINEAR = (*_CLOUDS, *_SHADOWS, 0x30, 0x60, 0x64, 0xbc, 0xc0, 0xc4, 0x214, 0x218,
+           0x98, 0xac, 0xb0, 0xb4, 0xb8, 0x13c, 0x140, 0x144, 0x148)
 _OPTICAL = (0xc8, 0xcc, 0xd0, 0xd4, 0xd8)
 _PARTICLES = (0xa8, 0x150, 0x154, 0x158)
 _COLORS = ((0x9c, 0x1c), (0x130, 0x40), (0x230, 0x4c), (0x15c, 0x28),
@@ -72,6 +83,16 @@ _COLORS = ((0x9c, 0x1c), (0x130, 0x40), (0x230, 0x4c), (0x15c, 0x28),
 def _controls(row, palette, planet_set):
     values = {k: row.f32(k) for k in _LINEAR + _OPTICAL + _PARTICLES}
     values[0x14c] = row.u16(0x14c)
+    # Negative high coverage inherits the authored 0.5 on the dynamic
+    # environment (all 30 planet entities in this build), before blending.
+    if values[0x70] < 0:
+        values[0x70] = .5
+    for override, base in ((0x60, 0x54), (0x64, 0x5c)):
+        if values[override] < 0:
+            values[override] = values[base]
+    values["cloud_color"] = _color(row, 0x3c, 4, palette, planet_set)
+    for i, name in enumerate(_TINTS):
+        values[name] = _color(row, None, 0xa4 + 12*i, palette, planet_set)
     for field, slot in _COLORS:
         values[field] = _color(row, field, slot, palette, planet_set, 1 if field == 0x174 else 3)
     return values
@@ -92,10 +113,40 @@ def _blend(a, b, t):
     brightness = _f32(b[0x14c] / max(minimum, a[0x14c])) * _f32(b[0x154] / max(minimum, a[0x154]))
     particle_color = min(1., max(0., _f32(_f32(brightness) * t)))
     for k, weight in ((0x9c, optical), (0x130, t), (0x230, t), (0x15c, particle_color),
-                      (0x168, optical), (0x174, optical)):
+                      (0x168, optical), (0x174, optical), ("cloud_color", t),
+                      *((name, t) for name in _TINTS)):
         x, y = a[k], b[k]
         values[k] = None if x is None or y is None else [_lerp(u, v, weight) for u, v in zip(x, y)]
     return values
+
+
+def _lighting(values, atmosphere, sunset, night, pair, t):
+    """Project the active palette and cloud banks into the shared environment schema."""
+    def phase(offset, stride=4):
+        a, b, c = (atmosphere.f32(offset + stride*i) for i in range(3))
+        return _lerp(_lerp(a, b, sunset), c, night)
+
+    lighting = dict(fog_light_ambient_intensity=values[0xc4])
+    for name, offset, multiplier in zip(_TINTS, (0xb4, 0xc0, 0xcc, 0xd8), (0x214, 0x218, 0xbc, 0xc0)):
+        if values[name] is not None:
+            lighting[name] = values[name] + [_f32(phase(offset) * values[multiplier])]
+    cloud = dict(cloud_beer=values[0x30])
+    if values["cloud_color"] is not None:
+        cloud["cloud_color"] = [_f32(x*phase(0x7c + 4*i, 12))
+                                for i, x in enumerate(values["cloud_color"])] + [1.]
+    dynamic = {name: values[k] for k, name in _CLOUDS.items()}
+    shadow = {name: values[k] for k, name in _SHADOWS.items()}
+    for override, base in ((0x60, 0x54), (0x64, 0x5c)):
+        shadow[_SHADOWS[base]] = _lerp(values[base], values[override], sunset * (1. - night))
+    # The GPU maps use two slots. Use chronological order with the matching
+    # weight, independent of which slot was swapped on earlier frames.
+    dynamic["weather_map_lerp"] = t
+    for idx, row in enumerate(pair):
+        for field, name in _CLOUD_MAPS.items():
+            resource = row.u64(field) or id_string64("content/art_shared/textures/black_all_channels_dummy")
+            dynamic[name + str(idx)] = f"0x{resource:016x}"
+    return dict(global_lighting=lighting, volumetric_clouds_dynamic=dynamic,
+                volumetric_clouds_lighting=cloud, volumetric_clouds_shadows=shadow)
 
 
 def _shader(values, fog_multiplier, atmosphere):
@@ -170,24 +221,35 @@ def weather_context(config, fields, accepted_seed, sky):
     else:
         palette = {q.u32(0): q for q in table.array(0, 0xd4)}
 
-    def timeline(phase):
+    def endpoints(phase):
         try:
-            a, b = (rows[int(q[phase], 16)] for q in (current, following))
+            return tuple(rows[int(q[phase], 16)] for q in (current, following))
         except KeyError as exc:
             raise ValueError(f"Unknown {phase} weather 0x{exc.args[0]:016x}") from exc
+
+    def timeline(pair):
+        a, b = pair
         return _blend(_controls(a, palette, planet_set), _controls(b, palette, planet_set), t)
 
     # +FE490D, +FE4A0D, +FE4A47. The night pass still uses the nonlinear
     # optical and dust weights at a night amount of 1.
-    values = timeline("day")
+    day = endpoints("day")
+    values = timeline(day)
     if night:
-        values = _blend(values, timeline("night"), night)
+        values = _blend(values, timeline(endpoints("night")), night)
     _, _, template, _, _, atmosphere = _select(config, fields)
     # +10272AE and +FE1A0A. Fog follows the selected sky light. With no
     # projected source the primary's own multiplier is the default.
     fog, effects = _shader(values, sky.get("fog_sun_multiplier", template.f32(0xc0)), atmosphere)
     if values[0x168] is not None and values[0x174] is not None:
         context["celestial_light_multiplier"] = [_f32(x*values[0x174][0]) for x in values[0x168]]
+    # The actual offsets accumulate wind history. Keep the asset origins
+    # and flag the missing motion instead of inventing an F9 frame.
+    # Both night captures with distinct day/night texture IDs retained
+    # the day map pair. Only the numeric controls blend towards night.
+    context["cloud_map_phase"] = "day"
+    context["cloud_offset_source"] = "static_entity"
+    context["lighting"] = _lighting(values, atmosphere, sky.get("sunset_amount", 0.), night, day, t)
     context.update(phase_seconds=elapsed, step_index=current["index"],
                    next_step_index=following["index"], transition_amount=t, night_amount=night,
                    time_resolved=True, color_table_available=palette is not None,

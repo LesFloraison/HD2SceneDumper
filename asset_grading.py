@@ -50,10 +50,13 @@ def matrix(values, index):
         return None
     name = _GROUPS[index-1][0]
     color = values.get("asset_grade_color_" + name)
-    # c0 stores a float3. Skip groups with an unresolved non-unit W
-    # instead of multiplying (or dropping) an unknown intensity channel.
-    if (not isinstance(color, list) or len(color) != 4 or color[3] != 1
-            or not all(_scalar(v) and 0 <= v <= 1 for v in color)):
+    # SettingType_VectorScalar preserves a separate scalar in the capture.
+    # For 25480438, both the shader library's binding table and DXBC RDEF
+    # specify 12 bytes of color per group. The next 4 hold hue, not color.w.
+    # See docs/asset_grading.md for offsets and original shader checks.
+    if (not isinstance(color, list) or len(color) != 4
+            or not all(_scalar(v) and 0 <= v <= 1 for v in color[:3])
+            or not _scalar(color[3]) or color[3] < 0):
         return None
     params = [values.get(f"asset_grade_{k}_{name}") for k in _FIELDS]
     if not all(_scalar(x) for x in params):

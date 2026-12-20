@@ -53,7 +53,7 @@ foreach ($mode in 'CoverMask','DirtMask','NoCover','NoDirt','NoZone','Off') {
 - 旧 F9 与独立生成的初始状态都没有逐帧 GPU 印迹、衣物冲洗或实例污损历史。缺少的状态标为未知。服装默认方向权重全零时不附加污迹，依赖实时洗刷、融雪和雪控制的特殊分支保留未支持状态。已采集的全局湿润度可在 UE 粗糙度上近似显示。
 - 北极冰面槽 10、11 未复现原着色器的扭曲、视差和雪遮罩。扰动雪槽 9 缺少位移图时采用中性高度。其他无法识别的活动地表层仍可能触发整图权重混合，此时报告会给出 `height_blend_unavailable` 及 `terrain_blend.reason`。参见[积雪和冰面](standalone_config.md#积雪冰面和阵营投影器)。
 - 若有同一场景已配准的数据，可选的 `terrain.json` 字段 `terrain_weather_masks` 接受 `zone`、`terrain_trample`、`wetness`、`puddles`、`snow_melt`。每项包含快照内的 PNG 相对路径 `file`、`row_zero` 为 `+Y`、米制范围 `world_extent_m` 和米制中心 `center_xy_m`。方形线性纹理单边 2 至 8192 像素。区域图必须包含 G 通道、覆盖 2048 米并以原点为中心。其余图读取 R。踩踏图还需按 shader 材质索引提供 `min_max_by_material` 的上下界。缺失输入不会由天气名称补造。
-- 第 17 组 grass3 的色相字段缺失。部分星球的资产颜色 W 偏离 1，例如 primordial 的岩石为 1.5。其作用尚未核实，现有资产调色保护会跳过对应矩阵，仍保留原贴图与其他可解码的调色组。光照、天空、雾和全局校色另见[现场光照还原](rendering_alignment.md)。
+- 第 17 组 grass3 的色相字段缺失，仍跳过该组。游戏的调色着色器每组分别接收 RGB 和色相，导入器会保留环境中的独立标量 W，即使 W 偏离 1 也会为字段齐全的组计算矩阵。尚未验证引擎提交前是否预乘 W。详见[资产调色与原始着色器核对](asset_grading.md)和[现场光照还原](rendering_alignment.md)。
 
 ## 开发检查
 

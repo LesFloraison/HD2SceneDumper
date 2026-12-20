@@ -389,7 +389,12 @@ def _grading(result, keys):
     if any(keys.get((entity, kind)) != expected for entity in entities):
         return
     rows = {r["entity"]: r["values"] for r in groups[kind]}
-    grades = [rows[entity] for entity in entities]
+    _blend_grades(result, entities, [rows[entity] for entity in entities], sunset, night)
+
+
+def _blend_grades(result, entities, grades, sunset, night):
+    """Apply identical phase weights to decoded F9 or planet asset grades."""
+    kind = "parametric_color_grading"
     if not all(_valid_grade(row) for row in grades):
         return
     weights = [(1-sunset)*(1-night), sunset*(1-night), night]
@@ -506,12 +511,13 @@ def _direction_error(ue, game):
     return math.degrees(math.acos(max(-1., min(1., cosine))))
 
 
-def _disc_angle(source, sun_unit, reference_axis, angular_size, evidence):
+def _disc_angle(source, sun_unit, reference_axis, angular_size, evidence, scene=None):
     """Verify milliradians of angular radius against the captured unit sphere."""
     if not _number(angular_size) or not 0 < angular_size < math.pi * 500:
         return None
     try:
-        scene = json.loads((source / "scene.json").read_bytes())
+        if scene is None:
+            scene = json.loads((source / "scene.json").read_bytes())
         if str(scene["build"]) != "25480438":
             return None
         discs = [u for u in scene["units"] if u.get("level") == 0 and u["id"] == sun_unit
@@ -539,7 +545,7 @@ def _disc_angle(source, sun_unit, reference_axis, angular_size, evidence):
     return None
 
 
-def _sun(source, sun, result):
+def _sun(source, sun, result, scene=None):
     rows = result["components"].get("time_of_day_utility", [])
     origin = sun.get("direction_source")
     from_axes = origin in ("light_source_and_time_of_day", "light_source_and_atmosphere")
@@ -570,7 +576,7 @@ def _sun(source, sun, result):
         return
     evidence["direction_verified"] = True
     if "sun_unit" in sun:
-        diameter = _disc_angle(source, sun["sun_unit"], disc_reference, values.get("sun_angular_size"), evidence)
+        diameter = _disc_angle(source, sun["sun_unit"], disc_reference, values.get("sun_angular_size"), evidence, scene)
         if diameter is not None:
             result["sun_angular_diameter_degrees"] = diameter
     solar = sun.get("solar", True)
@@ -649,6 +655,42 @@ def resolve_environment(source, sun):
     return result
 
 
+def _generated_controls(result, sky, values):
+    """Compose authored controls and timed weather without inventing SDK entity IDs."""
+    groups = result["components"]
+    weather = sky.get("weather", {})
+    optics = weather.get("lighting", {})
+    if "global_lighting" in optics:
+        groups["global_lighting"] = [dict(entity="computed_weather", values=optics["global_lighting"])]
+    assets = sky.get("environment_assets")
+    # Earlier sky files have only optical depth, light and fog. They can
+    # still go through the shared mapping with their original inputs.
+    if not assets:
+        result["missing_environment_assets"] = True
+        return
+    grades = assets["parametric_color_grading"]
+    if len(grades) != 3:
+        raise ValueError("Expected day, sunset and night grading entities")
+    groups["parametric_color_grading"] = grades
+    groups["auto_exposure"] = [assets["auto_exposure"]]
+    sunset, night = (values.get(k+"_amount") for k in ("sunset", "night"))
+    if not all(_number(x) and 0 <= x <= 1 for x in (sunset, night)):
+        raise ValueError("Invalid independent phase weights")
+    _blend_grades(result, [r["entity"] for r in grades], [r["values"] for r in grades], sunset, night)
+    if not optics:
+        return
+    groups["volumetric_clouds"] = [dict(entity="computed_weather",
+                                       values=dict(clouds_enabled=assets["clouds_enabled"]))]
+    groups["volumetric_clouds_lighting"] = [dict(entity="computed_weather",
+                                                values=optics["volumetric_clouds_lighting"])]
+    dynamic = dict(optics["volumetric_clouds_dynamic"], **assets["cloud_offsets"])
+    shadows = dict(optics["volumetric_clouds_shadows"], cloud_shadows_enabled=assets["cloud_shadows_enabled"])
+    groups["volumetric_clouds_dynamic"] = [dict(entity="computed_clouds", values=dynamic)]
+    groups["volumetric_clouds_shadows"] = [dict(entity="computed_clouds", values=shadows)]
+    result["cloud_offset_source"] = weather["cloud_offset_source"]
+    result["cloud_map_phase"] = weather["cloud_map_phase"]
+
+
 def resolve_generated_environment(source):
     """Read computed planet parameters without treating them as a CPU capture."""
     path = Path(source) / "sky.json"
@@ -658,7 +700,7 @@ def resolve_generated_environment(source):
     if (not isinstance(sky, dict) or sky.get("version") != 1 or sky.get("source") != "planet_settings"
             or type(sky.get("time_of_day_resolved")) is not bool or not isinstance(sky.get("atmosphere"), dict)):
         raise ValueError("Invalid independent sky metadata")
-    row = dict(values={k: v for k, v in sky["atmosphere"].items() if k != "phases"})
+    row = dict(entity="computed_weather", values={k: v for k, v in sky["atmosphere"].items() if k != "phases"})
     _scattering_units(row)
     if "scattering" not in row:
         raise ValueError("Invalid independent atmosphere coefficients")
@@ -672,13 +714,18 @@ def resolve_generated_environment(source):
         axis = values.get(key)
         if not _vector(axis, 3) or abs(math.hypot(*axis)-1) > 1e-5:
             raise ValueError(f"Invalid independent light direction {key}")
-    color = values.get("sun_light_color")
+    color, selected = values.get("sun_light_color"), values.get("atmosphere_light_color")
     radius = values.get("sun_angular_size")
-    if (not _vector(color, 4) or min(color[:3]) < 0 or max(color[:3]) <= 0
-            or values.get("atmosphere_light_color") != color
+    if (not _vector(color, 4) or min(color[:3]) < 0
+            or not _vector(selected, 4) or min(selected[:3]) < 0 or max(selected[:3]) <= 0
             or not _number(radius) or not 0 < radius < math.pi*500):
-        raise ValueError("Invalid independent daylight color or angular radius")
-    components["time_of_day_utility"] = [dict(values=values)]
+        raise ValueError("Invalid independent light color or angular radius")
+    components["time_of_day_utility"] = [dict(entity="computed_orbits", values=values)]
+    if "light_source_slot" in sky:
+        slot = sky["light_source_slot"]
+        if slot is not None and (type(slot) is not int or not 1 <= slot <= 9):
+            raise ValueError("Invalid independent light slot")
+        result["light_source_slot"] = slot
     weather = sky.get("weather", {})
     if weather.get("time_resolved") is True:
         # A scenario supplies one computed contributor. Use a descriptive
@@ -690,9 +737,15 @@ def resolve_generated_environment(source):
                 or (tint is not None and (not _vector(tint, 4) or min(tint[:3]) < 0))):
             raise ValueError("Invalid independent weather fog")
         components["fog"] = [fog]
-        components["weather_settings"] = [dict(values=weather["weather_settings"])]
+        components["weather_settings"] = [dict(entity="computed_weather", values=weather["weather_settings"])]
         result["fog_reference_entity"] = fog["entity"]
-    result.update(sun_color_linear=color[:3], sun_angular_diameter_degrees=math.degrees(2*radius/1000))
+        # Weather is evaluated before its celestial multiplier changes the
+        # sky's day/night blend. Keep that original phase for the fog plane.
+        phase_keys = ("scenario_id", "phase_seconds", "step_index", "next_step_index",
+                      "transition_amount", "night_amount")
+        if all(k in weather for k in phase_keys):
+            result["weather_phase"] = {k: weather[k] for k in phase_keys}
+    _generated_controls(result, sky, values)
     return result
 
 
@@ -704,8 +757,13 @@ def resolve_lighting(source, scene):
         if not rows:
             return dict(direction_source="preview", photometry_captured=False), environment
         sun = resolve_sun(scene, rows[0]["values"])
-        if sun["direction_source"] != "light_source_and_time_of_day":
+        if (sun["direction_source"] not in ("light_source_and_time_of_day", "light_source_and_atmosphere")
+                or ("light_source_slot" in environment and
+                    (environment["light_source_slot"] == 9) != sun.get("solar", True))):
             raise ValueError("Independent light and solar disc disagree with the computed sky")
+        _sun(Path(source), sun, environment, scene)
+        if "main_light" not in environment:
+            raise ValueError("Independent light does not match the computed sky")
         sun["direction_source"] = "computed_planetary_orbits"
         return sun, environment
     environment = resolve_environment(source, None)

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 import generate_independent as independent
+import export_scene
 from generation_scatter import RECORD
 from generation_seed import load_seed
 from generation_scatter_rules import SANDY_DEFAULT
@@ -18,6 +20,39 @@ SPECIES = tuple((row[0], row[3] in (0, 3)) for row in SANDY_DEFAULT)
 class IndependentTests(unittest.TestCase):
     def setUp(self):
         self.seed = load_seed(Path(__file__).resolve().parents[1]/"examples/seeds/20261213_020622_348.json")
+
+    def test_custom_config_reaches_export_without_changing_saved_settings(self):
+        def generate(seed, directory, settings, tools, output, **kwargs):
+            self.assertEqual(directory, custom)
+            output.mkdir()
+            (output/"scene.json").write_text('{"source":"independent_generation","terrain":false}')
+            return {}
+
+        def prepare(scene, source, folder, cfg, report, level):
+            self.assertEqual(cfg["independent_config"], custom.resolve())
+            folder.mkdir()
+            return {}
+
+        with (tempfile.TemporaryDirectory() as td, patch("builtins.print"),
+              patch.object(independent, "__file__", str(Path(td)/"generate_independent.py")),
+              patch.object(independent, "scene_inputs", return_value=(self.seed, None, None)),
+              patch.object(independent, "run", side_effect=generate),
+              patch.object(export_scene, "ROOT", Path(td)),
+              patch.object(export_scene, "queue", side_effect=nullcontext),
+              patch.object(export_scene, "prepare", side_effect=prepare) as decode,
+              patch.object(export_scene, "finish_import",
+                           side_effect=lambda cfg, folder, report: report.update(verified=True)) as finish):
+            custom = Path("custom tables")
+            settings = Path(td)/"settings.json"
+            settings.write_text('{"independent_config":"previous"}')
+            for mode in ("--ue", "--prepare-only"):
+                args = ["generate_independent.py", "--seed", self.seed, "--config", str(custom),
+                        "--output", str(Path(td)/mode[2:]), mode]
+                with patch("sys.argv", args):
+                    independent.main()
+            self.assertEqual(decode.call_count, 2)
+            finish.assert_called_once()
+            self.assertEqual(settings.read_text(), '{"independent_config":"previous"}')
 
     def test_optional_sky_clock_and_player_slots(self):
         context = dict(war_time_at_start=100, mission_start_elapsed_ms=500,

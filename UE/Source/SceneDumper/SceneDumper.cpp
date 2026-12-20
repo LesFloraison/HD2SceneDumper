@@ -118,13 +118,16 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
                     }
                     auto Gain = V->Settings.ColorGain;
                     FVector4 High(1.,1.,1.,1.);
+                    SceneDump::FReferenceBand Band;
+                    FParse::Value(FCommandLine::Get(),TEXT("ProbeStart="),Band.Start);
+                    FParse::Value(FCommandLine::Get(),TEXT("ProbeEnd="),Band.End);
                     if (FParse::Value(FCommandLine::Get(),TEXT("ProbeGainR="),Gain.X) &&
                         FParse::Value(FCommandLine::Get(),TEXT("ProbeGainG="),Gain.Y) &&
                         FParse::Value(FCommandLine::Get(),TEXT("ProbeGainB="),Gain.Z) &&
                         FParse::Value(FCommandLine::Get(),TEXT("ProbeHighR="),High.X) &&
                         FParse::Value(FCommandLine::Get(),TEXT("ProbeHighG="),High.Y) &&
-                        FParse::Value(FCommandLine::Get(),TEXT("ProbeHighB="),High.Z))
-                        SceneDump::SetReferenceGrade(V->Settings,Gain,High);
+                        FParse::Value(FCommandLine::Get(),TEXT("ProbeHighB="),High.Z) && Band.Valid())
+                        SceneDump::SetReferenceGrade(V->Settings,Gain,High,Band);
                     UE_LOG(LogTemp,Display,TEXT("Alignment probe gain %.6f %.6f %.6f"),Gain.X,Gain.Y,Gain.Z);
                 }
                 if (FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewNoFog")))
@@ -139,6 +142,13 @@ class FSceneDumperModule : public FDefaultGameModuleImpl
                     if (Mode==TEXT("CoverMask") || Mode==TEXT("DirtMask")) Buffer = TEXT("BaseColor");
                 }
                 if (Buffer.IsEmpty()) FParse::Value(FCommandLine::Get(),TEXT("SceneBuffer="),Buffer);
+                // Ground mist is a post-process material, independent of the
+                // engine's exponential fog show flag. Exclude it from diagnostics.
+                if (bUnlit || !Buffer.IsEmpty() || FParse::Param(FCommandLine::Get(),TEXT("ScenePreviewNoFog")))
+                    for (TActorIterator<APostProcessVolume> V(World); V; ++V)
+                        V->Settings.WeightedBlendables.Array.RemoveAll([](const FWeightedBlendable& B){
+                            return B.Object && B.Object->GetName()==TEXT("M_MissionGroundMist");
+                        });
                 if (Buffer==TEXT("BaseColor") || Buffer==TEXT("WorldNormal")
                     || Buffer==TEXT("Roughness") || Buffer==TEXT("MaterialAO"))
                 {

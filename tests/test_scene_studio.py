@@ -2,6 +2,7 @@
 from contextlib import closing, nullcontext
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -239,6 +240,32 @@ class StudioIndexTests(unittest.TestCase):
         self.assertTrue(self.diagnostics()["importer"]["missing"])
         (binaries / "UnrealEditor-Cmd.exe").unlink()
         self.assertIn("UnrealEditor-Cmd.exe", self.diagnostics()["engine"]["missing"][0])
+
+    def test_importer_source_age_is_advisory_and_ignores_unrelated_files(self):
+        self.app.settings["engine"] = "Engine Root"
+        binaries = self.root / "Engine Root/Engine/Binaries/Win64"
+        write(binaries / "UnrealEditor.modules", dict(BuildId="same"))
+        project = self.root / "UE/Binaries/Win64"
+        dll = project / "UnrealEditor-SceneDumper.dll"
+        write(project / "UnrealEditor.modules", dict(BuildId="same", Modules={"SceneDumper": dll.name}))
+        dll.touch()
+        built = 1700000000
+        os.utime(dll, (built, built))
+        self.assertFalse(self.diagnostics()["importer"]["warning"])
+        source = self.root / "UE/Source/SceneDumper"
+        write(source / "notes.txt", {})
+        write(self.root / "UE/Source/Other/Other.cpp", {})
+        for name in ("ImportSceneCommandlet.cpp", "Private/GroundMist.inl", "ReferenceGrade.h"):
+            with self.subTest(source=name):
+                path = source / name
+                write(path, {})
+                os.utime(path, (built+60, built+60))
+                row = self.diagnostics()["importer"]
+                self.assertFalse(row["missing"])
+                self.assertIn(path.name, row["warning"])
+                self.assertIn("Setup.cmd", row["warning"])
+                os.utime(path, (built, built))
+                self.assertFalse(self.diagnostics()["importer"]["warning"])
 
     def test_diagnostics_check_game_build_data_and_deployed_capture_target(self):
         hf = self.root / "HellForge"

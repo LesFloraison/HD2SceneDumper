@@ -62,6 +62,21 @@ class CloudRenderingTest(unittest.TestCase):
         self.groups["volumetric_clouds_shadows"][0]["entity"] += 1
         self.assertEqual(resolve_clouds(self.environment)["shadow_strength"], 0.)
 
+    def test_computed_clouds_share_mapping_and_bound_oversaturated_coverage(self):
+        self.dynamic.update(cloud_coverage=5., high_alt_cloud_coverage=1.25)
+        captured = resolve_clouds(self.environment)
+        self.assertAlmostEqual(captured["coverage_bias"], .1)
+        self.assertEqual(captured["high_coverage"], 1.)
+        self.environment["source"] = "planet_settings"
+        for rows in self.groups.values():
+            row, = rows
+            row["entity"] = "computed_clouds" if row["entity"] == 32 else "computed_weather"
+        computed = resolve_clouds(self.environment)
+        self.assertEqual(computed, dict(captured, dynamic_entity="computed_clouds", lighting_entity="computed_weather"))
+        self.assertEqual(self.dynamic["cloud_coverage"], 5.)
+        self.dynamic["high_alt_cloud_coverage"] = 100.
+        self.assertIsNone(resolve_clouds(self.environment))
+
     def test_reject_unavailable_ambiguous_and_invalid_data(self):
         self.assertIsNone(resolve_clouds({}))
         self.assertIsNone(resolve_clouds(dict(self.environment, source="planet_settings")))

@@ -81,7 +81,8 @@ if ($preview -and (($preview | Select-String -Pattern 'Failed to compile Materia
 }
 if ($report.lighting.sky_colors_preview.model -eq 'captured_surface_v1') {
     $light = $report.lighting
-    Write-Host "F9 environment: night weight $($light.sky_colors_preview.night_amount), clouds $($light.clouds_preview.layout_source), reference $($light.reference.status)."
+    $origin = if ($report.environment.source -eq 'planet_settings') { 'Generated' } else { 'F9' }
+    Write-Host "$origin environment: night weight $($light.sky_colors_preview.night_amount), clouds $($light.clouds_preview.layout_source), reference $($light.reference.status)."
     if ($light.local_lights) {
         Write-Host "Estimated local lights: $($light.local_lights.point) point, $($light.local_lights.spot) spot."
     }

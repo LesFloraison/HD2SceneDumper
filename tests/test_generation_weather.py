@@ -65,6 +65,39 @@ class WeatherTests(unittest.TestCase):
 
     @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
                          "Local unpacked 25480438 weather colors unavailable")
+    def test_night_cloud_color_and_texture_pair_are_resolved_separately(self):
+        config = GenerationConfig(DATA)
+        fields = dict(planet_settings=0x19ef048f, planet_name_id=0x062fd02f)
+        sky = dict(war_seconds=84024306.813, night_amount=1., sunset_amount=1.)
+        weather = weather_context(config, fields, 566782040, sky)
+        controls = weather["lighting"]
+        self.assertEqual(weather["cloud_map_phase"], "day")
+        self.assertEqual(weather["transition_amount"], 0.)
+        dynamic = controls["volumetric_clouds_dynamic"]
+        self.assertEqual(dynamic["volumetric_high_altitude_clouds0"], "0xde8abaeb426e0ca0")
+        self.assertEqual(dynamic["volumetric_high_altitude_weather_map0"], "0xe018f11f8593cc28")
+        self.assertEqual(dynamic["high_alt_cloud_coverage"], 1.)
+        self.assertEqual(dynamic["cloud_density_multiplier"], 0.)
+        np.testing.assert_allclose(controls["volumetric_clouds_lighting"]["cloud_color"],
+                                   [.313726, 1., .85098, 1.], atol=1.e-6)
+        np.testing.assert_allclose(controls["global_lighting"]["fog_ambient_tint"],
+                                   [1., 1., 1., 1.1625], atol=1.e-6)
+        self.assertAlmostEqual(controls["global_lighting"]["fog_light_ambient_intensity"], .025)
+
+    @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
+                         "Local unpacked 25480438 weather colors unavailable")
+    def test_weather_shadow_override_tracks_sunset_and_ambient_factor(self):
+        config = GenerationConfig(DATA)
+        fields = dict(planet_settings=0x7b7881fa, planet_name_id=0xf3abdacd, flag_c5=1)
+        sky = dict(war_seconds=84024228.261, night_amount=0., sunset_amount=.14624)
+        controls = weather_context(config, fields, 0x0c4aabd8, sky)["lighting"]
+        self.assertEqual(controls["global_lighting"]["ambient_diffuse_tint"], [1., 1., 1., 3.])
+        shadows = controls["volumetric_clouds_shadows"]
+        self.assertAlmostEqual(shadows["cloud_shadows_density"], 1.85376, places=6)
+        self.assertAlmostEqual(shadows["cloud_shadows_opacity"], .835376, places=6)
+
+    @unittest.skipUnless((DATA / "generated_weather_color_set_settings.dl_bin").is_file(),
+                         "Local unpacked 25480438 weather colors unavailable")
     def test_day_night_pass_follows_timeline_and_precedes_shader(self):
         config = GenerationConfig(DATA)
         def resolve(night, seconds=84024119.358):
@@ -86,6 +119,10 @@ class WeatherTests(unittest.TestCase):
         self.assertEqual(night["weather_settings"]["weather_effect_billboard_size"], 2.)
         transition = resolve(.125, 84024325.776)
         self.assertAlmostEqual(transition["transition_amount"], .40511781)
+        cloud = transition["lighting"]["volumetric_clouds_dynamic"]
+        self.assertEqual(cloud["volumetric_high_altitude_clouds0"], "0xf37a4e756300ab32")
+        self.assertEqual(cloud["volumetric_high_altitude_clouds1"], "0xde8abaeb426e0ca0")
+        self.assertAlmostEqual(cloud["high_alt_cloud_coverage"], .5-.1*transition["transition_amount"])
         self.assertAlmostEqual(transition["fog"]["fog_parameters"][2],
                                .875*(.22-.07*.40511781)+.125*.40)
         self.assertEqual(transition["weather_settings"]["weather_effect_amount"], 236)

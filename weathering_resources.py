@@ -148,8 +148,14 @@ class WeatheringResources:
         if str(report.get("build", BUILD)) != BUILD:
             self.origin = "unsupported_build"
             return
+        # Independent GLB redirects remain usable even if the optional
+        # weathering catalogue is missing or incompatible.
         try:
             self._data = _data()
+        except _BAD_DATA as exc:
+            report["weathering_redirect_error"] = str(exc)
+            self.origin = "catalogue_unavailable"
+        try:
             path = source / "terrain.json"
             terrain = json.loads(path.read_bytes()) if path.is_file() else {}
             self.biome = terrain.get("biome") or (report.get("rock_binding") or {}).get("planet")
@@ -158,7 +164,7 @@ class WeatheringResources:
                 # mode and any secondary redirects. An empty table is valid.
                 self.materials, self.textures = planet_tables(terrain["resource_overrides"])
                 self.origin = "resource_overrides"
-            else:
+            elif self._data:
                 fields = _capture_fields(source, cfg, Path(root) if root else ROOT)
                 confirmed = {v.get("projector") for v in report.get("terrain_materials", {}).values()
                              if v.get("verified")}
@@ -168,8 +174,6 @@ class WeatheringResources:
                     (self.materials if kind == "material" else self.textures)[key] = value
         except _BAD_DATA as exc:
             report["weathering_redirect_error"] = str(exc)
-            if not self._data:
-                self.origin = "catalogue_unavailable"
         report["weathering_redirects"] = dict(origin=self.origin, biome=self.biome,
                                                materials=len(self.materials), textures=len(self.textures))
 
@@ -184,7 +188,7 @@ class WeatheringResources:
         family = self._data["families"].get(parent) if self._data else None
         origin = "glb"
         if material != source_id:
-            record = self._data["replacements"].get(material)
+            record = self._data["replacements"].get(material) if self._data else None
             if record is None:
                 # Unknown redirected materials cannot use source constants.
                 extras, samplers, family, origin = {}, {}, None, "unknown_material"

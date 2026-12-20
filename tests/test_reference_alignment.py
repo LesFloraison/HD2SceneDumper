@@ -76,6 +76,32 @@ class ReferenceTests(unittest.TestCase):
             trial = dict(fit_mae=fit, validation_mae=validation)
             self.assertFalse(improves(dict(before=before, trial=trial)))
 
+    def test_dim_sky_uses_linear_band_and_never_fits_validation_tiles(self):
+        rows = np.linspace(18., 119., 200)
+        baseline = np.repeat(rows[:, None], 3, axis=1)
+        train = np.arange(len(rows)) % 2 == 0
+        target = baseline * np.interp(rows, [43., 83.], [1.6, .82])[:, None]
+        profile = self.profile | dict(gamma=[1.07]*3, contrast=.985)
+        fit = propose(target, baseline, train, profile["gain"], profile)
+        self.assertTrue(.005 <= fit["highlight_start"] < fit["highlight_end"] < .2)
+        self.assertGreater(min(fit["gain"]), 1.)
+        self.assertTrue(all(.5 <= x < 1. for x in fit["highlight_gain"]))
+        target[~train] = 255.
+        baseline[~train] = 0.
+        changed = propose(target, baseline, train, profile["gain"], profile)
+        for name in ("gain", "highlight_gain", "highlight_start", "highlight_end", "correlation"):
+            self.assertEqual(fit[name], changed[name])
+        self.assertGreater(changed["before"]["validation_mae"], fit["before"]["validation_mae"])
+
+    def test_flat_correction_and_narrow_range_leave_band_unchanged(self):
+        for high in (60., 115.):
+            baseline = np.repeat(np.linspace(32., high, 200)[:, None], 3, axis=1)
+            train = np.arange(len(baseline)) % 2 == 0
+            fit = propose(baseline*1.08, baseline, train, [1.]*3, self.profile)
+            self.assertNotIn("highlight_start", fit)
+            self.assertNotIn("highlight_end", fit)
+            self.assertEqual(fit["highlight_gain"], [1.]*3)
+
     def test_hdr_or_stale_and_failed_or_disabled_never_launch_gpu(self):
         record = dict(version=1, source="windows_graphics_capture", status="ok",
                       width=320, height=180, frame_offset_ms=-15., format="sdr_bgra8")

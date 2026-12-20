@@ -30,10 +30,16 @@ def static_component(key, binding, cfg):
     from generation_height import _extract
     if not isinstance(key, str) or not _ID.fullmatch(key):
         raise ValueError("Invalid shading environment ID")
-    name, template, _ = binding
     source = _extract({int(key, 16)}, "entity", cfg)[int(key, 16)]
+    return decode_static_component(key, binding, source)
+
+
+def decode_static_component(key, binding, source):
+    """Decode one component from a Filediver entity, including tagged categories."""
+    name, template, _ = binding
+    category = ["shading_environment", template.rsplit("/", 1)[1]]
     rows = [c for info in json.loads(source[".json"])["infos"] for c in info["components"]
-            if c.get("categories") == ["shading_environment", template.rsplit("/", 1)[1]]]
+            if c.get("categories", [])[:2] == category]
     if len(rows) != 1:
         raise ValueError(f"Expected one {name} component in {key}")
     types = {"SettingType_U32": 1, "SettingType_F32": 2, "SettingType_String": 3, "SettingType_Vector": 4}

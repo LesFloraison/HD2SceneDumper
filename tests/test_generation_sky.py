@@ -1,5 +1,6 @@
 from pathlib import Path
 import struct
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,30 @@ DATA = Path(__file__).resolve().parents[1] / "build" / "independent-config" / "d
 
 
 class SkyTests(unittest.TestCase):
+    def test_optional_environment_failure_preserves_weather_and_sky_geometry(self):
+        cfg = GenerationConfig(".")
+        settings = dict(game="game", filediver="fd")
+        fields = dict(planet_settings=1)
+        for error in (ValueError("Missing entity"), KeyError("cloud_offset0"),
+                      subprocess.TimeoutExpired("private/path/to/filediver", 300)):
+            context = dict(time_of_day_resolved=True, weather=dict(time_resolved=True))
+            with (self.subTest(error=type(error).__name__),
+                  patch("generation_sky._evaluate", return_value=(context, [])),
+                  patch.object(cfg, "planet", return_value=object()),
+                  patch("generation_sky._environment_assets", side_effect=error),
+                  patch("generation_sky._models", side_effect=lambda keys, _: {k: (1, 1) for k in keys}),
+                  self.assertLogs(level="WARNING")):
+                sky, units = sky_scene(cfg, fields, settings, 123, war_seconds=5.)
+                self.assertNotIn("environment_assets", sky)
+                self.assertEqual(sky["environment_assets_error"], type(error).__name__)
+                self.assertTrue(sky["weather"]["time_resolved"])
+                self.assertEqual(len(units), 6)
+
+    def test_required_sky_inputs_still_fail_closed(self):
+        with (patch("generation_sky._evaluate", side_effect=ValueError("Invalid clock")),
+              self.assertRaisesRegex(ValueError, "Invalid clock")):
+            sky_scene(GenerationConfig("."), {}, dict(game="game", filediver="fd"), 123)
+
     def test_selection_uses_table_order_and_high_word(self):
         planet = bytearray(0x340)
         struct.pack_into("<Q", planet, 0xb8, 2)

@@ -282,10 +282,6 @@ def prepare(scene, source, folder, cfg, report, level):
     if scene["terrain"] and not historical:
         from weathering_environment import prepare_environment
         prepare_environment(source, cfg, report, generated)
-    configure_lighting(result, report)
-    if "clouds" in result:
-        from cloud_rendering import bind_cloud_pattern
-        bind_cloud_pattern(result["clouds"], report["environment"], cfg, ROOT/".cache"/"terrain", folder)
     view = camera(scene.get("camera"))
     if view:
         result["camera"] = view
@@ -295,6 +291,10 @@ def prepare(scene, source, folder, cfg, report, level):
             if "aspect_ratio" in projection:
                 aspect = result["aspect_ratio"] = projection["aspect_ratio"]
                 result["horizontal_fov"] = math.degrees(2*math.atan(math.tan(math.radians(vfov)/2)*aspect))
+    configure_lighting(result, report)
+    if "clouds" in result:
+        from cloud_rendering import bind_cloud_pattern
+        bind_cloud_pattern(result["clouds"], report["environment"], cfg, ROOT/".cache"/"terrain", folder)
     units = defaultdict(list)
     missing = Counter()
     for u in scene["units"]:
@@ -315,6 +315,13 @@ def prepare(scene, source, folder, cfg, report, level):
     resources = WeatheringResources(source, report, cfg)
     if scene["terrain"]:
         result["terrain"], scatter = ground(scene, source, folder, cfg, report, resources=resources)
+        from scene_lighting import bind_ground_mist
+        if "mist" in result.get("fog", {}):
+            volume = None
+            if report["lighting"].get("atmosphere_lookup"):
+                from zone_fog import prepare_zone_fog
+                volume = prepare_zone_fog(source, folder, cfg, report)
+            bind_ground_mist(result, report, volume)
         if (source/"stamps.json").exists():
             result["stamps"] = stamp_origins(source, cfg, report)
             try:
@@ -339,14 +346,15 @@ def prepare(scene, source, folder, cfg, report, level):
     helpers = classify(cfg["game"], cfg["filediver"], ROOT/".cache"/"models") if units else {}
     from rock_materials import resolve_rocks
     rocks = resolve_rocks(ROOT, cfg, folder, report, resources=resources)
-    planet = None
-    if generated and scene["terrain"]:
-        from planet_materials import prepare_planet_materials
-        planet = prepare_planet_materials(source, cfg, ROOT/".cache"/"models", resolved, rocks, report)
     from weathering_environment import environment_resources
     from weathering import Weathering, summarize
     if resources.origin == "unresolved" and report.get("rock_binding"):
         resources = WeatheringResources(source, report, cfg)
+    planet = None
+    if scene["terrain"] and not historical:
+        from planet_materials import prepare_planet_materials
+        planet = prepare_planet_materials(source, cfg, ROOT/".cache"/"models", resolved, rocks, report,
+                                          resources=resources)
     weather = environment_resources(report, resources.textures, cfg, ROOT/".cache"/"terrain")
     from speedtree_materials import prepare_snow_scatter, bind_snow_scatter
     snow = prepare_snow_scatter(source, cfg, ROOT/".cache"/"terrain", report)
@@ -365,6 +373,7 @@ def prepare(scene, source, folder, cfg, report, level):
         from city_road_import import bake_road_mesh
         from generation_visibility import load_visibility, partition as generated_partition
         visibility = load_visibility(cfg, read(source/"stamps.json")["levels"], scene["units"])
+        visible_light_units = set()
         report["generated_visibility"] = dict(source="unit_bitset_and_geleta_v7",
                                               destructible_units=len(visibility.destructibles),
                                               marker_units=len(visibility.markers),
@@ -378,12 +387,6 @@ def prepare(scene, source, folder, cfg, report, level):
             report["bindings_error"] = str(exc)
         report["unit_bind_resources"] = len(bindings)
     if nodes is not None:
-        from local_lights import build_local_lights
-        lights, stats = build_local_lights(scene, nodes, bindings)
-        report["lighting"]["local_lights"] = stats
-        if lights:
-            from scene_lighting import local_light_preview
-            result["local_lights"] = local_light_preview(lights, result.get("sky_colors", {}))
         from pose_groups import partition, record_partition
         from mesh_visibility import visibility_rows, extra_display_parts
         from skinned_parts import skin_candidate, compile_skin, bake_skin, skin_links
@@ -463,6 +466,10 @@ def prepare(scene, source, folder, cfg, report, level):
                 report["asset_errors"].append(dict(asset=key, error=str(exc), instances=count))
                 continue
             for item in items:
+                if kind == "unit" and count == 1 and helpers.get(resource) == "planet_ring_pass":
+                    from planet_ring import bind_ring
+                    if bind_ring(item, model, scene, source, cfg, ROOT, resolved, folder, report):
+                        helpers.pop(resource)
                 if item.get("masked_rows"):
                     n = len(item["masked_rows"])
                     report["hidden_instances"] += n
@@ -510,18 +517,38 @@ def prepare(scene, source, folder, cfg, report, level):
                         report["materials_without_albedo"].append([item["key"], mat["name"]])
                     if mat.get("approximate") or mat["source"] != "pbr":
                         report["approximated_materials"].append([item["key"], mat["name"], mat["source"]])
+                if (generated and kind == "unit" and not item.get("helper")
+                        and not item.get("sky") and "road_source_units" not in item):
+                    hidden = set(item.get("masked_rows", ()))
+                    visible_light_units.update(u["id"] for i, u in enumerate(units[resource]) if i not in hidden)
                 result["assets"].append(item)
                 report["imported_instances"] += 1 if "road_source_units" in item else count
             report["imported_units" if kind == "unit" else "imported_trees"] += count
     if not result["assets"] and "terrain" not in result:
         raise ValueError("No importable meshes or terrain in snapshot")
+    if trees:
+        from scatter_visibility import bind_scatter_visibility
+        bind_scatter_visibility(result, cfg, report)
+    if generated or nodes is not None:
+        from local_lights import build_local_lights, build_static_lights
+        if generated:
+            lights, stats = build_static_lights(scene, bindings, visibility, visible_light_units, cfg)
+        else:
+            lights, stats = build_local_lights(scene, nodes, bindings)
+        report["lighting"]["local_lights"] = stats
+        if lights:
+            from scene_lighting import local_light_preview
+            result["local_lights"] = local_light_preview(lights, result.get("sky_colors", {}))
     report["mesh_assets"] = len(result["assets"])
     if "glb_overrides" in report:
         slots = [m for item in result["assets"] for m in item["materials"]]
+        redirects = [m["material_override"] for m in slots if "material_override" in m]
         report["glb_overrides"].update(
-            material_slots=sum("material_override" in m for m in slots),
+            material_slots=len(redirects),
             texture_slots=sum("texture_overrides" in m for m in slots),
-            applied_materials=sorted({m["material_override"]["target"] for m in slots if "material_override" in m}))
+            applied_materials=sorted({row["target"] for row in redirects}),
+            material_redirects={row["source"]: row["target"] for row in redirects},
+            texture_redirects={k: v for m in slots for k, v in m.get("texture_overrides", {}).items()})
     report["meshes_with_vertex_colors"] = sum(bool(a.get("vertex_colors")) for a in result["assets"])
     report["meshes_with_secondary_uv"] = sum(a.get("uv_channels", 1) > 1 for a in result["assets"])
     report["tangents"] = dict(sum((Counter(a.get("tangent_stats", {})) for a in result["assets"]), Counter()))
@@ -616,8 +643,9 @@ def _match_reference(cfg, folder, data, report, output):
         metrics.update(status="skipped", reason=str(exc))
         return
     try:
+        band = {k: metrics[k] for k in ("highlight_start", "highlight_end") if k in metrics}
         data["sky_colors"] = dict(original, gain=metrics["gain"], baseline_gain=original["gain"],
-                                  highlight_gain=metrics["highlight_gain"])
+                                  highlight_gain=metrics["highlight_gain"], **band)
         write(job, data)
         unreal(cfg, job, False, apply_reference=True)
         unreal(cfg, job, True)
@@ -673,9 +701,11 @@ def finish_import(cfg, folder, report):
         write(status, report)
 
 
-def run(source, allow_test=False, prepare_only=False):
+def run(source, allow_test=False, prepare_only=False, *, independent_config=None):
     settings = ROOT/"settings.json"
     cfg = {k: Path(v) for k, v in (DEFAULTS | (read(settings) if settings.exists() else {})).items()}
+    if independent_config is not None:
+        cfg["independent_config"] = Path(independent_config).resolve()
     if "scatter_rules" in cfg:
         cfg["scatter_rules"] = ROOT / cfg["scatter_rules"]
     scene = read(source/"scene.json")

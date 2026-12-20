@@ -375,6 +375,10 @@ class _Posed:
     def __init__(self, source, arrays):
         self.source, self.arrays = source, arrays
 
+    @property
+    def material_source(self):
+        return self.source
+
     def parts(self, kind):
         for ordinal, (name, p, world) in enumerate(self.source.parts(kind)):
             if ordinal in self.arrays:

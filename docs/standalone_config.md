@@ -81,9 +81,11 @@ print(cfg.territory(fields["planet_settings"], 178).u32(0x78))
 
 ### UE 模型材质和纹理
 
-[模型材质读取器](../planet_materials.py) 在独立场景导出时扫描本局 unit 和 SpeedTree 的 GLB 材质引用。按材质名称的 64 位 ID 匹配替换表，以 Filediver 的 `--material-format glb` 读取整份目标材质，再用目标材质的采样器匹配纹理替换。原模型的顶点、索引、节点和材质槽序号保持不变。旧快照缺少 `resource_overrides` 时保留原有导出路径。
+[模型材质读取器](../planet_materials.py) 在 F9 采集和独立生成的导出流程中都会扫描本局 unit 和 SpeedTree 的 GLB 材质引用。独立场景使用 `terrain.json` 的 `resource_overrides`。F9 快照优先按已校验的开局种子选表，缺少种子时沿用[地表和风化的判断规则](weathering.md#输入和资源选择)，仅应用候选星球共有的替换。没有可靠依据时保留原绑定。
 
-模型缓存按游戏安装、资源包及 Filediver 版本区分。其下的 `planet-v1` 以目标 ID 缓存单独的材质 GLB 和原始 PNG，按图片内容散列复用解码结果。针对本局的纹理绑定只在内存中生效。同一目标材质可以在两颗星球上使用不同纹理。导出作业的 `material_override` 和 `texture_overrides` 保存相应的源和目标 ID，并参与 UE 材质键的计算。`report.json` 的 `glb_overrides` 记录本局映射的摘要、已解析目标以及缺失的材质和纹理。目标缺失时记录警告并保留原绑定。
+导出时先按材质名称的 64 位 ID 匹配替换表，以 Filediver 的 `--material-format glb` 读取整份目标材质，再用目标材质的采样器匹配纹理替换。原模型的顶点、索引、节点和材质槽序号保持不变。即使底色贴图相同，目标材质也可能指定不同的调色组和次表面散射强度。例如古恩瓦尔德的红草从材质 `0xf5332944fc830c00` 换到 `0x9c941e7b6f6a01e7`，调色组由 18 改为 6，次表面强度由 2 改为 1.85。已存入 UE 的旧地图需重新导入快照才会更新。
+
+模型缓存按游戏安装、资源包及 Filediver 版本区分。其下的 `planet-v1` 以目标 ID 缓存单独的材质 GLB 和原始 PNG，按图片内容散列复用解码结果。针对本局的纹理绑定只在内存中生效。同一目标材质可以在两颗星球上使用不同纹理。导出作业的 `material_override` 和 `texture_overrides` 保存相应的源和目标 ID，并参与 UE 材质键的计算。`report.json` 的 `glb_overrides` 记录选表来源 `origin`、已解析目标以及缺失的材质和纹理。`material_redirects` 和 `texture_redirects` 汇总导出槽位实际使用的源和目标 ID。目标缺失时记录警告并保留原绑定。
 
 例如 Julheim 的候选孢子簇把 `0xe2fe87c6bae113a1` 换成 `0x47023938afb6a23c`，还要把目标材质中 `tex0` 的 `0xe8d8acb0a328f36e` 换成 `0x205f45827304132c`，`tex2` 的 `0x7eb29078f980fd32` 换成 `0xfbaa3162f34226ee`。该局这个候选没有实际散布实例，另用其 GLB 验证了两步替换。独立 PNG 和 Filediver 写入 GLB 的像素格式存在差别。法线贴图需要反转绿色通道并重建蓝色通道，SpeedTree 的 SRASM 贴图取原图 B、G、A 通道。用上述目标材质及 `0x253c85b9eb5e91d9` 对应的源纹理检查，两项转换后的像素均与 GLB 一致。
 

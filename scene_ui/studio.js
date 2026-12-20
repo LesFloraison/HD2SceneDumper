@@ -404,7 +404,8 @@ function overview(c) {
  ${lighting ? `<div class="card">${title('F9 环境还原', 'globe')}
  ${kv([
    ['夜间权重', Math.round(lighting.night * 100) + '%'],
-   ['云层图案', lighting.clouds === 'captured_weather_maps' ? '现场天气贴图' : lighting.clouds ? 'UE 内置' : '未使用'],
+   ['云层图案', lighting.clouds === 'captured_weather_maps' ? '现场天气贴图' :
+     lighting.clouds === 'computed_weather_maps' ? '独立生成天气贴图' : lighting.clouds ? 'UE 内置' : '未使用'],
    ['估算局部灯', lighting.point == null ? '—' : lighting.point + ' 点光 · ' + lighting.spot + ' 聚光'],
    ['调色', lighting.grade === 'time_of_day' ? '按现场时段混合' : '基础调色'],
    ['同机位校准', ({ applied: '已应用', already_close: '无需调整', no_improvement: '保留原参数',

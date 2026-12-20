@@ -28,6 +28,18 @@ def _check_importer(row, engine_bin, project_bin):
         warnings.append("未能从两份 UnrealEditor.modules 读取完整 BuildId，无法确认兼容性")
     elif engine_id != project_id:
         row["missing"].append("引擎与工程的 BuildId 不一致")
+    if not row["missing"]:
+        # BuildId checks the engine ABI, not whether the project was rebuilt.
+        # Timestamps are advisory. A binary-only installation is also valid.
+        source = project_bin.parents[1] / "Source/SceneDumper"
+        try:
+            built = (project_bin / dll).stat().st_mtime_ns
+            newest = max(((p.stat().st_mtime_ns, p.name) for p in source.rglob("*")
+                          if p.suffix.lower() in (".cpp", ".inl", ".h") and p.is_file()), default=None)
+        except OSError:
+            newest = None
+        if newest and newest[0] > built:
+            warnings.append(f"源码 {newest[1]} 比导入器 DLL 新，运行 Setup.cmd 时请保留编译步骤")
     row["warning"] = "。".join(warnings)
 
 

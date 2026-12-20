@@ -154,6 +154,9 @@ class PlanetMaterials:
         self.images = images
 
     def material(self, model, idx, folder, rocks, kind, *, grades=None, weathering=None):
+        # Posed F9 units replace vertex accessors only. Redirect samplers on
+        # their original GLB so a copied binding never mutates the pose.
+        model = getattr(model, "material_source", model)
         original = _id(model.doc["materials"][idx])
         replacement = self.materials.get(original)
         redirects = {}
@@ -181,10 +184,21 @@ class PlanetMaterials:
                               grades=grades, weathering=weathering)
 
 
-def prepare_planet_materials(source, cfg, cache, resolved, rocks, report):
+def _redirects(source, cfg, report, resources):
+    # F9 terrain has no redirect table. Use the same validated mission link
+    # (or common subset of candidate biomes) as terrain and weathering.
+    if resources is None:
+        terrain = json.loads((source / "terrain.json").read_text(encoding="utf-8-sig"))
+        if "resource_overrides" in terrain:
+            return "resource_overrides", planet_tables(terrain["resource_overrides"])
+        from weathering_resources import WeatheringResources
+        resources = WeatheringResources(source, report, cfg)
+    return resources.origin, planet_tables(dict(material=resources.materials, texture=resources.textures))
+
+
+def prepare_planet_materials(source, cfg, cache, resolved, rocks, report, *, resources=None):
     """Load only material and texture targets present in this scene's resource graph."""
-    terrain = json.loads((source / "terrain.json").read_text(encoding="utf-8-sig"))
-    materials, textures = planet_tables(terrain.get("resource_overrides", {}))
+    origin, (materials, textures) = _redirects(source, cfg, report, resources)
     if not resolved or not (materials or textures):
         return None
     game, fd = (Path(cfg[key]).resolve() for key in ("game", "filediver"))
@@ -224,6 +238,6 @@ def prepare_planet_materials(source, cfg, cache, resolved, rocks, report):
     if missing or absent:
         _LOG.warning("Retaining source bindings for missing materials %s or textures %s", missing, absent)
     signature = hashlib.sha256(json.dumps([materials, textures], sort_keys=True).encode()).hexdigest()
-    report["glb_overrides"] = dict(signature=signature, materials=sorted(targets),
+    report["glb_overrides"] = dict(origin=origin, signature=signature, materials=sorted(targets),
                                    textures=sorted(images), missing_materials=missing, missing_textures=absent)
     return PlanetMaterials(materials, textures, targets, images)
