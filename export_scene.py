@@ -368,6 +368,7 @@ def prepare(scene, source, folder, cfg, report, level):
     report.update(rock_overridden_instances=0, rock_parameter_instances=0, unresolved_rocks=[])
     from asset_grading import mesh_grades
     grades = mesh_grades(report)
+    foliage_cache = {}
     bindings = {}
     if generated:
         from city_road_import import bake_road_mesh
@@ -440,7 +441,8 @@ def prepare(scene, source, folder, cfg, report, level):
                 for asset, members, poses in batches:
                     transforms = positions(poses) if kind == "unit" else foliage(matches)
                     item = convert_model(path, kind, asset, folder, rocks, model=model, part_names=members,
-                                         planet=planet, grades=grades, weathering=weathering)
+                                         planet=planet, grades=grades, weathering=weathering,
+                                         foliage_cache=foliage_cache)
                     if generated and kind == "unit" and resource not in helpers:
                         transforms = bake_road_mesh(item, units[resource], transforms, model, folder,
                                                     report, partitioned=bool(predicted))
@@ -556,6 +558,10 @@ def prepare(scene, source, folder, cfg, report, level):
                and (not item.get("masked_rows") or len(item["masked_rows"])*64 < Path(item["instances"]).stat().st_size)
                for m in item["materials"]]
     report["visible_material_slots"] = len(visible)
+    srasm = [m for m in visible if "srasm_family" in m]
+    report["foliage_grading"] = dict(families=dict(Counter(m["srasm_family"] for m in srasm)),
+                                      graded_slots=sum("color_grade" in m for m in srasm),
+                                      main_world_only_slots=sum(bool(m.get("main_world_grade_only")) for m in srasm))
     report["graded_mesh_slots"] = sum(bool(m.get("color_grade") or m.get("rock", {}).get("color_grade"))
                                       for m in visible)
     report["averaged_palette_slots"] = sum(m.get("colony", {}).get("palette_selection") == "column_mean"

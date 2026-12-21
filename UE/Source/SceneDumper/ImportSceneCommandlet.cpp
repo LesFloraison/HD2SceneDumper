@@ -50,6 +50,7 @@
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionConstant2Vector.h"
 #include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionSubtract.h"
 #include "Materials/MaterialExpressionPerInstanceFadeAmount.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
@@ -810,6 +811,40 @@ struct FBuilder
                 }
                 else Grade->Code = FString::Printf(TEXT("return %s;"),*Terms[0]);
                 Ed->BaseColor.Connect(0,Grade);
+            }
+            const FJson* HeightTint;
+            if (Data->TryGetObjectField(TEXT("foliage_height_tint"),HeightTint))
+            {
+                // The native varying is the world-space height above the
+                // instance pivot, including instance scale and rotation.
+                auto* Zero = Node<UMaterialExpressionConstant3Vector>(M,-1380,-780);
+                Zero->Constant = FLinearColor::Black;
+                auto* Pivot = Node<UMaterialExpressionTransformPosition>(M,-1150,-780);
+                Pivot->TransformSourceType = TRANSFORMPOSSOURCE_Instance;
+                Pivot->TransformType = TRANSFORMPOSSOURCE_World;
+                Pivot->Input.Connect(0,Zero);
+                auto* Pos = Node<UMaterialExpressionWorldPosition>(M,-1150,-920);
+                Pos->WorldPositionShaderOffset = WPT_ExcludeAllShaderOffsets;
+                auto* Delta = Node<UMaterialExpressionSubtract>(M,-820,-850);
+                Delta->A.Connect(0,Pos);
+                Delta->B.Connect(0,Pivot);
+                const auto Bottom = LinearRGB(*HeightTint,TEXT("bottom"));
+                const auto Top = LinearRGB(*HeightTint,TEXT("top"));
+                const double Distance = (*HeightTint)->GetNumberField(TEXT("distance_m"));
+                const double Curve = (*HeightTint)->GetNumberField(TEXT("curve"));
+                auto* Gradient = Node<UMaterialExpressionCustom>(M,80,-350);
+                Gradient->Description = TEXT("Foliage height tint after asset grading");
+                Gradient->OutputType = CMOT_Float3;
+                Gradient->Inputs.SetNum(2);
+                Gradient->Inputs[0].InputName = TEXT("Graded");
+                Gradient->Inputs[0].Input.Connect(0,Ed->BaseColor.Expression);
+                Gradient->Inputs[1].InputName = TEXT("FromPivot");
+                Gradient->Inputs[1].Input.Connect(0,Delta);
+                Gradient->Code = FString::Printf(
+                    TEXT("float t = pow(saturate(FromPivot.z * 0.01 / max(0.001, %.9f)), %.9f); ")
+                    TEXT("return Graded * lerp(float3(%.9f,%.9f,%.9f),float3(%.9f,%.9f,%.9f),t);"),
+                    Distance,Curve,Bottom.R,Bottom.G,Bottom.B,Top.R,Top.G,Top.B);
+                Ed->BaseColor.Connect(0,Gradient);
             }
             bool bFoliage = false;
             if (Data->TryGetBoolField(TEXT("foliage_ss"),bFoliage) && bFoliage)

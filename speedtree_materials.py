@@ -1,40 +1,35 @@
-"""Static SpeedTree atlas decoding for shaders verified in local missions."""
+"""Decode near-mesh foliage materials for the build 25480438 shader families."""
+
+from functools import cache
+import json
+import math
+from pathlib import Path
 
 import numpy as np
 
 
-# Group by matching pixel shader bytecode, not resource names or sampler names.
-# In particular the spore cluster uses the bush PS despite "scatter" in its name.
-_SCATTER = {  # PS 0xd622685d
-    "0xc0805d208adddec5", "0x932a529f69533fd2", "0x6bce0ae1de964e30", "0xf69a0c572abbf487",
-    "0xf61dd4a7a918d02c", "0xfe4a470826cdbd65",  # grassland bush atlas and bark
-    "0x538664a93823ec62", "0x777989c6378ab295",  # dry branches, ground clovers
-    "0xf5332944fc830c00", "0x45efda5a903e6e8e",  # red grass, primordial coral
-    "0x5d9cea2ac2211853",  # bug cluster
-    "0xe5f466a93294a7af", "0x64ff7b1551df0566", "0x046e7e3888621796",  # snowy berry, pine and bark
-    "0xc102e8e1a4e4e0e2", "0x9b46d04b61985737",  # snowy branches and frozen flowers
-    # Planet replacements with the same compiled pixel program (25480438).
-    "0x03fb5f5c896cc7df", "0x253c85b9eb5e91d9", "0x25cbc71839494daf", "0x26ff7cdeba76a685",
-    "0x54fc9998414603c4", "0x8db54fb5902cdfb6", "0x98431909d906dafa", "0x9c941e7b6f6a01e7",
-    "0xa1515ade8de0763e", "0xd6f5bd4bd8f0c29c", "0xe6282fbe4a963406", "0xef62d5b9c3425e54",
-    "0xf1e3f8ee45d13c8d",
-}
-_BUSH = {
-    # PS 0xcd8099aa
-    "0x1fa306b6eec6f68f", "0x1717af61077dedfd",  # heather and pine atlases
-    "0xe2fe87c6bae113a1", "0x6163ebc13383a1fa",  # spore cluster, bug goo
-    "0x179805dda1288663", "0x3551065a732c93f5", "0x03de26d406621a87",  # colony plastic bush and bark
-    "0x0caf1613f0cc08a2", "0x2560068e8e857530", "0x2e0751fc2b61db94", "0x468d8a7b81a82498",
-    "0x47023938afb6a23c", "0x681bfe78ace6ae80", "0xc8e4b34939881dda", "0xe4367a00150da604",
-    # PS 0xa6fcf827
-    "0x6a455be89d1f98b4", "0x2875c594059a0cec",  # heather and pine bark
-    "0x1c055875571e3a7f", "0x8dba0300c14352fe", "0x90cccfe57ae80066", "0xd38610c33f30236e",
-    "0xe3f1badca1b8d970", "0xed5b3d0b126c1c16",
-}
-_PEBBLE = {  # PS 0x0802c350
-    "0xa475eab91492a3eb", "0x2175d89f335fad99", "0x78ad54fd30d7f4ae", "0x550d6bd70fd1c9f8",
-}
+@cache
+def _families():
+    # The GLB exposes the child ID but not the parent shader. Index *all*
+    # children of supported programs, including planet replacement materials.
+    data = json.loads(Path(__file__).with_name("foliage_materials.json").read_bytes())
+    if data["build"] != "25480438":
+        raise ValueError("Unexpected foliage material catalogue version")
+    result = {}
+    for parent, row in data["parents"].items():
+        for material in row["materials"]:
+            if material in result:
+                raise ValueError(f"Ambiguous foliage material {material}")
+            result[material] = (row["family"], parent)
+    return result
+
+
+def material_family(material_id):
+    return _families().get(material_id, (None, None))[0]
+
+
 _SNOW = "0x073c15ebb30e0ebc"  # PS 0x8ac281ea, no atlas or SRASM
+_WORLD_MASK = {"0xc7ca726ae72f5218", "0xe183904a20a75a0d", "0xa9effeb4ea1cd335", "0xd6d188bbd5e536d0"}
 
 
 def prepare_snow_scatter(source, cfg, cache, report):
@@ -81,14 +76,21 @@ def bind_snow_scatter(item, snow, count, report):
         report["snow_scatter_instances"] += count
 
 
-def _orm(pixels, strength):
+def _orm(pixels, strength, *, unit=False):
     """Undo Filediver's interpretation of SRASM alpha as metallic."""
     # Filediver v0.7.74 stores the original B, G, A bytes as R, G, B.
-    # The shader uses the upper six alpha bits for subsurface intensity.
     data = np.empty((*pixels.shape[:2], 4), dtype=np.uint8)
-    data[:, :, :2] = pixels[:, :, :2]
+    data[:, :, 0] = pixels[:, :, 0]
+    # The native G-buffer reserves the bottom 4.5% of the roughness range.
+    data[:, :, 1] = np.rint(pixels[:, :, 1] * .955 + 255 * .045).astype(np.uint8)
     data[:, :, 2] = 0
-    subsurface = (pixels[:, :, 2] >> 2) * (strength / 63.)
+    if unit:
+        # Unit foliage (including destructible trees) reads the full alpha.
+        # Its fractional low-bit term only contributes to normal_pull_up.
+        subsurface = pixels[:, :, 2] * (strength / 255.)
+        subsurface[subsurface <= .01] = 0
+    else:
+        subsurface = (pixels[:, :, 2] >> 2) * (strength / 63.)
     data[:, :, 3] = np.rint(255 * np.clip(subsurface, 0, 1)).astype(np.uint8)
     return data
 
@@ -108,14 +110,37 @@ def _normal(pixels, intensity, flip_x):
     return np.rint(np.clip(xyz * 127.5 + 127.5, 0, 255)).astype(np.uint8)
 
 
-def apply_speedtree(model, rec, extra, directory, *, grades=None):
-    """Patch a verified GLB SpeedTree material before computing the UE key."""
+def _strength(extra, key):
+    values = extra.get(key, [1])
+    if (isinstance(values, list) and len(values) == 1 and type(values[0]) in (int, float)
+            and math.isfinite(values[0]) and values[0] >= 0):
+        return values[0]
+    return None
+
+
+def _height_tint(extra):
+    bottom, top = (extra.get(k) for k in ("bottom_color_tint", "top_color_tint"))
+    if bottom == top == [1, 1, 1]:
+        return None
+    for color in (bottom, top):
+        if (not isinstance(color, list) or len(color) != 3 or
+                not all(type(c) in (float, int) and math.isfinite(c) and 0 <= c <= 1 for c in color)):
+            return None
+    if "up_fade_distance" in extra and "up_fade_curve" in extra:
+        distance, curve = (_strength(extra, k) for k in ("up_fade_distance", "up_fade_curve"))
+        if distance is not None and curve:
+            return dict(bottom=bottom, top=top, distance_m=distance, curve=curve)
+    return None
+
+
+def apply_speedtree(model, rec, extra, directory, *, grades=None, decoded_maps=None):
+    """Decode the final shader after redirects and before computing the UE key."""
     from glb import write_png
     from asset_grading import bind_grade
     from terrain_materials import _resource
 
     name = extra.get("filediver_material_name")
-    if not name:
+    if not isinstance(name, str) or not name:
         return False
     material = _resource(name)
     if material == _SNOW and rec.get("source") == "constant":
@@ -124,24 +149,41 @@ def apply_speedtree(model, rec, extra, directory, *, grades=None):
             # The per-mission resources are resolved separately from the GLB.
             rec["snow_params"] = params
         return False
-    if (material not in _SCATTER | _BUSH | _PEBBLE or
-            not rec.get("normal") or not rec.get("orm") or not rec.get("ao")):
+    family, parent = _families().get(material, (None, None))
+    if family is None or not rec.get("normal") or not rec.get("orm") or not rec.get("ao"):
         return False
-    if not all(type(extra.get(k)) is int for k in ("tex1", "tex2")):
+    if not all(type(extra.get(k)) is int and extra[k] >= 0 for k in ("tex1", "tex2")):
         return False
-    if extra.get("normal_pull_up", [0]) != [0]:
+    strength = _strength(extra, "ss_intensity_mult")
+    intensity = _strength(extra, "normal_intensity")
+    if strength is None or intensity is None or extra.get("normal_pull_up", [0]) != [0]:
         return False
-    strength = extra.get("ss_intensity_mult", [1])[0]
-    intensity = extra.get("normal_intensity", [1])[0]
-    normal = model._read_image(extra["tex1"])
-    orm = model._read_image(extra["tex2"])
-    if any(a.ndim != 3 or a.shape[2] < 3 or a.dtype != np.uint8 for a in (normal, orm)):
-        return False
-    packed = _orm(orm, strength)
-    decoded = _normal(normal, intensity, material in _SCATTER)
-    rec.update(orm=write_png(packed, directory), normal=write_png(decoded, directory),
-               metallic=0, source="speedtree_srasm", approximate=True)
-    bind_grade(rec, grades, extra, "grading_group_id_trunk" if material in _BUSH else None)
-    if material not in _PEBBLE and rec.get("two_sided") and np.any(packed[:, :, 3]):
+    unit = family == "unit"
+    # Input paths are content-addressed *after* texture redirects. Reuse
+    # only decoded maps within this job, never the per-material LUT binding.
+    key = (rec["normal"], rec["orm"], family, strength, intensity)
+    maps = decoded_maps.get(key) if decoded_maps is not None else None
+    if maps is None:
+        normal = model._read_image(extra["tex1"])
+        orm = model._read_image(extra["tex2"])
+        if any(a.ndim != 3 or a.shape[2] < 3 or a.dtype != np.uint8 for a in (normal, orm)):
+            return False
+        packed = _orm(orm, strength, unit=unit)
+        decoded = _normal(normal, intensity, family in ("scatter", "scatter_dual"))
+        maps = write_png(packed, directory), write_png(decoded, directory), bool(np.any(packed[:, :, 3]))
+        if decoded_maps is not None:
+            decoded_maps[key] = maps
+    rec.update(orm=maps[0], normal=maps[1],
+               metallic=0, source="unit_srasm" if unit else "speedtree_srasm",
+               srasm_family=family, approximate=True)
+    # The scatter PS declares the trunk parameter but normally doesn't read it.
+    dual = family in ("bush", "scatter_dual")
+    bind_grade(rec, grades, extra, "grading_group_id_trunk" if dual else None)
+    if parent in _WORLD_MASK:
+        rec["main_world_grade_only"] = True
+    # The height tint follows the LUT and also applies to group-zero assets.
+    if family in ("bush", "scatter", "scatter_dual") and (tint := _height_tint(extra)):
+        rec["foliage_height_tint"] = tint
+    if family != "pebble" and rec.get("two_sided") and maps[2]:
         rec["foliage_ss"] = True
     return True

@@ -277,7 +277,8 @@ class Model:
                 arrays["vista"][key] = extra.get(key,[1])[0]
         rec.update(rock=arrays, albedo=arrays["albedo"][0], source="vista" if vista else "rock_array")
 
-    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None, grades=None, weathering=None):
+    def material(self, idx, directory, rocks=None, *, speedtree=None, redirects=None, grades=None, weathering=None,
+                 foliage_cache=None):
         m = self.doc["materials"][idx] if idx is not None else {}
         pbr, extra = m.get("pbrMetallicRoughness", {}), m.get("extras", {})
         color = pbr.get("baseColorFactor")
@@ -328,10 +329,16 @@ class Model:
                 self._custom_surface(rec, pbr, extra, directory)
         if speedtree is None:
             speedtree = self.path.name.endswith(".speedtree.glb")
-        if speedtree:
+        # Destructible foliage is exported as a unit. Select the decoder
+        # from the final material, including planet-specific substitutions.
+        has_srasm_slots = ("tex2" in extra
+                           and extra["tex2"] == pbr.get("metallicRoughnessTexture", {}).get("index")
+                           and extra.get("tex1") == m.get("normalTexture", {}).get("index")
+                           and ("tex0" not in extra or extra["tex0"] == pbr.get("baseColorTexture", {}).get("index")))
+        if has_srasm_slots or (speedtree and "tex2" not in extra):  # snow has no texture atlas
             from speedtree_materials import apply_speedtree
-            apply_speedtree(self, rec, extra, directory, grades=grades)
-        else:
+            apply_speedtree(self, rec, extra, directory, grades=grades, decoded_maps=foliage_cache)
+        if not speedtree:
             from lighting import apply_sky
             apply_sky(rec, extra)
         if "platform" in rec and rocks and rocks.get("weather"):
@@ -454,7 +461,7 @@ def compact_model(source: Path, target: Path):
 
 
 def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
-                  model=None, part_names=None, planet=None, grades=None, weathering=None):
+                  model=None, part_names=None, planet=None, grades=None, weathering=None, foliage_cache=None):
     from mesh_tangents import tangents
     if model is None:
         model = Model(path)
@@ -492,6 +499,8 @@ def convert_model(path: Path, kind: str, key: str, folder: Path, rocks=None, *,
                 options["grades"] = grades
             if weathering:
                 options["weathering"] = weathering
+            if foliage_cache is not None:
+                options["foliage_cache"] = foliage_cache
             materials.append(planet.material(model, mat, folder, rocks, kind, **options) if planet and mat is not None
                              else model.material(mat, folder, rocks, **options))
         slot = slots[mat]

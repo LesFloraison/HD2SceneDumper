@@ -182,6 +182,8 @@ class PlanetMaterialsTest(unittest.TestCase):
         self.assertEqual(row["source"], "speedtree_srasm")
         self.assertTrue(row["foliage_ss"] and row["masked"])
         self.assertEqual(row["asset_grade_groups"], [16])
+        self.assertEqual(report["foliage_grading"], dict(families={"scatter": 1}, graded_slots=1,
+                                                        main_world_only_slots=0))
 
         # Same final slot, including the UE material key, with an explicit redirect.
         terrain.write_text(json.dumps(dict(resource_overrides=dict(material={GRASS: MOOR_GRASS}))))

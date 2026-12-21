@@ -153,7 +153,7 @@ class PlanetMaterials:
         self.targets = targets
         self.images = images
 
-    def material(self, model, idx, folder, rocks, kind, *, grades=None, weathering=None):
+    def material(self, model, idx, folder, rocks, kind, *, grades=None, weathering=None, foliage_cache=None):
         # Posed F9 units replace vertex accessors only. Redirect samplers on
         # their original GLB so a copied binding never mutates the pose.
         model = getattr(model, "material_source", model)
@@ -181,7 +181,7 @@ class PlanetMaterials:
             model.doc = dict(model.doc, images=images)
             redirects["texture_overrides"] = pairs
         return model.material(idx, folder, rocks, speedtree=kind == "speedtree", redirects=redirects,
-                              grades=grades, weathering=weathering)
+                              grades=grades, weathering=weathering, foliage_cache=foliage_cache)
 
 
 def _redirects(source, cfg, report, resources):
